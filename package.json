@@ -28,10 +28,10 @@
     "three": "^0.187.0"
   },
   "devDependencies": {
-    "@electron/packager": "^20.3.0",
-    "electron": "^45.2.3",
+    "@electron/packager": "^20.3.1",
+    "electron": "^45.5.0",
     "electron-builder": "^26.18.0",
-    "playwright-core": "^1.65.0"
+    "playwright-core": "^1.65.1"
   },
   "overrides": {
     "glob": "^14.0.2",
