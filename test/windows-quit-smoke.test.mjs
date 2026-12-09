@@ -436,9 +436,15 @@ test('owner and captured prompt probes are bounded, safe, and diagnostic-only', 
   assert.ok(promptProbeStart >= 0 && promptProbeEnd > promptProbeStart, 'the captured-HWND probe is present');
   assert.doesNotMatch(windowsUI.slice(promptProbeStart, promptProbeEnd), /FindExpectedPromptWindow|EnumWindows/,
     'the probe never searches for a replacement window');
-  assert.equal((windowsUI.match(/uint timeout = Math\.Min\(250u, timeoutMilliseconds\)/g) || []).length, 2,
-    'both Win32 probes cap their sends at 250 ms');
-  assert.match(windowsUI, /SendMessageTimeoutCommand\(expectedOwner, WM_NULL/);
+  const ownerProbeStart = windowsUI.indexOf('public static string ProbeExpectedOwnerWindow(');
+  const ownerProbeEnd = windowsUI.indexOf('private static bool IsExpectedPromptProbeWindow', ownerProbeStart);
+  assert.ok(ownerProbeStart >= 0 && ownerProbeEnd > ownerProbeStart, 'the owner probe is present');
+  const ownerProbe = windowsUI.slice(ownerProbeStart, ownerProbeEnd);
+  assert.match(ownerProbe, /uint timeout = Math\.Min\(250u, timeoutMilliseconds\)/);
+  assert.match(ownerProbe, /SendMessageTimeoutCommand\(expectedOwner, WM_NULL,[\s\S]*?SMTO_ABORTIFHUNG\s*\|\s*SMTO_BLOCK,\s*timeout,\s*out ignored\)/);
+  const promptSend = windowsUI.slice(promptProbeStart, promptProbeEnd);
+  assert.match(promptSend, /uint timeout = Math\.Min\(250u, timeoutMilliseconds\)/);
+  assert.match(promptSend, /SendMessageTimeoutCommand\(promptWindow, WM_NULL,[\s\S]*?SMTO_ABORTIFHUNG\s*\|\s*SMTO_BLOCK,\s*timeout,\s*out ignored\)/);
   assert.match(windowsUI, /SetLastErrorNative\(ERROR_SUCCESS\);[\s\S]*?IntPtr sent = send\(\);[\s\S]*?Marshal\.GetLastWin32Error\(\)/);
   assert.match(windowsUI, /return error == ERROR_TIMEOUT \? "timeout" : "unknown"/);
   assert.match(windowsUI, /GetWindowTextNative\(dialog, title, title\.Capacity\)/);
