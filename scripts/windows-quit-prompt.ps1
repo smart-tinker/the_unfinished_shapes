@@ -29,6 +29,7 @@ public static class TusWindowLookup {
   public static string LastPromptEvidenceText = "";
   private const uint WM_NULL = 0x0000;
   private const int ERROR_TIMEOUT = 1460;
+  private const uint ERROR_SUCCESS = 0;
   private const uint WM_GETTEXT = 0x000D;
   private const uint BM_CLICK = 0x00F5;
   private const uint SMTO_ABORTIFHUNG = 0x0002;
@@ -76,15 +77,63 @@ public static class TusWindowLookup {
   private static extern IntPtr SendMessageTimeoutText(IntPtr window, uint message, IntPtr wParam, StringBuilder lParam, uint flags, uint timeout, out IntPtr result);
   [DllImport("user32.dll", EntryPoint = "SendMessageTimeoutW", CharSet = CharSet.Unicode, SetLastError = true)]
   private static extern IntPtr SendMessageTimeoutCommand(IntPtr window, uint message, IntPtr wParam, IntPtr lParam, uint flags, uint timeout, out IntPtr result);
+  [DllImport("kernel32.dll", EntryPoint = "SetLastError", SetLastError = true)]
+  private static extern void SetLastErrorNative(uint error);
+  [DllImport("user32.dll", EntryPoint = "GetWindowTextW", CharSet = CharSet.Unicode)]
+  private static extern int GetWindowTextNative(IntPtr window, StringBuilder text, int maximumLength);
   public static string ProbeExpectedOwnerWindow(int expectedProcessId, string expectedOwnerHandle, uint timeoutMilliseconds) {
     IntPtr expectedOwner = ParseWindowHandle(expectedOwnerHandle);
-    if (timeoutMilliseconds == 0 || expectedProcessId <= 0 || expectedOwner == IntPtr.Zero ||
+    uint timeout = Math.Min(250u, timeoutMilliseconds);
+    if (timeout == 0 || expectedProcessId <= 0 || expectedOwner == IntPtr.Zero ||
         GetWindowProcessId(expectedOwner) != expectedProcessId) return "unknown";
-    IntPtr ignored;
-    IntPtr sent = SendMessageTimeoutCommand(expectedOwner, WM_NULL, IntPtr.Zero, IntPtr.Zero,
-      SMTO_ABORTIFHUNG | SMTO_BLOCK, timeoutMilliseconds, out ignored);
-    if (sent != IntPtr.Zero) return "responsive";
-    return Marshal.GetLastWin32Error() == ERROR_TIMEOUT ? "timeout" : "unknown";
+    try
+    {
+      SetLastErrorNative(ERROR_SUCCESS);
+      IntPtr ignored;
+      IntPtr sent = SendMessageTimeoutCommand(expectedOwner, WM_NULL, IntPtr.Zero, IntPtr.Zero,
+        SMTO_ABORTIFHUNG | SMTO_BLOCK, timeout, out ignored);
+      int error = Marshal.GetLastWin32Error();
+      if (sent != IntPtr.Zero) return "responsive";
+      return error == ERROR_TIMEOUT ? "timeout" : "unknown";
+    }
+    catch { return "unknown"; }
+  }
+  private static bool IsExpectedPromptProbeWindow(IntPtr dialog, int expectedProcessId, IntPtr expectedOwner, out uint threadId) {
+    threadId = 0;
+    if (!IsExpectedPromptWindow(dialog, expectedProcessId, expectedOwner)) return false;
+    var title = new StringBuilder(256);
+    int titleLength = GetWindowTextNative(dialog, title, title.Capacity);
+    if (titleLength <= 0 || !String.Equals(title.ToString(), "Codex activity may continue", StringComparison.Ordinal)) return false;
+    int actualProcessId;
+    threadId = GetWindowThreadProcessId(dialog, out actualProcessId);
+    return threadId != 0 && actualProcessId == expectedProcessId;
+  }
+  private static string ProbeExpectedPromptWindowCore(int expectedProcessId, string expectedOwnerHandle, IntPtr promptWindow, uint timeoutMilliseconds, Func<IntPtr> send) {
+    IntPtr expectedOwner = ParseWindowHandle(expectedOwnerHandle);
+    uint timeout = Math.Min(250u, timeoutMilliseconds);
+    if (timeout == 0 || expectedProcessId <= 0 || expectedOwner == IntPtr.Zero || promptWindow == IntPtr.Zero || send == null) return "unknown";
+    try
+    {
+      uint initialThreadId;
+      if (!IsExpectedPromptProbeWindow(promptWindow, expectedProcessId, expectedOwner, out initialThreadId)) return "unknown";
+      SetLastErrorNative(ERROR_SUCCESS);
+      IntPtr sent = send();
+      int error = Marshal.GetLastWin32Error();
+      uint finalThreadId;
+      if (!IsExpectedPromptProbeWindow(promptWindow, expectedProcessId, expectedOwner, out finalThreadId) ||
+          finalThreadId != initialThreadId) return "unknown";
+      if (sent != IntPtr.Zero) return "responsive";
+      return error == ERROR_TIMEOUT ? "timeout" : "unknown";
+    }
+    catch { return "unknown"; }
+  }
+  public static string ProbeExpectedPromptWindow(int expectedProcessId, string expectedOwnerHandle, IntPtr promptWindow, uint timeoutMilliseconds) {
+    uint timeout = Math.Min(250u, timeoutMilliseconds);
+    return ProbeExpectedPromptWindowCore(expectedProcessId, expectedOwnerHandle, promptWindow, timeout, () => {
+      IntPtr ignored;
+      return SendMessageTimeoutCommand(promptWindow, WM_NULL, IntPtr.Zero, IntPtr.Zero,
+        SMTO_ABORTIFHUNG | SMTO_BLOCK, timeout, out ignored);
+    });
   }
   public static string GetWindowTitle(IntPtr window) {
     var text = new StringBuilder(256);

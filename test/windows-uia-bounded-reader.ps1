@@ -4,6 +4,9 @@ public static class TusWindowLookup {
   public static string ProbeExpectedOwnerWindow(int expectedProcessId, string expectedOwnerHandle, uint timeoutMilliseconds) {
     return "unknown";
   }
+  public static string ProbeExpectedPromptWindow(int expectedProcessId, string expectedOwnerHandle, System.IntPtr promptWindowHandle, uint timeoutMilliseconds) {
+    return "unknown";
+  }
 }
 '@
 function Write-UiaPhaseMarker {

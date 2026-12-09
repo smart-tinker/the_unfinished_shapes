@@ -402,34 +402,59 @@ test('safe UIA failure classification distinguishes a child that reached the win
 });
 
 
-test('owner-window responsiveness probe is bounded and diagnostic-only', async () => {
+test('owner and captured prompt probes are bounded, safe, and diagnostic-only', async () => {
   const windowsUI = await readFile(new URL('../scripts/windows-quit-prompt.ps1', import.meta.url), 'utf8');
   const reader = await readFile(new URL('../scripts/windows-uia-child-reader.ps1', import.meta.url), 'utf8');
   const automation = await readFile(new URL('../scripts/quit-prompt-acceptance.mjs', import.meta.url), 'utf8');
   const { safeUiDiagnosticLine, safeUiFailureOutcome } = await import('../scripts/quit-prompt-acceptance.mjs');
-  for (const status of ['responsive', 'timeout', 'unknown']) {
-    const line = 'TUS_UIA_DIAG: owner-window-wm-null=' + status;
-    assert.equal(safeUiDiagnosticLine(line), line);
+  for (const name of ['owner-window-wm-null', 'prompt-window-wm-null']) {
+    for (const status of ['responsive', 'timeout', 'unknown']) {
+      const line = 'TUS_UIA_DIAG: ' + name + '=' + status;
+      assert.equal(safeUiDiagnosticLine(line), line);
+    }
   }
   for (const line of [
     'TUS_UIA_DIAG: owner-window-wm-null=responsive C:\\private',
     'TUS_UIA_DIAG: owner-window-wm-null=blocked',
+    'TUS_UIA_DIAG: prompt-window-wm-null=responsive C:\\private',
+    'TUS_UIA_DIAG: prompt-window-wm-null=blocked',
     'The Unfinished Shapes at C:\\private',
   ]) assert.equal(safeUiDiagnosticLine(line), null);
-  assert.equal(
-    safeUiFailureOutcome(['window-api-ready', 'TUS_UIA_DIAG: owner-window-wm-null=responsive']),
-    'window-api-ready-no-status',
-    'the observer result cannot change the UI action outcome',
-  );
+  for (const name of ['owner-window-wm-null', 'prompt-window-wm-null']) {
+    for (const status of ['responsive', 'timeout', 'unknown']) {
+      assert.equal(
+        safeUiFailureOutcome(['window-api-ready', 'TUS_UIA_DIAG: ' + name + '=' + status]),
+        'window-api-ready-no-status',
+        'no observer result can change the UI action outcome',
+      );
+    }
+  }
   assert.match(windowsUI, /private const uint WM_NULL = 0x0000/);
   assert.match(windowsUI, /GetWindowProcessId\(expectedOwner\) != expectedProcessId/);
+  const promptProbeStart = windowsUI.indexOf('public static string ProbeExpectedPromptWindow(');
+  const promptProbeEnd = windowsUI.indexOf('public static string GetWindowTitle', promptProbeStart);
+  assert.ok(promptProbeStart >= 0 && promptProbeEnd > promptProbeStart, 'the captured-HWND probe is present');
+  assert.doesNotMatch(windowsUI.slice(promptProbeStart, promptProbeEnd), /FindExpectedPromptWindow|EnumWindows/,
+    'the probe never searches for a replacement window');
+  assert.equal((windowsUI.match(/uint timeout = Math\.Min\(250u, timeoutMilliseconds\)/g) || []).length, 2,
+    'both Win32 probes cap their sends at 250 ms');
   assert.match(windowsUI, /SendMessageTimeoutCommand\(expectedOwner, WM_NULL/);
-  assert.match(windowsUI, /GetLastWin32Error\(\) == ERROR_TIMEOUT/);
+  assert.match(windowsUI, /SetLastErrorNative\(ERROR_SUCCESS\);[\s\S]*?IntPtr sent = send\(\);[\s\S]*?Marshal\.GetLastWin32Error\(\)/);
+  assert.match(windowsUI, /return error == ERROR_TIMEOUT \? "timeout" : "unknown"/);
+  assert.match(windowsUI, /GetWindowTextNative\(dialog, title, title\.Capacity\)/);
+  assert.match(windowsUI, /String\.Equals\(title\.ToString\(\), "Codex activity may continue"/);
+  assert.match(windowsUI, /finalThreadId != initialThreadId/);
   assert.match(windowsUI, /Get-UiaPromptBodyResult \$WindowHandle[\s\S]*?-ExpectedProcessId \$ProcessId[\s\S]*?-ExpectedOwnerHandle \$OwnerWindowHandle/);
-  assert.match(reader, /if \(value == "phase-fromhandle-start"\)[\s\S]*?ThreadPool\.QueueUserWorkItem\(ProbeOwnerWindow\)/);
+  assert.match(reader, /if \(value == "phase-fromhandle-start"\)[\s\S]*?ThreadPool\.QueueUserWorkItem\(ProbeOwnerWindow\)[\s\S]*?ThreadPool\.QueueUserWorkItem\(ProbePromptWindow\)/);
+  assert.equal((reader.match(/int remaining = 6500 - \(int\)probeBudgetWatch\.ElapsedMilliseconds - 50/g) || []).length, 2,
+    'both probes share the original 6.5-second reader budget');
   assert.match(reader, /Math\.Min\(250, remaining\)/);
   assert.match(reader, /if \(fromHandleDone\) status = "unknown"/);
+  assert.match(reader, /handle = \$WindowHandle\.ToInt64\(\)/);
+  assert.match(reader, /promptWindowProbe\(expectedProcessId, expectedOwnerHandle, promptWindowHandle, timeout\)/);
+  assert.match(reader, /ExpectedOwnerHandle, \$WindowHandle, \$ownerWindowProbe, \$promptWindowProbe/);
   assert.match(reader, /TUS_UIA_DIAG: owner-window-wm-null=/);
+  assert.match(reader, /TUS_UIA_DIAG: prompt-window-wm-null=/);
   assert.match(automation, /outputLines\.map\(safeUiDiagnosticLine\)/);
 });
 

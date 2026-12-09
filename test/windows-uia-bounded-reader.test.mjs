@@ -72,7 +72,16 @@ const safeDiagnosticMarkers = new Set([
   'TUS_UIA_DIAG: stdout-eof-budget-expired',
   'TUS_UIA_DIAG: stdout-eof-skipped-process-not-exited',
   'TUS_UIA_DIAG: stdout-eof-threw',
+  'TUS_UIA_DIAG: owner-window-wm-null=responsive',
+  'TUS_UIA_DIAG: owner-window-wm-null=timeout',
   'TUS_UIA_DIAG: owner-window-wm-null=unknown',
+  'TUS_UIA_DIAG: prompt-window-wm-null=responsive',
+  'TUS_UIA_DIAG: prompt-window-wm-null=timeout',
+  'TUS_UIA_DIAG: prompt-window-wm-null=unknown',
+  'TUS_UIA_PROBE_TEST: owner-responsive',
+  'TUS_UIA_PROBE_TEST: blocked-prompt-entered',
+  'TUS_UIA_PROBE_TEST: stale-zero-unknown',
+  'TUS_UIA_PROBE_TEST: recovered-prompt',
 ]);
 
 function safeDiagnosticOutput(output) {
@@ -174,6 +183,8 @@ test('bounded UIA child preserves only a complete safe phase after kill and reap
     'test override enables safe diagnostic markers');
   assert.match(safeOutput, /^TUS_UIA_DIAG: owner-window-wm-null=unknown$/m,
     'the synthetic pending reader reports unknown without a live HWND');
+  assert.match(safeOutput, /^TUS_UIA_DIAG: prompt-window-wm-null=unknown$/m,
+    'the synthetic pending reader reports unknown for the captured prompt without a live HWND');
   assert.match(safeOutput, /^TUS_UIA_DIAG: bounded-wait-returned$/m,
     'the bounded process wait returned before child cleanup');
   assert.match(safeOutput, /^TUS_UIA_DIAG: wait-(?:timed-out|budget-expired)$/m,
@@ -194,6 +205,40 @@ test('bounded UIA child preserves only a complete safe phase after kill and reap
   }
   assert.equal(/UNAPPROVED_PROMPT_TEST_PAYLOAD|phase-unapproved-test-output|phase-payload-read-start-partial/.test(stdout + stderr), false,
     'arbitrary and unterminated child output is never surfaced');
+});
+
+test('the captured prompt HWND probe observes blocked and recovered windows without changing UIA outcome', { skip: process.platform !== 'win32' }, async () => {
+  const startedAt = Date.now();
+  let stdout = '';
+  let processFailed = false;
+  try {
+    ({ stdout } = await run('powershell.exe', [
+      '-NoLogo', '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass',
+      '-File', fileURLToPath(new URL('./windows-uia-prompt-probe.ps1', import.meta.url)),
+    ], { timeout: 30000, windowsHide: true }));
+  } catch (error) {
+    processFailed = true;
+    stdout = String(error?.stdout ?? '');
+  }
+  const safeOutput = safeDiagnosticOutput(stdout);
+  console.log(safeOutput || 'TUS_UIA_PROBE_TEST: no-safe-markers');
+  assert.equal(processFailed, false, 'the controlled-window probe test exits successfully');
+  assert.ok(Date.now() - startedAt < 25000, 'two bounded probe samples and cleanup stay within the test bound');
+  for (const marker of [
+    'TUS_UIA_PROBE_TEST: owner-responsive',
+    'TUS_UIA_PROBE_TEST: blocked-prompt-entered',
+    'TUS_UIA_PROBE_TEST: stale-zero-unknown',
+    'TUS_UIA_PROBE_TEST: recovered-prompt',
+  ]) assert.ok(safeOutput.includes(marker), marker);
+  const promptStatuses = [...safeOutput.matchAll(/^TUS_UIA_DIAG: prompt-window-wm-null=(responsive|timeout|unknown)$/gm)]
+    .map(match => match[1]);
+  assert.equal(promptStatuses.length, 2, 'both captured prompt samples are reported');
+  assert.ok(['timeout', 'unknown'].includes(promptStatuses[0]), 'a blocked prompt is never classified as responsive');
+  assert.equal(promptStatuses[1], 'responsive', 'the same prompt is responsive after recovery');
+  assert.equal((safeOutput.match(/^TUS_UIA_DIAG: owner-window-wm-null=responsive$/gm) || []).length, 2,
+    'the owner remains responsive during both prompt samples');
+  assert.equal(/Codex activity may continue|0x[0-9a-f]{5,}|[A-Z]:\\/i.test(stdout), false,
+    'the test never prints the prompt title, HWND, or path');
 });
 
 test('UIA phase matcher rejects unapproved child phases', () => {
