@@ -173,7 +173,12 @@ public static class TusProbeZeroSender
     public static IntPtr ReturnZero() { return IntPtr.Zero; }
 }
 '@
-  . (Join-Path $PSScriptRoot '..\scripts\windows-uia-child-reader.ps1')
+   function Write-UiaPhaseMarker {
+    param([Parameter(Mandatory=$true)][string]$Phase)
+    [Console]::Out.WriteLine('TUS_UIA: ' + $Phase)
+    [Console]::Out.Flush()
+  }
+ . (Join-Path $PSScriptRoot '..\scripts\windows-uia-child-reader.ps1')
 
   $startInfo = New-Object System.Diagnostics.ProcessStartInfo
   $startInfo.FileName = Join-Path $PSHOME 'powershell.exe'
