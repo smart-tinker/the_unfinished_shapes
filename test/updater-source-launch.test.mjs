@@ -75,6 +75,7 @@ test('pending ZIP extraction exposes per-entry read, decode and write state with
     entryCompressedSize: 111_522_616,
     entryUncompressedSize: 249_832_448,
     compressedBytesRead: 250,
+    compressedReadBufferedBytes: null,
     decodedBytes: 999,
     sourceReadableEnded: false,
     sinkWritableFinished: false,
