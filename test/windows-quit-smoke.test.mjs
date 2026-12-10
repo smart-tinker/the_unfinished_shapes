@@ -301,8 +301,10 @@ test('Windows viewport restore retains its exact assertion and logs a bounded nu
   assert.match(restore, /assert\.deepEqual\(await readWindowGeometry\(\), originalWindowGeometry/);
   assert.match(restore, /TUS_VIEWPORT: restore-timeout/);
   assert.match(restore, /devicePixelRatio/);
-  assert.match(restore, /scaleFactor/);
-  assert.match(restore, /setTimeout\(\(\) => resolve\(null\), 1000\)/);
+  const snapshotStart = source.indexOf('const readViewportSnapshot');
+  const snapshot = source.slice(snapshotStart, source.indexOf('const originalWindowGeometry', snapshotStart));
+  assert.match(snapshot, /scaleFactor: screen\.getDisplayMatching\(bounds\)\.scaleFactor/);
+  assert.match(snapshot, /setTimeout\(\(\) => resolve\(null\), 1000\)/);
 });
 
 
