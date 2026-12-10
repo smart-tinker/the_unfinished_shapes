@@ -290,7 +290,15 @@ test('Windows viewport restore retains its exact assertion and logs a bounded nu
   const restoreStart = source.indexOf('await dpiSession.send(\'Emulation.clearDeviceMetricsOverride\')');
   const restoreEnd = source.indexOf("graphics.phase('manual UI create, select, edit and remove')", restoreStart);
   const restore = source.slice(restoreStart, restoreEnd);
-  assert.match(restore, /await page\.waitForFunction\(size => innerWidth === size\.width && innerHeight === size\.height, originalViewport\)/);
+  const baselineStart = source.indexOf('const readWindowGeometry');
+  const baseline = source.slice(baselineStart, source.indexOf('const testWindowSize', baselineStart));
+  assert.match(baseline, /getContentSize\(\)/);
+  assert.match(baseline, /getZoomFactor\(\)/);
+  assert.match(baseline, /originalWindowGeometry\.zoomFactor, 1/);
+  assert.match(baseline, /assert\.deepEqual\(\[originalViewport\.width, originalViewport\.height\], originalWindowGeometry\.contentSize/);
+  assert.match(restore, /await page\.waitForFunction\(expected => innerWidth === expected\.width && innerHeight === expected\.height && devicePixelRatio === expected\.devicePixelRatio, originalViewport, \{ timeout: 30000 \}\)/);
+  assert.match(restore, /setBounds\(bounds\), originalWindowGeometry\.bounds/);
+  assert.match(restore, /assert\.deepEqual\(await readWindowGeometry\(\), originalWindowGeometry/);
   assert.match(restore, /TUS_VIEWPORT: restore-timeout/);
   assert.match(restore, /devicePixelRatio/);
   assert.match(restore, /scaleFactor/);
