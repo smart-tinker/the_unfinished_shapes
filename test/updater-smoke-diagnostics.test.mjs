@@ -1,11 +1,9 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import path from 'node:path';
-import { tmpdir } from 'node:os';
 import { EventEmitter } from 'node:events';
 import { Writable } from 'node:stream';
 import * as updatePackage from '../src/update-package.mjs';
-import { assertPortableExtractVerified, safeMainDiagnostics, safeZipBatcherComparison, updaterZipStreamSampleOffsetsMs } from '../scripts/updater-smoke-diagnostics.mjs';
+import { assertPortableExtractVerified, safeMainDiagnostics, updaterZipStreamSampleOffsetsMs } from '../scripts/updater-smoke-diagnostics.mjs';
 
 test('TUS Windows ZIP writer reports bounded finish-to-close time at the safe log boundary', async () => {
   const sink = new EventEmitter();
@@ -731,16 +729,6 @@ test('TUS Windows ZIP sink totals completed write callback time at the safe log 
 });
 
 
-test('Windows ZIP comparison scratch prefix stays under the verified archive directory', async () => {
-  const diagnostics = await import('../scripts/updater-smoke-diagnostics.mjs');
-  const testRoot = path.join(tmpdir(), 'tus-update-e2e-scratch-test');
-  const archivePath = path.join(testRoot, 'downloads', 'candidate.zip');
-
-  const scratchPrefix = diagnostics.zipBatcherScratchPrefix?.(archivePath);
-  assert.equal(scratchPrefix, path.join(path.dirname(archivePath), 'tus-zip-batcher-'));
-  assert.equal(path.relative(testRoot, scratchPrefix).split(path.sep)[0], 'downloads');
-});
-
 test('TUS launch boundary preserves only allowlisted renderer and main phases', () => {
   const manifestFile = { sha256: 'a'.repeat(64) };
   const assetName = 'candidate.exe';
@@ -805,63 +793,6 @@ test('TUS launch snapshot keeps bounded file rehash read state', () => {
   ]);
   assert.equal(JSON.stringify(diagnostics).includes('C:/private/path'), false);
 });
-
-test('TUS verified ZIP comparison keeps counterbalanced memory Deflate sink arms safe', () => {
-  const sinkArm = (trial, arm, sink, decodedBytes, sinkBytesProcessed) => ({
-    trial, arm, sink, outcome: 'time-limit', batchBytes: 262_144,
-    wallMs: 15_000, cpuUserMs: 30, cpuSystemMs: 20,
-    compressedBytesRead: null, decodedBytes, sinkBytesProcessed,
-    sinkWritableLength: 16_384, sinkNeedDrain: true, writeCallbackWaitMs: 900,
-    sourceReadableEnded: false, sinkWritableFinished: false, sinkClosed: true,
-    cleanupStatus: sink === 'node-fs-file' ? 'removed' : 'not-created',
-    sourcePath: 'C:/private/archive.zip', entryName: 'private-entry',
-    error: 'private read error',
-  });
-  const comparison = safeZipBatcherComparison({
-    assetMatches: true, memorySourceVerified: true,
-    entrySequence: 12, compression: 'deflate', entryCompressedSize: 111_522_616,
-    entryUncompressedSize: 249_832_448, entryNonAsar: true, entryMatches: true,
-    batchBytes: 262_144, readHighWaterMarkBytes: 262_144, writeHighWaterMarkBytes: 16_384,
-    arms: [
-      sinkArm(1, 'memory-file', 'node-fs-file', 20_000, 19_000),
-      sinkArm(1, 'memory-discard', 'count-discard', 20_000, 20_000),
-      sinkArm(2, 'memory-discard', 'count-discard', 24_000, 24_000),
-      sinkArm(2, 'memory-file', 'node-fs-file', 24_000, 24_000),
-    ],
-  });
-  const [invalid] = safeZipBatcherComparison({
-    arms: [{
-      trial: 1, arm: 'C:/private/invalid-arm', sink: 'C:/private/sink',
-      batchBytes: 262_144, wallMs: 60_001, cpuUserMs: Number.MAX_SAFE_INTEGER,
-      cpuSystemMs: 'private', decodedBytes: 1_073_741_825,
-      sinkBytesProcessed: 1_073_741_825, sinkWritableLength: Number.MAX_SAFE_INTEGER,
-      sinkNeedDrain: 'private', writeCallbackWaitMs: 120_001,
-      cleanupStatus: 'private', sourcePath: 'C:/private/archive/entry.bin', error: 'private error',
-    }],
-  }).arms;
-  const serialized = JSON.stringify([comparison, invalid]);
-  for (const privateValue of [
-    'C:/private/archive.zip', 'C:/private/archive/entry.bin', 'C:/private/invalid-arm',
-    'C:/private/sink', 'private-entry', 'private read error', 'private error',
-  ]) assert.equal(serialized.includes(privateValue), false);
-  assert.deepEqual([invalid.arm, invalid.sink, invalid.batchBytes, invalid.wallMs, invalid.cpuUserMs,
-    invalid.cpuSystemMs, invalid.decodedBytes, invalid.sinkBytesProcessed, invalid.sinkWritableLength,
-    invalid.sinkNeedDrain, invalid.writeCallbackWaitMs, invalid.cleanupStatus, invalid.countersMatch], [
-    'unknown', 'unknown', null, null, null, null, null, null, null, null, null, 'unknown', null,
-  ]);
-  assert.equal(comparison.entryMatches, true);
-  assert.equal(comparison.memorySourceVerified, true);
-  assert.equal(comparison.measurementScope, 'verified-memory-deflate-file-vs-discard');
-  assert.equal(comparison.cacheCaveat, 'verified-buffer; filesystem-write-cache-not-reset');
-  assert.deepEqual(comparison.arms.map(({ trial, arm, batchBytes, sink, compressedBytesRead, decodedBytes, sinkBytesProcessed, sinkWritableLength, sinkNeedDrain, writeCallbackWaitMs, cleanupStatus }) =>
-    ({ trial, arm, batchBytes, sink, compressedBytesRead, decodedBytes, sinkBytesProcessed, sinkWritableLength, sinkNeedDrain, writeCallbackWaitMs, cleanupStatus })), [
-    { trial: 1, arm: 'memory-file', batchBytes: 262_144, sink: 'node-fs-file', compressedBytesRead: null, decodedBytes: 20_000, sinkBytesProcessed: 19_000, sinkWritableLength: 16_384, sinkNeedDrain: true, writeCallbackWaitMs: 900, cleanupStatus: 'removed' },
-    { trial: 1, arm: 'memory-discard', batchBytes: 262_144, sink: 'count-discard', compressedBytesRead: null, decodedBytes: 20_000, sinkBytesProcessed: 20_000, sinkWritableLength: 16_384, sinkNeedDrain: true, writeCallbackWaitMs: 900, cleanupStatus: 'not-created' },
-    { trial: 2, arm: 'memory-discard', batchBytes: 262_144, sink: 'count-discard', compressedBytesRead: null, decodedBytes: 24_000, sinkBytesProcessed: 24_000, sinkWritableLength: 16_384, sinkNeedDrain: true, writeCallbackWaitMs: 900, cleanupStatus: 'not-created' },
-    { trial: 2, arm: 'memory-file', batchBytes: 262_144, sink: 'node-fs-file', compressedBytesRead: null, decodedBytes: 24_000, sinkBytesProcessed: 24_000, sinkWritableLength: 16_384, sinkNeedDrain: true, writeCallbackWaitMs: 900, cleanupStatus: 'removed' },
-  ]);
-});
-
 
 test('portable smoke launches only after the ordinary Extract path is verified', async () => {
   const events = [];

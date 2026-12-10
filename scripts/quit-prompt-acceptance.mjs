@@ -110,6 +110,7 @@ async function promptOwnerWindowIdentity(app, expectedExecutable) {
       windowCount: windows.length,
       windowId: window?.id ?? null,
       handleHex,
+      title: window?.getTitle() ?? null,
     };
   });
   assert.equal(Number.isSafeInteger(identity.processId) && identity.processId > 0, true,
@@ -118,40 +119,287 @@ async function promptOwnerWindowIdentity(app, expectedExecutable) {
     'Electron main process uses the exact installed executable');
   assert.equal(identity.windowCount, 1, 'the smoke process has one exact TUS owner window');
   assert.equal(/^[a-f0-9]{1,16}$/i.test(identity.handleHex), true, 'the owner HWND is captured without logging it');
+  assert.equal(identity.title, 'The Unfinished Shapes', 'the owner window title is exact');
   return identity;
+}
+
+
+
+const syntheticPromptFixtureKeys = new Set(['__tusPromptTest', '__tusKnownPromptTest']);
+const knownSyntheticPromptOptions = Object.freeze({
+  type: 'warning',
+  title: 'Codex activity may continue',
+  message: 'Codex may still be working in this conversation.',
+  detail: 'Native Goal status: active. Quitting TUS closes its Codex connection but does not confirm that a Goal or turn stopped. Keep the game open to pause or clear the Goal, or quit anyway.',
+  buttons: Object.freeze(['Keep the game open', 'Quit anyway']),
+  defaultId: 0,
+  cancelId: 0,
+});
+
+function syntheticPromptExpectedOptions(fixtureKey, modifiedField) {
+  if (fixtureKey === '__tusKnownPromptTest') return { ...knownSyntheticPromptOptions, buttons: [...knownSyntheticPromptOptions.buttons] };
+  if (fixtureKey !== '__tusPromptTest' || !['message', 'detail'].includes(modifiedField)) {
+    throw new Error('Only fixed synthetic prompt fixtures are supported.');
+  }
+  return {
+    ...knownSyntheticPromptOptions,
+    buttons: [...knownSyntheticPromptOptions.buttons],
+    [modifiedField]: modifiedField === 'message' ? 'Modified activity message.' : 'Modified activity detail.',
+  };
+}
+
+function syntheticPromptOptionSnapshot(options) {
+  return {
+    type: options?.type ?? null,
+    title: options?.title ?? null,
+    message: options?.message ?? null,
+    detail: options?.detail ?? null,
+    buttons: Array.isArray(options?.buttons) ? [...options.buttons] : null,
+    defaultId: options?.defaultId ?? null,
+    cancelId: options?.cancelId ?? null,
+  };
+}
+
+export async function installSyntheticPromptFixture(app, pid, ownerWindow, fixtureKey, modifiedField = null) {
+  assert.ok(syntheticPromptFixtureKeys.has(fixtureKey), 'only fixed synthetic prompt fixtures can be installed');
+  assert.equal(ownerWindow?.title, 'The Unfinished Shapes', 'the fixture uses the captured TUS owner title');
+  const expectedOptions = syntheticPromptExpectedOptions(fixtureKey, modifiedField);
+  if (fixtureKey === '__tusPromptTest') {
+    assert.ok(['message', 'detail'].includes(modifiedField), 'the fixture changes only one known prompt field');
+  } else {
+    assert.equal(modifiedField, null, 'the known-prefix fixture does not mutate its body');
+  }
+  await app.evaluate(({ app, dialog, BrowserWindow }, expected) => {
+    const handleHexFor = window => {
+      const handle = window?.getNativeWindowHandle?.();
+      return handle?.length === 8 ? handle.readBigUInt64LE().toString(16)
+        : handle?.length === 4 ? handle.readUInt32LE().toString(16) : '';
+    };
+    const optionSnapshot = options => ({
+      type: options?.type ?? null,
+      title: options?.title ?? null,
+      message: options?.message ?? null,
+      detail: options?.detail ?? null,
+      buttons: Array.isArray(options?.buttons) ? [...options.buttons] : null,
+      defaultId: options?.defaultId ?? null,
+      cancelId: options?.cancelId ?? null,
+    });
+    const state = {
+      app,
+      original: dialog.showMessageBox.bind(dialog),
+      invoked: false,
+      invocationCount: 0,
+      originalInvoked: false,
+      originalCallCount: 0,
+      resolved: false,
+      rejected: false,
+      processMatches: false,
+      ownerWindowMatches: false,
+      window: null,
+      windowId: null,
+      handleHex: null,
+      ownerTitle: null,
+      options: null,
+      optionKeys: null,
+      optionsSnapshot: null,
+      controller: null,
+      signal: null,
+      signalWasFresh: false,
+      signalPassedToOriginal: false,
+      abortAttempted: false,
+      title: null,
+      message: null,
+      detail: null,
+      buttons: null,
+      response: null,
+    };
+    globalThis[expected.fixtureKey] = state;
+    dialog.showMessageBox = (window, options) => {
+      const controller = new AbortController();
+      const promptOptions = expected.fixtureKey === '__tusKnownPromptTest'
+        ? { ...options, ...expected.knownOptions }
+        : { ...options, [expected.modifiedField]: expected.expectedOptions[expected.modifiedField] };
+      const actualOptions = { ...promptOptions, signal: controller.signal };
+      const invocation = ++state.invocationCount;
+      const handleHex = handleHexFor(window);
+      state.invoked = true;
+      state.processMatches = process.pid === expected.pid;
+      state.ownerWindowMatches = window?.id === expected.windowId &&
+        handleHex === expected.handleHex && window?.getTitle?.() === expected.ownerTitle &&
+        BrowserWindow.getAllWindows().includes(window);
+      state.window = window;
+      state.windowId = window?.id ?? null;
+      state.handleHex = handleHex;
+      state.ownerTitle = window?.getTitle?.() ?? null;
+      state.options = actualOptions;
+      state.optionKeys = Object.keys(actualOptions).sort();
+      state.optionsSnapshot = JSON.stringify(optionSnapshot(actualOptions));
+      state.controller = controller;
+      state.signal = controller.signal;
+      state.signalWasFresh = controller.signal.aborted === false;
+      state.signalPassedToOriginal = actualOptions.signal === controller.signal;
+      state.title = actualOptions.title;
+      state.message = actualOptions.message;
+      state.detail = actualOptions.detail;
+      state.buttons = Array.isArray(actualOptions.buttons) ? [...actualOptions.buttons] : null;
+      state.originalInvoked = true;
+      state.originalCallCount++;
+      let originalPromise;
+      try {
+        originalPromise = state.original(window, actualOptions);
+      } catch (error) {
+        if (invocation === 1) state.rejected = true;
+        throw error;
+      }
+      if (!originalPromise || typeof originalPromise.then !== 'function') {
+        if (invocation === 1) state.rejected = true;
+        return originalPromise;
+      }
+      originalPromise.then(
+        result => {
+          if (invocation === 1) {
+            state.response = result?.response ?? null;
+            state.resolved = true;
+          }
+        },
+        () => {
+          if (invocation === 1) state.rejected = true;
+        },
+      );
+      return originalPromise;
+    };
+  }, {
+    pid,
+    fixtureKey,
+    modifiedField,
+    expectedOptions,
+    knownOptions: knownSyntheticPromptOptions,
+    windowId: ownerWindow.windowId,
+    handleHex: ownerWindow.handleHex,
+    ownerTitle: ownerWindow.title,
+  });
+}
+
+
+
+export async function abortSyntheticPromptFixture(app, pid, fixtureKey, ownerWindow, modifiedField = null) {
+  if (!syntheticPromptFixtureKeys.has(fixtureKey) ||
+      (fixtureKey === '__tusPromptTest' && !['message', 'detail'].includes(modifiedField)) ||
+      (fixtureKey === '__tusKnownPromptTest' && modifiedField !== null)) return 'unknown';
+  try {
+    const expectedOptions = syntheticPromptExpectedOptions(fixtureKey, modifiedField);
+    const expectedSnapshot = JSON.stringify(syntheticPromptOptionSnapshot(expectedOptions));
+    return await app.evaluate(({ app, BrowserWindow }, expected) => {
+      try {
+        const state = globalThis[expected.fixtureKey];
+        const window = BrowserWindow.fromId(expected.windowId);
+        const handle = window?.getNativeWindowHandle?.();
+        const handleHex = handle?.length === 8 ? handle.readBigUInt64LE().toString(16)
+          : handle?.length === 4 ? handle.readUInt32LE().toString(16) : '';
+        const optionSnapshot = options => ({
+          type: options?.type ?? null,
+          title: options?.title ?? null,
+          message: options?.message ?? null,
+          detail: options?.detail ?? null,
+          buttons: Array.isArray(options?.buttons) ? [...options.buttons] : null,
+          defaultId: options?.defaultId ?? null,
+          cancelId: options?.cancelId ?? null,
+        });
+        const keys = Object.keys(state?.options ?? {}).sort();
+        const optionsMatch = JSON.stringify(keys) === JSON.stringify(expected.optionKeys) &&
+          JSON.stringify(keys) === JSON.stringify(state?.optionKeys) &&
+          state?.optionsSnapshot === expected.expectedSnapshot &&
+          state?.optionsSnapshot === JSON.stringify(optionSnapshot(state.options)) &&
+          state?.options?.cancelId === 0;
+        const valid = app.isReady() && state?.app === app && process.pid === expected.pid &&
+          state?.invoked === true && state?.invocationCount === 1 &&
+          state?.originalInvoked === true && state?.originalCallCount === 1 &&
+          state?.processMatches === true && state?.ownerWindowMatches === true &&
+          window === state?.window && window?.id === expected.windowId &&
+          state?.windowId === expected.windowId && handleHex === expected.handleHex &&
+          state?.handleHex === expected.handleHex && window?.getTitle?.() === expected.ownerTitle &&
+          state?.ownerTitle === expected.ownerTitle && expected.ownerTitle === 'The Unfinished Shapes' &&
+          BrowserWindow.getAllWindows().includes(window) && window?.isDestroyed?.() !== true &&
+          optionsMatch && state?.controller instanceof AbortController &&
+          state?.signal instanceof AbortSignal && state?.signal === state?.controller.signal &&
+          state?.options?.signal === state?.signal && state?.signalPassedToOriginal === true &&
+          state?.signalWasFresh === true && state?.signal?.aborted === false &&
+          state?.resolved === false && state?.rejected === false && state?.response === null &&
+          state?.abortAttempted === false;
+        if (!valid) return 'unknown';
+        state.abortAttempted = true;
+        state.controller.abort();
+        return state.signal.aborted ? 'aborted' : 'unknown';
+      } catch {
+        return 'unknown';
+      }
+    }, {
+      pid, fixtureKey, windowId: ownerWindow.windowId, handleHex: ownerWindow.handleHex,
+      ownerTitle: ownerWindow.title, optionKeys: [...Object.keys(expectedOptions), 'signal'].sort(),
+      expectedSnapshot,
+    });
+  } catch {
+    return 'unknown';
+  }
+}
+
+export async function waitForSyntheticPromptResult(app, pid, fixtureKey, ownerWindow) {
+  try {
+    return await app.evaluate(async ({ app, BrowserWindow }, expected) => {
+      const deadline = Date.now() + 5000;
+      let state = globalThis[expected.fixtureKey];
+      while (state && state.resolved !== true && state.rejected !== true && Date.now() < deadline) {
+        await new Promise(resolve => setTimeout(resolve, 50));
+        state = globalThis[expected.fixtureKey];
+      }
+      const window = BrowserWindow.fromId(expected.windowId);
+      const handle = window?.getNativeWindowHandle?.();
+      const handleHex = handle?.length === 8 ? handle.readBigUInt64LE().toString(16)
+        : handle?.length === 4 ? handle.readUInt32LE().toString(16) : '';
+      return {
+        resolved: state?.resolved === true,
+        rejected: state?.rejected === true,
+        responseWasSafe: state?.response === 0,
+        mainProcessMatches: app.isReady() && process.pid === expected.pid && state?.app === app,
+        invocationMatches: state?.invoked === true && state?.invocationCount === 1 &&
+          state?.originalInvoked === true && state?.originalCallCount === 1,
+        ownerWindowMatches: state?.ownerWindowMatches === true && window === state?.window &&
+          window?.id === expected.windowId && state?.windowId === expected.windowId &&
+          handleHex === expected.handleHex && state?.handleHex === expected.handleHex &&
+          window?.getTitle?.() === expected.ownerTitle && state?.ownerTitle === expected.ownerTitle &&
+          BrowserWindow.getAllWindows().includes(window) && window?.isDestroyed?.() !== true,
+        signalAborted: state?.signal?.aborted === true,
+      };
+    }, {
+      pid, fixtureKey, windowId: ownerWindow.windowId, handleHex: ownerWindow.handleHex,
+      ownerTitle: ownerWindow.title,
+    });
+  } catch {
+    return null;
+  }
+}
+
+async function cancelSyntheticPromptFixture(app, pid, fixtureKey, ownerWindow, modifiedField = null) {
+  const abortOutcome = await abortSyntheticPromptFixture(app, pid, fixtureKey, ownerWindow, modifiedField);
+  const result = abortOutcome === 'aborted'
+    ? await waitForSyntheticPromptResult(app, pid, fixtureKey, ownerWindow)
+    : null;
+  const outcome = abortOutcome === 'unknown' ? 'unknown'
+    : result?.resolved === true && result?.rejected === false && result?.responseWasSafe === true &&
+      result?.mainProcessMatches === true && result?.invocationMatches === true &&
+      result?.ownerWindowMatches === true && result?.signalAborted === true
+      ? 'cancelled' : 'unresolved';
+  const fixture = fixtureKey === '__tusKnownPromptTest' ? 'known-prefix' : modifiedField;
+  console.log('TUS_QUIT_SYNTHETIC_ABORT: fixture=' +
+    (['message', 'detail', 'known-prefix'].includes(fixture) ? fixture : 'unknown') +
+    ' outcome=' + outcome);
+  assert.equal(outcome, 'cancelled', 'the exact synthetic prompt settles with the native cancel response');
+  return result;
 }
 
 async function assertModifiedPromptIsNotClicked(app, pid, modifiedField, ownerWindow) {
   assert.ok(['message', 'detail'].includes(modifiedField), 'only one prompt body field is changed at a time');
-  await app.evaluate(({ dialog, BrowserWindow }, expected) => {
-    const state = {
-      original: dialog.showMessageBox.bind(dialog), invoked: false, resolved: false,
-      processMatches: false, ownerWindowMatches: false,
-      title: null, message: null, detail: null, buttons: null, response: null,
-    };
-    globalThis.__tusPromptTest = state;
-    dialog.showMessageBox = async (window, options) => {
-      state.invoked = true;
-      const handle = window?.getNativeWindowHandle?.();
-      const handleHex = handle?.length === 8 ? handle.readBigUInt64LE().toString(16)
-        : handle?.length === 4 ? handle.readUInt32LE().toString(16) : '';
-      state.processMatches = process.pid === expected.pid;
-      state.ownerWindowMatches = window?.id === expected.windowId && handleHex === expected.handleHex &&
-        BrowserWindow.getAllWindows().includes(window);
-      const modifiedOptions = {
-        ...options,
-        [expected.field]: expected.field === 'message' ? 'Modified activity message.' : 'Modified activity detail.',
-      };
-      state.title = modifiedOptions.title;
-      state.message = modifiedOptions.message;
-      state.detail = modifiedOptions.detail;
-      state.buttons = [...modifiedOptions.buttons];
-      const result = await state.original(window, modifiedOptions);
-      state.response = result.response;
-      state.resolved = true;
-      return result;
-    };
-  }, { field: modifiedField, pid, windowId: ownerWindow.windowId, handleHex: ownerWindow.handleHex });
+  await installSyntheticPromptFixture(app, pid, ownerWindow, '__tusPromptTest', modifiedField);
 
   try {
     await app.evaluate(({ BrowserWindow }) => {
@@ -219,11 +467,14 @@ async function assertModifiedPromptIsNotClicked(app, pid, modifiedField, ownerWi
     const beforeDismissal = await app.evaluate(({ app }, expectedPid) => {
       const state = globalThis.__tusPromptTest;
       return {
-        mainProcessMatches: app.isReady() && process.pid === expectedPid,
-        invoked: state?.invoked === true,
+        mainProcessMatches: app.isReady() && process.pid === expectedPid && state?.app === app,
+        invocationCount: state?.invocationCount ?? 0,
+        originalInvoked: state?.originalInvoked === true && state?.originalCallCount === 1,
         processMatches: state?.processMatches === true,
         ownerWindowMatches: state?.ownerWindowMatches === true,
         resolved: state?.resolved === true,
+        rejected: state?.rejected === true,
+        signalPending: state?.signalWasFresh === true && state?.signal?.aborted === false,
         responseWasSafe: state?.response === 0,
         titleMatches: state?.title === 'Codex activity may continue',
         messageMutated: state?.message === 'Modified activity message.',
@@ -231,31 +482,24 @@ async function assertModifiedPromptIsNotClicked(app, pid, modifiedField, ownerWi
         buttonsMatch: JSON.stringify(state?.buttons) === JSON.stringify(['Keep the game open', 'Quit anyway']),
       };
     }, pid);
-    let dismissal = { resolved: beforeDismissal.resolved, responseWasSafe: beforeDismissal.responseWasSafe };
-    if (beforeDismissal.invoked && beforeDismissal.processMatches && beforeDismissal.ownerWindowMatches && !beforeDismissal.resolved) {
-      await ui('dismiss-test-prompt', pid, undefined, 'MTA', ownerWindow.handleHex);
-      dismissal = await app.evaluate(async () => {
-        const state = globalThis.__tusPromptTest;
-        const deadline = Date.now() + 5000;
-        while (!state.resolved && Date.now() < deadline) await new Promise(resolve => setTimeout(resolve, 50));
-        return { resolved: state.resolved, responseWasSafe: state.response === 0 };
-      });
-    }
     assert.equal(matcherRejected, true, 'the native matcher rejects the modified field as a definite body mismatch; safe outcome: ' + matcherOutcome);
     assert.equal(keepOpenRejected, true, 'keep-open refuses a changed body without clicking the button');
     assert.deepEqual(beforeDismissal, {
       mainProcessMatches: true,
-      invoked: true,
+      invocationCount: 1,
+      originalInvoked: true,
       processMatches: true,
       ownerWindowMatches: true,
       resolved: false,
+      rejected: false,
+      signalPending: true,
       responseWasSafe: false,
       titleMatches: true,
       messageMutated: modifiedField === 'message',
       detailMutated: modifiedField === 'detail',
       buttonsMatch: true,
-    }, 'the modified native prompt remains open while keep-open is checked');
-    assert.deepEqual(dismissal, { resolved: true, responseWasSafe: true }, 'test cleanup cancels the prompt with its safe default');
+    }, 'the modified native prompt remains pending on the exact fixture while keep-open is checked');
+    await cancelSyntheticPromptFixture(app, pid, '__tusPromptTest', ownerWindow, modifiedField);
     assert.equal(await app.evaluate(({ app }, expectedPid) => app.isReady() && process.pid === expectedPid, pid), true, 'rejecting a modified prompt leaves the same TUS main process running');
   } finally {
     const pending = await app.evaluate(() => {
@@ -275,33 +519,8 @@ async function assertModifiedPromptIsNotClicked(app, pid, modifiedField, ownerWi
 }
 
 async function assertKnownStatusDetailIsRecognized(app, pid, ownerWindow) {
-  await app.evaluate(({ dialog, BrowserWindow }, expected) => {
-    const state = {
-      original: dialog.showMessageBox.bind(dialog), invoked: false, resolved: false,
-      processMatches: false, ownerWindowMatches: false,
-    };
-    globalThis.__tusKnownPromptTest = state;
-    dialog.showMessageBox = async (window, options) => {
-      state.invoked = true;
-      const handle = window?.getNativeWindowHandle?.();
-      const handleHex = handle?.length === 8 ? handle.readBigUInt64LE().toString(16)
-        : handle?.length === 4 ? handle.readUInt32LE().toString(16) : '';
-      state.processMatches = process.pid === expected.pid;
-      state.ownerWindowMatches = window?.id === expected.windowId && handleHex === expected.handleHex &&
-        BrowserWindow.getAllWindows().includes(window);
-      const result = await state.original(window, {
-        ...options,
-        title: 'Codex activity may continue',
-        message: 'Codex may still be working in this conversation.',
-        detail: 'Native Goal status: active. Quitting TUS closes its Codex connection but does not confirm that a Goal or turn stopped. Keep the game open to pause or clear the Goal, or quit anyway.',
-        buttons: ['Keep the game open', 'Quit anyway'],
-        defaultId: 0,
-        cancelId: 0,
-      });
-      state.resolved = true;
-      return result;
-    };
-  }, { pid, windowId: ownerWindow.windowId, handleHex: ownerWindow.handleHex });
+  await installSyntheticPromptFixture(app, pid, ownerWindow, '__tusKnownPromptTest');
+
   try {
     await app.evaluate(({ BrowserWindow }) => {
       const window = BrowserWindow.getAllWindows()[0];
@@ -311,24 +530,51 @@ async function assertKnownStatusDetailIsRecognized(app, pid, ownerWindow) {
     const result = await ui('assert-exact-body-recognized', pid, undefined, 'MTA', ownerWindow.handleHex);
     assert.match(result, /^TUS_UIA: expected-body-recognized$/m,
       'a known prompt with the native Goal status prefix is recognized');
-    const snapshot = await app.evaluate(({ app }, expectedPid) => {
+    const snapshot = await app.evaluate(({ app, BrowserWindow }, expected) => {
       const state = globalThis.__tusKnownPromptTest;
-      return { mainProcessMatches: app.isReady() && process.pid === expectedPid, invoked: state?.invoked === true, processMatches: state?.processMatches === true, ownerWindowMatches: state?.ownerWindowMatches === true };
-    }, pid);
-    assert.deepEqual(snapshot, { mainProcessMatches: true, invoked: true, processMatches: true, ownerWindowMatches: true },
-      'the production dialog belongs to the exact packaged process and BrowserWindow');
-    assert.equal(await app.evaluate(({ app }, expectedPid) => app.isReady() && process.pid === expectedPid, pid), true, 'recognizing the known prompt leaves the same TUS main process running');
-    await ui('dismiss-test-prompt', pid, undefined, 'MTA', ownerWindow.handleHex);
-    const dismissed = await app.evaluate(async () => {
-      const state = globalThis.__tusKnownPromptTest;
-      const deadline = Date.now() + 5000;
-      while (!state.resolved && Date.now() < deadline) {
-        await new Promise(resolve => setTimeout(resolve, 50));
-      }
-      return state.resolved;
+      const window = BrowserWindow.fromId(expected.windowId);
+      const handle = window?.getNativeWindowHandle?.();
+      const handleHex = handle?.length === 8 ? handle.readBigUInt64LE().toString(16)
+        : handle?.length === 4 ? handle.readUInt32LE().toString(16) : '';
+      return {
+        mainProcessMatches: app.isReady() && process.pid === expected.pid && state?.app === app,
+        invocationCount: state?.invocationCount ?? 0,
+        originalInvoked: state?.originalInvoked === true && state?.originalCallCount === 1,
+        processMatches: state?.processMatches === true,
+        ownerWindowMatches: state?.ownerWindowMatches === true && state?.window === window &&
+          window?.id === expected.windowId && state?.windowId === expected.windowId &&
+          handleHex === expected.handleHex && state?.handleHex === expected.handleHex &&
+          window?.getTitle?.() === expected.ownerTitle && state?.ownerTitle === expected.ownerTitle &&
+          BrowserWindow.getAllWindows().includes(window),
+        resolved: state?.resolved === true,
+        rejected: state?.rejected === true,
+        signalPending: state?.signalWasFresh === true && state?.signal?.aborted === false,
+        responseWasSafe: state?.response === 0,
+        titleMatches: state?.title === 'Codex activity may continue',
+        messageMatches: state?.message === 'Codex may still be working in this conversation.',
+        detailMatches: state?.detail === 'Native Goal status: active. Quitting TUS closes its Codex connection but does not confirm that a Goal or turn stopped. Keep the game open to pause or clear the Goal, or quit anyway.',
+        buttonsMatch: JSON.stringify(state?.buttons) === JSON.stringify(['Keep the game open', 'Quit anyway']),
+      };
+    }, {
+      pid, windowId: ownerWindow.windowId, handleHex: ownerWindow.handleHex, ownerTitle: ownerWindow.title,
     });
-    assert.equal(dismissed, true, 'test cleanup cancels the known prompt');
-  } finally {
+    assert.deepEqual(snapshot, {
+      mainProcessMatches: true,
+      invocationCount: 1,
+      originalInvoked: true,
+      processMatches: true,
+      ownerWindowMatches: true,
+      resolved: false,
+      rejected: false,
+      signalPending: true,
+      responseWasSafe: false,
+      titleMatches: true,
+      messageMatches: true,
+      detailMatches: true,
+      buttonsMatch: true,
+    }, 'the native known-prefix prompt remains pending on the exact fixture');
+    await cancelSyntheticPromptFixture(app, pid, '__tusKnownPromptTest', ownerWindow);
+    assert.equal(await app.evaluate(({ app }, expectedPid) => app.isReady() && process.pid === expectedPid, pid), true, 'recognizing the known prompt leaves the same TUS main process running');  } finally {
     const pending = await app.evaluate(() => {
       const state = globalThis.__tusKnownPromptTest;
       return state ? { invoked: state.invoked === true, processMatches: state.processMatches === true,

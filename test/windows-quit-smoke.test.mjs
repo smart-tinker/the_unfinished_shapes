@@ -519,14 +519,20 @@ test('UIA wrapper phases are flushed and safely reach mutation evidence', async 
     'prompt-reader-timeout-phase-payload-decode-start', 'prompt-reader-timeout-phase-payload-json-start',
   ]) assert.ok(safeOutcomeMatcher.test(phase), phase + ' is allowlisted in mutation evidence');
   assert.match(mutationProbe, /console\.log\('TUS_QUIT_TEST: ' \+ modifiedField \+ '-probe-' \+ matcherOutcome\)/);
-  assert.match(mutationProbe, /state\.invoked = true/);
-  assert.match(mutationProbe, /state\.ownerWindowMatches/);
-  assert.match(mutationProbe, /process\.pid === expected\.pid/);
-  assert.match(mutationProbe, /window\?\.id === expected\.windowId && handleHex === expected\.handleHex/);
+  const fixtureSetup = automation.slice(automation.indexOf('export async function installSyntheticPromptFixture'), automation.indexOf('export async function abortSyntheticPromptFixture'));
+  const fixtureAbort = automation.slice(automation.indexOf('export async function abortSyntheticPromptFixture'), automation.indexOf('export async function waitForSyntheticPromptResult'));
+  assert.match(fixtureSetup, /state\.invoked = true/);
+  assert.match(fixtureSetup, /state\.ownerWindowMatches/);
+  assert.match(fixtureSetup, /process\.pid === expected\.pid/);
+  assert.match(fixtureSetup, /window\?\.id === expected\.windowId &&/);
   assert.match(mutationProbe, /TUS_QUIT_PROMPT: invocation=/);
-  const ownerIdentity = automation.slice(automation.indexOf('async function promptOwnerWindowIdentity'), automation.indexOf('async function assertModifiedPromptIsNotClicked'));
+  assert.match(fixtureAbort, /state\?\.invocationCount === 1/);
+  assert.match(fixtureAbort, /state\?\.signal\?\.aborted === false/);
+  assert.match(fixtureAbort, /state\?\.options\?\.cancelId === 0/);
+  const ownerIdentity = automation.slice(automation.indexOf('async function promptOwnerWindowIdentity'), automation.indexOf('const syntheticPromptFixtureKeys'));
   assert.match(ownerIdentity, /processId: process\.pid/);
   assert.match(ownerIdentity, /executablePath: process\.execPath/);
+  assert.match(ownerIdentity, /title: window\?\.getTitle\(\)/);
   assert.doesNotMatch(ownerIdentity, /console\.log\([^)]*(?:processId|executablePath|handleHex|windowId)/i);
   const installerSmoke = await readFile(new URL('../scripts/windows-installer-smoke.mjs', import.meta.url), 'utf8');
   assert.match(installerSmoke, /quitPromptAcceptance\(promptApp, page, promptGraphics, installedExe\)/);
@@ -540,7 +546,8 @@ test('UIA wrapper phases are flushed and safely reach mutation evidence', async 
   assert.match(ownerIdentity, /const windows = BrowserWindow\.getAllWindows\(\)/);
   assert.match(automation, /TUS_QUIT_WINDOW: app-exe=match main-process=identified owner-window=captured/);
   assert.match(automation, /saved-game-thread-fixture/);
-  assert.doesNotMatch(mutationProbe, /console\.log\([^)]*(?:handleHex|windowId|nativeHandle)/i);
+  assert.doesNotMatch(automation, /console\.log\([^)]*(?:handleHex|windowId|nativeHandle)/i);
+  assert.match(automation, /TUS_QUIT_SYNTHETIC_ABORT: fixture=/);
 });
 
 
@@ -658,4 +665,69 @@ test('UIA output drain stays bounded and cleanup reaps remain capped', async () 
       normalDrainGuard < normalDrainExit && normalDrainExit < resultsRead,
     'process timeout returns timeout-no-phase; normal EOF timeout returns unavailable before result tokens',
   );
+});
+
+
+test('synthetic prompt abort is fail-closed and preserves the real cancel response', async () => {
+  const {
+    installSyntheticPromptFixture,
+    abortSyntheticPromptFixture,
+    waitForSyntheticPromptResult,
+  } = await import('../scripts/quit-prompt-acceptance.mjs');
+  const window = {
+    id: 41,
+    getNativeWindowHandle: () => Buffer.from([0x34, 0x12, 0, 0]),
+    getTitle: () => 'The Unfinished Shapes',
+    isDestroyed: () => false,
+  };
+  const BrowserWindow = {
+    getAllWindows: () => [window],
+    fromId: id => id === window.id ? window : null,
+  };
+  const originalResponse = { response: 0 };
+  let originalCalls = 0;
+  let originalPromise;
+  let passedOptions;
+  const dialog = {
+    showMessageBox: (_parent, options) => {
+      originalCalls++;
+      passedOptions = options;
+      originalPromise = new Promise(resolve => {
+        options.signal.addEventListener('abort', () => resolve(originalResponse), { once: true });
+      });
+      return originalPromise;
+    },
+  };
+  const app = {
+    isReady: () => true,
+    evaluate: async (fn, args) => fn({ app, dialog, BrowserWindow }, args),
+  };
+  const ownerWindow = { windowId: window.id, handleHex: '1234', title: 'The Unfinished Shapes' };
+  await installSyntheticPromptFixture(app, process.pid, ownerWindow, '__tusPromptTest', 'message');
+  const pending = dialog.showMessageBox(window, {
+    type: 'warning',
+    title: 'Codex activity may continue',
+    message: 'Codex may still be working in this conversation.',
+    detail: 'Native Goal status: active. Quitting TUS closes its Codex connection but does not confirm that a Goal or turn stopped. Keep the game open to pause or clear the Goal, or quit anyway.',
+    buttons: ['Keep the game open', 'Quit anyway'],
+    defaultId: 0,
+    cancelId: 0,
+  });
+  assert.equal(originalCalls, 1);
+  assert.equal(pending, originalPromise, 'the wrapper returns the real dialog Promise unchanged');
+  assert.equal(passedOptions.signal instanceof AbortSignal, true);
+  assert.equal(passedOptions.signal.aborted, false);
+  assert.equal(await abortSyntheticPromptFixture(app, process.pid, '__tusPromptTest', { ...ownerWindow, handleHex: '9999' }, 'message'), 'unknown');
+  assert.equal(passedOptions.signal.aborted, false, 'an identity mismatch never aborts the visible dialog');
+  assert.equal(await abortSyntheticPromptFixture(app, process.pid, '__tusPromptTest', ownerWindow, 'message'), 'aborted');
+  assert.deepEqual(await waitForSyntheticPromptResult(app, process.pid, '__tusPromptTest', ownerWindow), {
+    resolved: true,
+    rejected: false,
+    responseWasSafe: true,
+    mainProcessMatches: true,
+    invocationMatches: true,
+    ownerWindowMatches: true,
+    signalAborted: true,
+  });
+  assert.equal(await pending, originalResponse, 'the wrapper returns the original dialog response object');
 });
