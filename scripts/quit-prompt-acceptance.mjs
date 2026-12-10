@@ -136,14 +136,20 @@ const knownSyntheticPromptOptions = Object.freeze({
   cancelId: 0,
 });
 
+const unknownSyntheticPromptOptions = Object.freeze({
+  ...knownSyntheticPromptOptions,
+  message: 'The current Codex activity is unknown.',
+  detail: 'Codex state could not be confirmed. Keep the game open and reconnect to check the conversation, or quit anyway.',
+});
+
 function syntheticPromptExpectedOptions(fixtureKey, modifiedField) {
   if (fixtureKey === '__tusKnownPromptTest') return { ...knownSyntheticPromptOptions, buttons: [...knownSyntheticPromptOptions.buttons] };
   if (fixtureKey !== '__tusPromptTest' || !['message', 'detail'].includes(modifiedField)) {
     throw new Error('Only fixed synthetic prompt fixtures are supported.');
   }
   return {
-    ...knownSyntheticPromptOptions,
-    buttons: [...knownSyntheticPromptOptions.buttons],
+    ...unknownSyntheticPromptOptions,
+    buttons: [...unknownSyntheticPromptOptions.buttons],
     [modifiedField]: modifiedField === 'message' ? 'Modified activity message.' : 'Modified activity detail.',
   };
 }

@@ -668,12 +668,13 @@ test('UIA output drain stays bounded and cleanup reaps remain capped', async () 
 });
 
 
-test('synthetic prompt abort is fail-closed and preserves the real cancel response', async () => {
+test('synthetic offline prompt abort is fail-closed for each body field and preserves the real cancel response', async () => {
   const {
     installSyntheticPromptFixture,
     abortSyntheticPromptFixture,
     waitForSyntheticPromptResult,
   } = await import('../scripts/quit-prompt-acceptance.mjs');
+  const { createQuitConfirmation } = await import('../src/quit-guard.mjs');
   const window = {
     id: 41,
     getNativeWindowHandle: () => Buffer.from([0x34, 0x12, 0, 0]),
@@ -684,50 +685,103 @@ test('synthetic prompt abort is fail-closed and preserves the real cancel respon
     getAllWindows: () => [window],
     fromId: id => id === window.id ? window : null,
   };
-  const originalResponse = { response: 0 };
-  let originalCalls = 0;
-  let originalPromise;
-  let passedOptions;
-  const dialog = {
-    showMessageBox: (_parent, options) => {
-      originalCalls++;
-      passedOptions = options;
-      originalPromise = new Promise(resolve => {
-        options.signal.addEventListener('abort', () => resolve(originalResponse), { once: true });
-      });
-      return originalPromise;
-    },
-  };
-  const app = {
-    isReady: () => true,
-    evaluate: async (fn, args) => fn({ app, dialog, BrowserWindow }, args),
-  };
   const ownerWindow = { windowId: window.id, handleHex: '1234', title: 'The Unfinished Shapes' };
-  await installSyntheticPromptFixture(app, process.pid, ownerWindow, '__tusPromptTest', 'message');
-  const pending = dialog.showMessageBox(window, {
+  const offlineOptions = {
     type: 'warning',
     title: 'Codex activity may continue',
-    message: 'Codex may still be working in this conversation.',
-    detail: 'Native Goal status: active. Quitting TUS closes its Codex connection but does not confirm that a Goal or turn stopped. Keep the game open to pause or clear the Goal, or quit anyway.',
+    message: 'The current Codex activity is unknown.',
+    detail: 'Codex state could not be confirmed. Keep the game open and reconnect to check the conversation, or quit anyway.',
     buttons: ['Keep the game open', 'Quit anyway'],
     defaultId: 0,
     cancelId: 0,
-  });
-  assert.equal(originalCalls, 1);
-  assert.equal(pending, originalPromise, 'the wrapper returns the real dialog Promise unchanged');
-  assert.equal(passedOptions.signal instanceof AbortSignal, true);
-  assert.equal(passedOptions.signal.aborted, false);
-  assert.equal(await abortSyntheticPromptFixture(app, process.pid, '__tusPromptTest', { ...ownerWindow, handleHex: '9999' }, 'message'), 'unknown');
-  assert.equal(passedOptions.signal.aborted, false, 'an identity mismatch never aborts the visible dialog');
-  assert.equal(await abortSyntheticPromptFixture(app, process.pid, '__tusPromptTest', ownerWindow, 'message'), 'aborted');
-  assert.deepEqual(await waitForSyntheticPromptResult(app, process.pid, '__tusPromptTest', ownerWindow), {
-    resolved: true,
-    rejected: false,
-    responseWasSafe: true,
-    mainProcessMatches: true,
-    invocationMatches: true,
-    ownerWindowMatches: true,
-    signalAborted: true,
-  });
-  assert.equal(await pending, originalResponse, 'the wrapper returns the original dialog response object');
+  };
+
+  for (const modifiedField of ['detail', 'message']) {
+    const originalResponse = { response: 0 };
+    let originalCalls = 0;
+    let originalPromise;
+    let passedOptions;
+    const dialog = {
+      showMessageBox: (_parent, options) => {
+        originalCalls++;
+        passedOptions = options;
+        originalPromise = new Promise(resolve => {
+          options.signal.addEventListener('abort', () => resolve(originalResponse), { once: true });
+        });
+        return originalPromise;
+      },
+    };
+    const app = {
+      isReady: () => true,
+      evaluate: async (fn, args) => fn({ app, dialog, BrowserWindow }, args),
+    };
+
+    await installSyntheticPromptFixture(app, process.pid, ownerWindow, '__tusPromptTest', modifiedField);
+    try {
+      const fixtureShowMessageBox = dialog.showMessageBox;
+      let fixturePromise;
+      dialog.showMessageBox = (...args) => {
+        fixturePromise = fixtureShowMessageBox(...args);
+        return fixturePromise;
+      };
+      const confirm = createQuitConfirmation({
+        dialog,
+        getWindow: () => window,
+        isSmokeAutoConfirm: () => false,
+      });
+      const confirmation = confirm(null);
+
+      const modifiedValue = modifiedField === 'message'
+        ? 'Modified activity message.' : 'Modified activity detail.';
+      const expectedOptions = { ...offlineOptions, [modifiedField]: modifiedValue };
+      const actualOptions = { ...passedOptions };
+      delete actualOptions.signal;
+      assert.equal(originalCalls, 1);
+      assert.strictEqual(fixturePromise, originalPromise, 'the fixture returns the original dialog Promise unchanged');
+      assert.deepEqual(actualOptions, expectedOptions, 'the real offline quit state supplies the unmodified body field');
+      assert.equal(passedOptions.signal instanceof AbortSignal, true);
+      assert.equal(passedOptions.signal.aborted, false);
+
+      assert.equal(
+        await abortSyntheticPromptFixture(
+          app, process.pid, '__tusPromptTest', { ...ownerWindow, handleHex: '9999' }, modifiedField,
+        ),
+        'unknown',
+      );
+      assert.equal(passedOptions.signal.aborted, false, 'an identity mismatch never aborts the visible dialog');
+
+      const expectedBody = passedOptions[modifiedField];
+      passedOptions[modifiedField] = 'Unexpected activity text.';
+      assert.equal(
+        await abortSyntheticPromptFixture(app, process.pid, '__tusPromptTest', ownerWindow, modifiedField),
+        'unknown',
+        'a body mismatch never aborts the visible dialog',
+      );
+      assert.equal(passedOptions.signal.aborted, false);
+      passedOptions[modifiedField] = expectedBody;
+
+      assert.equal(
+        await abortSyntheticPromptFixture(app, process.pid, '__tusPromptTest', ownerWindow, modifiedField),
+        'aborted',
+      );
+      assert.deepEqual(await waitForSyntheticPromptResult(app, process.pid, '__tusPromptTest', ownerWindow), {
+        resolved: true,
+        rejected: false,
+        responseWasSafe: true,
+        mainProcessMatches: true,
+        invocationMatches: true,
+        ownerWindowMatches: true,
+        signalAborted: true,
+      });
+      assert.strictEqual(await fixturePromise, originalResponse, 'readback observes the original cancel response');
+      assert.equal(await confirmation, false, 'the real quit guard treats cancelId 0 as Keep open');
+    } finally {
+      await app.evaluate(({ dialog }) => {
+        const state = globalThis.__tusPromptTest;
+        if (state) dialog.showMessageBox = state.original;
+        delete globalThis.__tusPromptTest;
+      });
+    }
+  }
 });
+
