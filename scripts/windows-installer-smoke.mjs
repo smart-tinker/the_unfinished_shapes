@@ -184,8 +184,50 @@ if (handoffMode) {
   graphics.phase('native fullscreen controls, keyboard priority and world isolation');
   await fullscreenAcceptance(instance, page);
   graphics.phase('settings layout at minimum supported window and keyboard disclosure');
-  const originalWindowSize = await instance.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].getSize());
-  const originalViewport = await page.evaluate(() => ({ width: innerWidth, height: innerHeight }));
+  const readWindowGeometry = () => instance.evaluate(({ BrowserWindow }) => {
+    const win = BrowserWindow.getAllWindows()[0];
+    return {
+      bounds: win.getBounds(),
+      contentSize: win.getContentSize(),
+      zoomFactor: win.webContents.getZoomFactor(),
+      fullScreen: win.isFullScreen(),
+    };
+  });
+  const readViewportSnapshot = async () => {
+    let timer;
+    return Promise.race([
+      Promise.all([
+        page.evaluate(() => ({ width: innerWidth, height: innerHeight, devicePixelRatio })),
+        instance.evaluate(({ BrowserWindow, screen }) => {
+          const win = BrowserWindow.getAllWindows()[0];
+          const bounds = win.getBounds();
+          return {
+            size: win.getSize(),
+            contentSize: win.getContentSize(),
+            bounds,
+            zoomFactor: win.webContents.getZoomFactor(),
+            fullScreen: win.isFullScreen(),
+            scaleFactor: screen.getDisplayMatching(bounds).scaleFactor,
+          };
+        }),
+      ]).then(([viewport, window]) => ({ viewport, window })).catch(() => null),
+      new Promise(resolve => { timer = setTimeout(() => resolve(null), 1000); }),
+    ]).finally(() => clearTimeout(timer));
+  };
+  const originalWindowGeometry = await readWindowGeometry();
+  assert.equal(originalWindowGeometry.fullScreen, false, 'normal window geometry is captured after fullscreen exits');
+  assert.equal(originalWindowGeometry.zoomFactor, 1, 'native DIP and CSS viewport are compared at the default 1x content zoom');
+  const nativeContentSize = { width: originalWindowGeometry.contentSize[0], height: originalWindowGeometry.contentSize[1] };
+  try {
+    await page.waitForFunction(size => innerWidth === size.width && innerHeight === size.height, nativeContentSize, { timeout: 10000 });
+  } catch (error) {
+    console.log('TUS_VIEWPORT: baseline-sync-timeout ' + JSON.stringify({ expectedWindowGeometry: originalWindowGeometry, actual: await readViewportSnapshot() }));
+    throw error;
+  }
+  const originalViewport = await page.evaluate(() => ({ width: innerWidth, height: innerHeight, devicePixelRatio }));
+  assert.deepEqual([originalViewport.width, originalViewport.height], originalWindowGeometry.contentSize, 'the normal renderer viewport matches the native client area at 1x content zoom');
+  assert.ok(Number.isFinite(originalViewport.devicePixelRatio) && originalViewport.devicePixelRatio > 0, 'the pre-emulation device pixel ratio is captured');
+  assert.deepEqual(await readWindowGeometry(), originalWindowGeometry, 'native geometry remains stable while the renderer synchronizes after fullscreen');
   const testWindowSize = await instance.evaluate(({ BrowserWindow }) => {
     const win = BrowserWindow.getAllWindows()[0];
     win.setSize(1000, 700);
@@ -225,32 +267,25 @@ if (handoffMode) {
   await page.locator('#settings-close').click();
   await dpiSession.send('Emulation.clearDeviceMetricsOverride');
   await dpiSession.detach();
-  await instance.evaluate(({ BrowserWindow }, size) => BrowserWindow.getAllWindows()[0].setSize(size[0], size[1]), originalWindowSize);
+  await instance.evaluate(({ BrowserWindow }, bounds) => BrowserWindow.getAllWindows()[0].setBounds(bounds), originalWindowGeometry.bounds);
   try {
-    await page.waitForFunction(size => innerWidth === size.width && innerHeight === size.height, originalViewport);
+    await page.waitForFunction(expected => innerWidth === expected.width && innerHeight === expected.height && devicePixelRatio === expected.devicePixelRatio, originalViewport, { timeout: 30000 });
   } catch (error) {
-    let timer;
-    const snapshot = await Promise.race([
-      Promise.all([
-        page.evaluate(() => ({ width: innerWidth, height: innerHeight, devicePixelRatio })),
-        instance.evaluate(({ BrowserWindow, screen }) => {
-          const win = BrowserWindow.getAllWindows()[0];
-          const bounds = win.getBounds();
-          return {
-            size: win.getSize(),
-            contentSize: win.getContentSize(),
-            bounds,
-            scaleFactor: screen.getDisplayMatching(bounds).scaleFactor,
-          };
-        }),
-      ]).then(([viewport, window]) => ({ viewport, window })).catch(() => null),
-      new Promise(resolve => { timer = setTimeout(() => resolve(null), 1000); }),
-    ]);
-    clearTimeout(timer);
     console.log('TUS_VIEWPORT: restore-timeout ' + JSON.stringify({
       expectedViewport: originalViewport,
-      expectedWindowSize: originalWindowSize,
-      actual: snapshot,
+      expectedWindowSize: [originalWindowGeometry.bounds.width, originalWindowGeometry.bounds.height],
+      expectedWindowGeometry: originalWindowGeometry,
+      actual: await readViewportSnapshot(),
+    }));
+    throw error;
+  }
+  try {
+    assert.deepEqual(await readWindowGeometry(), originalWindowGeometry, 'exact outer and content geometry is restored');
+  } catch (error) {
+    console.log('TUS_VIEWPORT: restore-geometry-mismatch ' + JSON.stringify({
+      expectedViewport: originalViewport,
+      expectedWindowGeometry: originalWindowGeometry,
+      actual: await readViewportSnapshot(),
     }));
     throw error;
   }
