@@ -68,6 +68,8 @@ function safeExtractTiming(value) {
   }
   return {
     ipcToExtractCallMs: elapsed(value?.ipcEnteredAt, value?.extractCallAt),
+    extractCallToVerifyStartMs: elapsed(value?.extractCallAt, value?.verifyStartedAt),
+    verifyStartToFirstReadMs: elapsed(value?.verifyStartedAt, value?.firstReadAt),
     extractCallToDigestVerifiedMs: elapsed(value?.extractCallAt, value?.digestVerifiedAt),
     digestVerifiedToFirstZipPipelineMs: elapsed(value?.digestVerifiedAt, value?.firstZipPipelineAt),
     firstZipPipelineToEntry12Ms: elapsed(value?.firstZipPipelineAt, value?.entry12At),

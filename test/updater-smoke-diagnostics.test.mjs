@@ -461,10 +461,13 @@ test('TUS extraction timeline reports bounded monotonic phase intervals with saf
     extractTiming: {
       ipcEnteredAt: 1_000,
       extractCallAt: 1_025,
+      verifyStartedAt: 1_040,
+      firstReadAt: 1_055,
       digestVerifiedAt: 1_080,
       firstZipPipelineAt: 1_140,
       entry12At: 1_360,
       privatePath: 'C:/private/archive.zip',
+      bytesRead: 1234,
     },
     extractStreamSnapshot: {
       entrySequence: 12, compression: 'deflate',
@@ -478,6 +481,8 @@ test('TUS extraction timeline reports bounded monotonic phase intervals with saf
 
   assert.deepEqual(diagnostic.extractTiming, {
     ipcToExtractCallMs: 25,
+    extractCallToVerifyStartMs: 15,
+    verifyStartToFirstReadMs: 15,
     extractCallToDigestVerifiedMs: 55,
     digestVerifiedToFirstZipPipelineMs: 60,
     firstZipPipelineToEntry12Ms: 220,
@@ -497,6 +502,8 @@ test('TUS extraction timeline reports bounded monotonic phase intervals with saf
     extractTiming: {
       ipcEnteredAt: 100,
       extractCallAt: 90,
+      verifyStartedAt: 130_100,
+      firstReadAt: 130_099,
       digestVerifiedAt: 130_100,
       firstZipPipelineAt: 130_101,
       entry12At: 130_099,
@@ -505,13 +512,22 @@ test('TUS extraction timeline reports bounded monotonic phase intervals with saf
   }], { sha256: 'a'.repeat(64) }, 'candidate.zip', 'v0.1.0-rc11');
   assert.deepEqual(unsafe.extractTiming, {
     ipcToExtractCallMs: null,
+    extractCallToVerifyStartMs: null,
+    verifyStartToFirstReadMs: null,
     extractCallToDigestVerifiedMs: null,
     digestVerifiedToFirstZipPipelineMs: 1,
     firstZipPipelineToEntry12Ms: null,
     ipcToEntry12Ms: null,
     completedZipEntries: [],
   });
-  assert.doesNotMatch(JSON.stringify([diagnostic, unsafe]), /C:\/private|private-entry|ipcEnteredAt|firstZipPipelineAt/);
+  const [unobserved] = safeMainDiagnostics([{
+    stage: 'extract-archive', status: 'starting', extractTiming: {},
+  }], { sha256: 'a'.repeat(64) }, 'candidate.zip', 'v0.1.0-rc11');
+  assert.deepEqual([
+    unobserved.extractTiming.extractCallToVerifyStartMs,
+    unobserved.extractTiming.verifyStartToFirstReadMs,
+  ], [null, null]);
+  assert.doesNotMatch(JSON.stringify([diagnostic, unsafe, unobserved]), /C:\/private|private-entry|ipcEnteredAt|verifyStartedAt|firstReadAt|bytesRead|firstZipPipelineAt/);
 });
 
 test('TUS extraction snapshots localize bounded read, decode and write throughput per ZIP entry', () => {

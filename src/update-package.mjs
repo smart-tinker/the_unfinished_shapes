@@ -1011,7 +1011,19 @@ export async function extractVerifiedArchive({ filePath, directory, tag, assetNa
     try { await lstat(target); throw new Error('The update destination already exists. Choose another folder.'); }
     catch (error) { if (error.code !== 'ENOENT') throw error; }
     extraction.value = 'digest';
-    await verifyDownloadedFile({ filePath, sha256 });
+    let firstReadRecorded = false;
+    await verifyDownloadedFile({
+      filePath,
+      sha256,
+      onReadProgress: smokeBoundary ? progress => {
+        if (progress.phase === 'waiting-before-read') {
+          recordSmokeExtractTiming(smokeBoundary, 'verifyStartedAt', performance.now());
+        } else if (progress.phase === 'reading' && !firstReadRecorded) {
+          firstReadRecorded = true;
+          recordSmokeExtractTiming(smokeBoundary, 'firstReadAt', performance.now());
+        }
+      } : undefined,
+    });
     recordSmokeExtractTiming(smokeBoundary, 'digestVerifiedAt', performance.now());
     extraction.value = 'preflight';
     await mkdir(target, { recursive: false, mode: 0o700 });

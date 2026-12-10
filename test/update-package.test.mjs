@@ -1167,6 +1167,8 @@ test('smoke ZIP extraction reports bounded completion times through entry 15', a
     extractTiming: {
       ipcEnteredAt: performance.now(),
       extractCallAt: null,
+      verifyStartedAt: null,
+      firstReadAt: null,
       digestVerifiedAt: null,
       firstZipPipelineAt: null,
       entry12At: null,
@@ -1191,6 +1193,9 @@ test('smoke ZIP extraction reports bounded completion times through entry 15', a
     });
     assert.equal(await readFile(result.executablePath, 'utf8'), 'verified executable fixture');
     assert.equal(await readFile(path.join(result.target, 'private-entry-name-1.bin'), 'utf8'), 'entry fixture 1');
+    assert.ok(Number.isFinite(boundary.extractTiming.verifyStartedAt));
+    assert.ok(Number.isFinite(boundary.extractTiming.firstReadAt));
+    assert.ok(boundary.extractTiming.firstReadAt >= boundary.extractTiming.verifyStartedAt);
 
     boundary.extractTiming.privatePath = archive;
     boundary.extractTiming.privateEntryName = entries[0].name;
@@ -1201,12 +1206,18 @@ test('smoke ZIP extraction reports bounded completion times through entry 15', a
     }], { sha256 }, assetName, tag);
     const completed = diagnostic.extractTiming.completedZipEntries;
 
+    for (const elapsedMs of [
+      diagnostic.extractTiming.extractCallToVerifyStartMs,
+      diagnostic.extractTiming.verifyStartToFirstReadMs,
+    ]) {
+      assert.ok(Number.isSafeInteger(elapsedMs) && elapsedMs >= 0 && elapsedMs <= 120_000);
+    }
     assert.ok(Array.isArray(completed), 'completed ZIP entry timing reaches the safe log boundary');
     assert.deepEqual(completed.map(({ entrySequence }) => entrySequence), [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]);
     assert.ok(completed.every(({ elapsedMs }) => Number.isSafeInteger(elapsedMs) && elapsedMs >= 0 && elapsedMs <= 120_000));
     assert.ok(completed.every(({ elapsedMs }, index) => index === 0 || elapsedMs >= completed[index - 1].elapsedMs));
     assert.ok(completed.every(entry => Object.keys(entry).sort().join(',') === 'elapsedMs,entrySequence'));
-    assert.doesNotMatch(JSON.stringify(diagnostic), /private-candidate|private-entry-name|tus-update-entry-timing/);
+    assert.doesNotMatch(JSON.stringify(diagnostic), /private-candidate|private-entry-name|tus-update-entry-timing|verifyStartedAt|firstReadAt|bytesRead/);
   } finally {
     process.argv.length = 0;
     process.argv.push(...originalArgv);
