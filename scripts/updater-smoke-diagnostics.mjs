@@ -84,6 +84,7 @@ function safeExtractStreamSnapshot(value, previous, elapsedMs) {
   const entryCompressedSize = safeExtractStreamCount(value.entryCompressedSize);
   const entryUncompressedSize = safeExtractStreamCount(value.entryUncompressedSize);
   const compressedBytesRead = safeExtractStreamCount(value.compressedBytesRead);
+  const compressedReadBufferedBytes = safeExtractStreamCount(value.compressedReadBufferedBytes);
   const decodedBytes = safeExtractStreamCount(value.decodedBytes);
   const sinkBytesWritten = safeExtractStreamCount(value.sinkBytesWritten);
   const streamTiming = Object.hasOwn(value, 'streamTimingStage') ? {
@@ -129,6 +130,7 @@ function safeExtractStreamSnapshot(value, previous, elapsedMs) {
     entryCompressedSize,
     entryUncompressedSize,
     compressedBytesRead,
+    compressedReadBufferedBytes,
     decodedBytes,
     sourceReadableEnded: value.sourceReadableEnded === true,
     sinkWritableFinished: value.sinkWritableFinished === true,

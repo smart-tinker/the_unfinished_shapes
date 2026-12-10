@@ -129,6 +129,7 @@ export function safeZipExtractionStreamSnapshot(source, sink, entrySequence, ent
     entryCompressedSize: count(entry?.compressedSize, maxAssetBytes),
     entryUncompressedSize: count(entry?.uncompressedSize),
     compressedBytesRead: position(compressedSource, maxAssetBytes),
+    compressedReadBufferedBytes: count(compressedSource?.readableLength, maxAssetBytes),
     decodedBytes,
     sourceReadableEnded: source?.readableEnded === true,
     sinkWritableFinished: sink?.writableFinished === true,

@@ -534,7 +534,7 @@ test('TUS extraction snapshots localize bounded read, decode and write throughpu
   assert.deepEqual(first, {
     entrySequence: 12, compression: 'deflate',
     entryCompressedSize: 111_522_616, entryUncompressedSize: 249_832_448,
-    compressedBytesRead: 100, decodedBytes: 1_000,
+    compressedBytesRead: 100, compressedReadBufferedBytes: null, decodedBytes: 1_000,
     sourceReadableEnded: false, sinkWritableFinished: false, sinkClosed: false,
     sinkBytesWritten: 900, sinkWritableLength: 100, byteProgress: 'baseline',
     intervalMs: null, compressedReadBytesPerSecond: null,
@@ -597,6 +597,58 @@ test('TUS extraction snapshots localize bounded read, decode and write throughpu
   assert.equal(JSON.stringify([first, second, nextEntry, bounded]).includes('C:/private'), false);
 });
 
+
+test('TUS compressed ZIP input queue is bounded at the producer and safe log boundary', () => {
+  const manifestFile = { sha256: 'a'.repeat(64) };
+  const sourceSnapshot = compressedSource => updatePackage.safeZipExtractionStreamSnapshot(
+    { readableEnded: false, actualByteCount: 0 },
+    { writableFinished: false, closed: false, bytesWritten: 0, writableLength: 0 },
+    12,
+    { compressionMethod: 8, compressedSize: 100, uncompressedSize: 200 },
+    compressedSource,
+  );
+  const cases = [
+    [{ start: 0, pos: 10, readableLength: 256 }, 256],
+    [{ start: 0, pos: 10, readableLength: 0 }, 0],
+    [null, null],
+    [{ start: 0, pos: 10, readableLength: -1 }, null],
+    [{ start: 0, pos: 10, readableLength: 'private' }, null],
+    [{ start: 0, pos: 10, readableLength: Number.MAX_SAFE_INTEGER }, 500_000_000],
+  ];
+
+  for (const [compressedSource, expected] of cases) {
+    const raw = sourceSnapshot(compressedSource);
+    assert.equal(raw.compressedReadBufferedBytes, expected);
+    const [diagnostic] = safeMainDiagnostics([{
+      stage: 'extract-archive', status: 'starting',
+      extractStreamSnapshot: { ...raw, privatePath: 'C:/private/path', entryName: 'private-entry' },
+    }], manifestFile, 'candidate.zip', 'v0.1.0-rc11');
+    assert.equal(diagnostic.streamSnapshot.compressedReadBufferedBytes, expected);
+    assert.equal(JSON.stringify(diagnostic).includes('C:/private/path'), false);
+    assert.equal(JSON.stringify(diagnostic).includes('private-entry'), false);
+  }
+
+  const [unsafe] = safeMainDiagnostics([{
+    stage: 'extract-archive', status: 'starting',
+    extractStreamSnapshot: {
+      entrySequence: 12, compression: 'deflate',
+      compressedReadBufferedBytes: Number.MAX_SAFE_INTEGER,
+      privatePath: 'C:/private/path',
+    },
+  }], manifestFile, 'candidate.zip', 'v0.1.0-rc11');
+  assert.equal(unsafe.streamSnapshot.compressedReadBufferedBytes, 0xffff_ffff);
+  assert.equal(JSON.stringify(unsafe).includes('C:/private/path'), false);
+  const [invalid] = safeMainDiagnostics([{
+    stage: 'extract-archive', status: 'starting',
+    extractStreamSnapshot: {
+      entrySequence: 12, compression: 'deflate',
+      compressedReadBufferedBytes: 'C:/private/path',
+      privatePath: 'C:/private/path',
+    },
+  }], manifestFile, 'candidate.zip', 'v0.1.0-rc11');
+  assert.equal(invalid.streamSnapshot.compressedReadBufferedBytes, null);
+  assert.equal(JSON.stringify(invalid).includes('C:/private/path'), false);
+});
 
 test('TUS ZIP stream sampler takes one late sample before the unchanged extraction deadline', () => {
   assert.ok(updaterZipStreamSampleOffsetsMs.at(-1) < 120_000);
