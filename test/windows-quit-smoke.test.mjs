@@ -298,7 +298,9 @@ test('Windows UIA cached-name fixture exercises exact matching, mismatch and 64-
       /^TUS_UIA_CHILD: phase-(?:child-name-done-[0-9]+|next-sibling-done-[0-9]+)$/.test(line) ? index : last, -1);
     const resultIndex = output.findIndex(line => /^TUS_UIA_CHILD: (?:matched-[01]|mismatch)$/.test(line));
     const result = (outcome, terminalIndex = resultIndex) => ({
-      outcome, scanCompleteIndex, scanCompleteCount, lastTraversalIndex, terminalIndex,
+      outcome, scanCompleteIndex, scanCompleteCount, lastTraversalIndex,
+      lastTraversalMarker: lastTraversalIndex >= 0 ? output[lastTraversalIndex] : null,
+      terminalIndex,
     });
     if (!output.includes('TUS_UIA_FIXTURE: walker-ready')) return result('fixture-not-ready');
     if (exitCode === 17 && output.includes('TUS_UIA_FIXTURE: uncached-name-read-used')) {
@@ -324,6 +326,10 @@ test('Windows UIA cached-name fixture exercises exact matching, mismatch and 64-
     assert.ok(result.terminalIndex > result.scanCompleteIndex,
       'matching or mismatch output follows scan completion');
   }
+  assert.equal(observed[3].lastTraversalMarker, 'TUS_UIA_CHILD: phase-next-sibling-done-63',
+    'the 64th child sibling lookup is observed before overflow is rejected');
+  assert.ok(observed[3].lastTraversalIndex >= 0 && observed[3].lastTraversalIndex < observed[3].terminalIndex,
+    'overflow is returned after the child-64 boundary and before unavailable');
   assert.equal(observed[3].scanCompleteCount, 0,
     'a truncated overflow scan emits no completion marker');
   assert.ok(observed[3].scanCompleteIndex < 0,
