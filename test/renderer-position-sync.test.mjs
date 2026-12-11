@@ -360,9 +360,9 @@ test('held D reaches the platform when two server syncs precede the next rendere
   const jumpStartedAt = 1250;
   const trace = { active: true, startedAt: jumpStartedAt, captureRafFrames: true, rafFrames: [], droppedRafFrames: 0 };
   Object.assign(h.context, {
-    Date, MAX_SMOKE_RAF_FRAMES: 8, smokeMovementFrameSequence: 0, latestSmokeMovementFrame: null,
+    Date, MAX_SMOKE_RAF_FRAMES: 512, smokeMovementFrameSequence: 0, smokeMoveRequestSequence: 0, latestSmokeMovementFrame: null,
     clock: { getDelta: () => 0.25 }, performance: { now: () => now },
-    movePlayer, WALK_SPEED, worldState: { objects: initialState.objects },
+    movePlayer, WALK_SPEED, worldState: initialState,
     playerPosition: { x: 14.4, y: 0, z: 0 }, playerVelocityY: 0, jumpRequested: false,
     localMovementVersion: 0, latestStateRevision: initialState.revision, meId: 'alice', lastPosition: '',
     keys: new Set(), scene: {}, camera: {}, controls: { update() {} }, updateBeaconLabels() {},
