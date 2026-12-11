@@ -222,12 +222,13 @@ test('native quit prompt body uses exact message text and bounded STA UI Automat
   assert.match(uia, /GetNextSibling/);
   assert.match(uia, /detail/);
   assert.match(uia, /TUS_UIA_CHILD: phase-fromhandle-start/);
-  for (const marker of ['phase-child-start', 'phase-payload-read-start', 'phase-payload-parse-start', 'phase-payload-decode-start', 'phase-payload-decode-done', 'phase-payload-json-start', 'phase-payload-json-done', 'phase-addtype-types-start', 'phase-addtype-client-start', 'phase-first-child-start', 'phase-child-name-start', 'phase-next-sibling-start']) {
+  for (const marker of ['phase-child-start', 'phase-payload-read-start', 'phase-payload-parse-start', 'phase-payload-decode-start', 'phase-payload-decode-done', 'phase-payload-json-start', 'phase-payload-json-done', 'phase-addtype-types-start', 'phase-addtype-client-start', 'phase-first-child-start']) {
     assert.ok(uia.includes('TUS_UIA_CHILD: ' + marker), 'UIA child reports ' + marker);
   }
+  for (const phase of ['child-name-start', 'child-name-done', 'next-sibling-start', 'next-sibling-done']) {
+    assert.ok(uia.includes("'TUS_UIA_CHILD: phase-" + phase + "-' + $childOrdinal"), 'UIA child reports bounded indexed phase ' + phase);
+  }
   assert.match(uia, /TUS_UIA_CHILD: phase-first-child-start/);
-  assert.match(uia, /TUS_UIA_CHILD: phase-child-name-start/);
-  assert.match(uia, /TUS_UIA_CHILD: phase-next-sibling-start/);
   assert.match(uia, /Test-ExpectedPromptDetail/);
   assert.match(uia, /\[ValidateSet\('STA','MTA'\)\]\[string\]\$Apartment = 'MTA'/);
   assert.match(uia, /NonInteractive -' \+ \$Apartment \+ ' -EncodedCommand/);
@@ -395,6 +396,12 @@ test('safe UIA failure classification distinguishes a child that reached the win
     const outcome = 'prompt-reader-timeout-phase-' + phase;
     assert.equal(safeUiFailureOutcome([outcome]), outcome);
   }
+  for (const phase of ['child-name-start-0', 'child-name-done-63', 'next-sibling-start-0', 'next-sibling-done-63']) {
+    const outcome = 'prompt-reader-timeout-phase-' + phase;
+    assert.equal(safeUiFailureOutcome([outcome]), outcome);
+  }
+  assert.equal(safeUiFailureOutcome(['prompt-reader-timeout-phase-next-sibling-done-64']), 'probe-failed',
+    'out-of-range ordinals do not become safe timeout phases');
   assert.equal(safeUiFailureOutcome(['prompt-reader-timeout-phase-first-child-start', 'prompt-expected-body-timeout']),
     'prompt-reader-timeout-phase-first-child-start', 'the reader timeout phase wins over the generic body-timeout status');
   assert.equal(safeUiFailureOutcome(['prompt-reader-timeout-phase-first-child-start', 'prompt-expected-body-mismatch']),
@@ -423,11 +430,23 @@ test('owner and captured prompt probes are bounded, safe, and diagnostic-only', 
       assert.equal(safeUiDiagnosticLine(line), line);
     }
   }
+  const promptReasons = ['not-run-no-budget', 'identity-mismatch', 'ambiguous-native-result'];
+  for (const reason of promptReasons) {
+    const line = 'TUS_UIA_DIAG: prompt-window-wm-null-reason=' + reason;
+    assert.equal(safeUiDiagnosticLine(line), line);
+    assert.equal(
+      safeUiFailureOutcome(['window-api-ready', line]),
+      'window-api-ready-no-status',
+      'the reason diagnostic cannot change the UI action outcome',
+    );
+  }
   for (const line of [
     'TUS_UIA_DIAG: owner-window-wm-null=responsive C:\\private',
     'TUS_UIA_DIAG: owner-window-wm-null=blocked',
     'TUS_UIA_DIAG: prompt-window-wm-null=responsive C:\\private',
     'TUS_UIA_DIAG: prompt-window-wm-null=blocked',
+    'TUS_UIA_DIAG: prompt-window-wm-null-reason=other',
+    'TUS_UIA_DIAG: prompt-window-wm-null-reason=identity-mismatch C:\\private',
     'The Unfinished Shapes at C:\\private',
   ]) assert.equal(safeUiDiagnosticLine(line), null);
   for (const name of ['owner-window-wm-null', 'prompt-window-wm-null']) {
@@ -456,7 +475,9 @@ test('owner and captured prompt probes are bounded, safe, and diagnostic-only', 
   assert.match(promptSend, /uint timeout = Math\.Min\(250u, timeoutMilliseconds\)/);
   assert.match(promptSend, /SendMessageTimeoutCommand\(promptWindow, WM_NULL,[\s\S]*?SMTO_ABORTIFHUNG\s*\|\s*SMTO_BLOCK,\s*timeout,\s*out ignored\)/);
   assert.match(windowsUI, /SetLastErrorNative\(ERROR_SUCCESS\);[\s\S]*?IntPtr sent = send\(\);[\s\S]*?Marshal\.GetLastWin32Error\(\)/);
-  assert.match(windowsUI, /return error == ERROR_TIMEOUT \? "timeout" : "unknown"/);
+  assert.match(windowsUI, /if \(error == ERROR_TIMEOUT\) return "timeout"/);
+  assert.match(windowsUI, /reason = "ambiguous-native-result";/);
+  assert.match(promptSend, /out string reason/);
   assert.match(windowsUI, /GetWindowTextNative\(dialog, title, title\.Capacity\)/);
   assert.match(windowsUI, /String\.Equals\(title\.ToString\(\), "Codex activity may continue"/);
   assert.match(windowsUI, /finalThreadId != initialThreadId/);
@@ -467,7 +488,9 @@ test('owner and captured prompt probes are bounded, safe, and diagnostic-only', 
   assert.match(reader, /Math\.Min\(250, remaining\)/);
   assert.match(reader, /if \(fromHandleDone\) status = "unknown"/);
   assert.match(reader, /handle = \$WindowHandle\.ToInt64\(\)/);
-  assert.match(reader, /promptWindowProbe\(expectedProcessId, expectedOwnerHandle, promptWindowHandle, timeout\)/);
+  assert.match(reader, /promptWindowProbe\(expectedProcessId, expectedOwnerHandle, promptWindowHandle, timeout, out reason\)/);
+  assert.match(reader, /PromptWindowProbeReason/);
+  assert.match(reader, /\$Apartment -eq 'MTA'[^\n]*PromptWindowProbeStatus -eq 'unknown'[^\n]*FromHandlePending/);
   assert.match(reader, /ExpectedOwnerHandle, \$WindowHandle, \$ownerWindowProbe, \$promptWindowProbe/);
   assert.match(reader, /TUS_UIA_DIAG: owner-window-wm-null=/);
   assert.match(reader, /TUS_UIA_DIAG: prompt-window-wm-null=/);
