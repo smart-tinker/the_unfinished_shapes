@@ -167,7 +167,7 @@ test('Windows UIA child scan rejects an expected message and detail beyond child
   const childEnd = source.indexOf("\n'@", childStart);
   assert.ok(childStart >= 0 && childEnd > childStart, 'the production child script is present');
   const childScript = source.slice(childStart + "$childScript = @'\n".length, childEnd);
-  const scanStart = childScript.indexOf('$cacheRequest = New-Object System.Windows.Automation.CacheRequest');
+  const scanStart = childScript.indexOf('$expected = @($payload.expectedMessages)');
   const scanEnd = childScript.indexOf('\n} catch {', scanStart);
   assert.ok(scanStart >= 0 && scanEnd > scanStart, 'the production scan and matcher are present');
   const productionWalker = '$walker = [System.Windows.Automation.TreeWalker]::ControlViewWalker';
@@ -223,7 +223,7 @@ test('Windows UIA cached-name fixture exercises exact matching, mismatch and 64-
   const childEnd = source.indexOf("\n'@", childStart);
   assert.ok(childStart >= 0 && childEnd > childStart, 'the production child script is present');
   const childScript = source.slice(childStart + "$childScript = @'\n".length, childEnd);
-  const scanStart = childScript.indexOf('$cacheRequest = New-Object System.Windows.Automation.CacheRequest');
+  const scanStart = childScript.indexOf('$expected = @($payload.expectedMessages)');
   const scanEnd = childScript.indexOf('\n} catch {', scanStart);
   assert.ok(scanStart >= 0 && scanEnd > scanStart, 'the production scan and matcher are present');
   const productionWalker = '$walker = [System.Windows.Automation.TreeWalker]::ControlViewWalker';
