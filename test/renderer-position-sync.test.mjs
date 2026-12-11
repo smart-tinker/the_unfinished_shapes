@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { readFileSync } from 'node:fs';\nimport { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { createWorldServer } from '../src/server.mjs';
@@ -290,7 +290,12 @@ test('grounded D input posts the final clamped step to the island edge', async t
     posts.push({ route, method, command, ...response });
     return response.body;
   };
-  h.load('renderer.setAnimationLoop(() => {', String.fromCharCode(10) + '  });');
+  const rendererSource = readFileSync(new URL('../src/renderer.mjs', import.meta.url), 'utf8');
+  const frameStart = rendererSource.indexOf('renderer.setAnimationLoop(() => {');
+  const frameEndMarker = String.fromCharCode(10) + '  });';
+  const frameEnd = rendererSource.indexOf(frameEndMarker, frameStart);
+  assert.ok(frameStart >= 0 && frameEnd > frameStart, 'production renderer frame callback is available');
+  h.run(rendererSource.slice(frameStart, frameEnd + frameEndMarker.length));
   h.load("window.addEventListener('keydown', event => {", "window.addEventListener('keyup', event =>");
   h.dispatchWindowEvent('keydown', { code: 'KeyD', key: 'd', repeat: false, preventDefault() {} });
   h.run('runRafFrame()');
