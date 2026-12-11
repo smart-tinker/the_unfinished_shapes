@@ -343,11 +343,20 @@ async function waitForState(predicate, description, timeoutMs = 10000) {
   }
   throw new Error('Timed out waiting for ' + description + '; players=' + JSON.stringify(last));
 }
-async function connect(client) {
+async function connect(client, returningProfile = false) {
   const page = client.page;
-  await page.waitForFunction(() => document.querySelector('#connection')?.textContent !== 'Connecting');
+  await page.waitForFunction(() => {
+    const status = document.querySelector('#connection')?.textContent || '';
+    return status.includes('World connected') || status.includes('World offline');
+  });
   await page.locator('#settings-open').click();
-  await page.waitForFunction(() => document.querySelector('#settings').open);
+  const settingsDialogVisible = await page.locator('#settings[open]').isVisible();
+  if (returningProfile) {
+    const serverUrlRestored = await page.locator('#server-url').inputValue() === url;
+    console.log('TUS_RETURNING_PROFILE_SETTINGS ' + JSON.stringify({ settingsDialogVisible, serverUrlRestored }));
+    assert.equal(serverUrlRestored, true, 'returning profile restores the saved world URL');
+  }
+  assert.equal(settingsDialogVisible, true, 'Settings dialog is open before editing world settings');
   await page.locator('#server-url').fill(url);
   await page.locator('#token').fill(tokens[client.id]);
   await page.locator('#save-world').click();
@@ -357,13 +366,13 @@ async function connect(client) {
   await page.evaluate(() => document.activeElement?.blur());
   assert.equal(await page.locator('#role').textContent(), 'Role: builder');
 }
-async function launch(id) {
+async function launch(id, returningProfile = false) {
   const executable = process.env.TUS_SMOKE_EXECUTABLE;
   const app = await electron.launch({ ...(executable ? { executablePath: path.resolve(executable) } : {}), args: [...(executable ? [] : ['.']), '--no-sandbox', '--use-gl=angle', '--use-angle=swiftshader', '--tus-smoke-confirm-quit'], env: { ...process.env, TUS_DATA_DIR: path.join(dir, id) }, timeout: 30000 });
   const client = { id, app }; clients.push(client);
   client.page = await app.firstWindow();
   client.graphics = await observeGraphics(client.page, { label: id });
-  await connect(client);
+  await connect(client, returningProfile);
   return client;
 }
 async function focus(client) {
@@ -678,7 +687,7 @@ await withSmokeCleanup(async () => {
   assert.deepEqual(restored.players.find(player => player.id === 'alice').position, beforeRestart.players.find(player => player.id === 'alice').position, 'server restart preserves the last accepted player position');
   assert.deepEqual(restored.players.map(p => p.id).sort(), ['alice', 'bob']);
   await close(bob);
-  const returning = await launch('bob');
+  const returning = await launch('bob', true);
   await returning.page.waitForFunction(revision => Number(document.querySelector('#revision').textContent.split(' ')[1]) >= revision, restored.revision);
   await select(returning, restored.objects[0]);
   assert.equal(await returning.page.locator('#edit-size-x').inputValue(), '5');
@@ -724,7 +733,7 @@ await withSmokeCleanup(async () => {
   const offlineBob = await waitForState(snapshot => Array.isArray(snapshot.onlinePlayerIds) && !snapshot.onlinePlayerIds.includes('bob'), 'Bob to disappear after disconnect', 15000);
   assert.ok(offlineBob.players.some(player => player.id === 'bob'), 'offline player data remains saved');
   assert.deepEqual(offlineBob.players.find(player => player.id === 'bob').position, savedBobPosition, 'disconnect preserves Bob’s last position');
-  const reconnectedBob = await launch('bob');
+  const reconnectedBob = await launch('bob', true);
   await waitForState(snapshot => snapshot.onlinePlayerIds.includes('bob'), 'Bob to reconnect');
   assert.deepEqual((await state('alice')).players.find(player => player.id === 'bob').position, savedBobPosition, 'reconnect restores Bob at his saved position');
   await reconnectedBob.graphics.assertHealthy();
