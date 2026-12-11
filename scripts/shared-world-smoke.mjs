@@ -141,17 +141,25 @@ async function keyTrace(page, phase, startedAt) {
         typing: ['INPUT', 'TEXTAREA'].includes(document.activeElement?.tagName) || Boolean(document.querySelector('#settings')?.open),
         hud: coordinates(),
       });
-      const trace = { initial: sample(), events: [], dropped: 0 };
+      const hud = document.querySelector('#coordinates');
+      if (!hud) return { available: false, reason: 'hud-unavailable' };
+      const trace = { initial: sample(), events: [], dropped: 0, dHeld: false, hudMutationsDuringD: { count: 0, firstOffsets: [] } };
+      const observer = new MutationObserver(() => {
+        if (!trace.dHeld) return;
+        trace.hudMutationsDuringD.count++;
+        if (trace.hudMutationsDuringD.firstOffsets.length < 8) trace.hudMutationsDuringD.firstOffsets.push(Date.now() - startedAt);
+      });
+      observer.observe(hud, { childList: true, characterData: true, subtree: true });
       const record = (type, event) => {
         if (trace.events.length >= 24) { trace.dropped++; return; }
-        trace.events.push({ type, ...sample(), ...(event ? { code: 'KeyD', trusted: event.isTrusted, repeat: Boolean(event.repeat) } : {}) });
+        trace.events.push({ type, ...sample(), ...(event ? { code: 'KeyD', dKey: event.key.toLowerCase() === 'd', trusted: event.isTrusted, repeat: Boolean(event.repeat) } : {}) });
       };
       const handlers = {
-        keydown: event => { if (event.code === 'KeyD') record('keydown', event); },
-        keyup: event => { if (event.code === 'KeyD') record('keyup', event); },
+        keydown: event => { if (event.key.toLowerCase() === 'd') trace.dHeld = true; if (event.code === 'KeyD') record('keydown', event); },
+        keyup: event => { if (event.key.toLowerCase() === 'd') trace.dHeld = false; if (event.code === 'KeyD') record('keyup', event); },
         focus: () => record('focus', null),
-        blur: () => record('blur', null),
-        visibility: () => record('visibility', null),
+        blur: () => { trace.dHeld = false; record('blur', null); },
+        visibility: () => { if (document.visibilityState !== 'visible') trace.dHeld = false; record('visibility', null); },
       };
       window.addEventListener('keydown', handlers.keydown, true);
       window.addEventListener('keyup', handlers.keyup, true);
@@ -159,6 +167,7 @@ async function keyTrace(page, phase, startedAt) {
       window.addEventListener('blur', handlers.blur, true);
       document.addEventListener('visibilitychange', handlers.visibility, true);
       trace.remove = () => {
+        observer.disconnect();
         window.removeEventListener('keydown', handlers.keydown, true);
         window.removeEventListener('keyup', handlers.keyup, true);
         window.removeEventListener('focus', handlers.focus, true);
@@ -171,7 +180,7 @@ async function keyTrace(page, phase, startedAt) {
     const trace = window[name];
     if (!trace) return { available: false, reason: 'not-installed' };
     trace.remove();
-    const result = { available: true, initial: trace.initial, events: trace.events, dropped: trace.dropped };
+    const result = { available: true, initial: trace.initial, events: trace.events, dropped: trace.dropped, hudMutationsDuringD: trace.hudMutationsDuringD };
     delete window[name];
     return result;
   }, { phase, startedAt });
