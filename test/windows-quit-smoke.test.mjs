@@ -291,23 +291,49 @@ test('Windows UIA cached-name fixture exercises exact matching, mismatch and 64-
       stdout = String(error?.stdout ?? '');
     }
     const output = stdout.split(/\r?\n/);
-    if (!output.includes('TUS_UIA_FIXTURE: walker-ready')) return 'fixture-not-ready';
+    const scanCompleteMarker = 'TUS_UIA_CHILD: phase-scan-complete';
+    const scanCompleteIndex = output.indexOf(scanCompleteMarker);
+    const scanCompleteCount = output.filter(line => line === scanCompleteMarker).length;
+    const lastTraversalIndex = output.reduce((last, line, index) =>
+      /^TUS_UIA_CHILD: phase-(?:child-name-done-[0-9]+|next-sibling-done-[0-9]+)$/.test(line) ? index : last, -1);
+    const resultIndex = output.findIndex(line => /^TUS_UIA_CHILD: (?:matched-[01]|mismatch)$/.test(line));
+    const result = (outcome, terminalIndex = resultIndex) => ({
+      outcome, scanCompleteIndex, scanCompleteCount, lastTraversalIndex,
+      lastTraversalMarker: lastTraversalIndex >= 0 ? output[lastTraversalIndex] : null,
+      terminalIndex,
+    });
+    if (!output.includes('TUS_UIA_FIXTURE: walker-ready')) return result('fixture-not-ready');
     if (exitCode === 17 && output.includes('TUS_UIA_FIXTURE: uncached-name-read-used')) {
-      return 'uncached-name-read-used';
+      return result('uncached-name-read-used');
     }
-    if (exitCode === 18 || output.includes('TUS_UIA_FIXTURE: other-error')) return 'fixture-error';
-    if (exitCode === 0 && output.includes('TUS_UIA_CHILD: matched-0')) return 'matched-0';
-    if (exitCode === 0 && output.includes('TUS_UIA_CHILD: mismatch')) return 'mismatch';
+    if (exitCode === 18 || output.includes('TUS_UIA_FIXTURE: other-error')) return result('fixture-error');
+    if (exitCode === 0 && output.includes('TUS_UIA_CHILD: matched-0')) return result('matched-0');
+    if (exitCode === 0 && output.includes('TUS_UIA_CHILD: mismatch')) return result('mismatch');
     if (exitCode === 1 && output.includes('unavailable') && !output.includes('TUS_UIA_CHILD: mismatch')) {
-      return 'unavailable';
+      return result('unavailable', output.indexOf('unavailable'));
     }
-    return 'fixture-error';
+    return result('fixture-error');
   };
 
   const observed = [];
   for (const scenario of scenarios) observed.push(await runScenario(scenario.names));
-  assert.deepEqual(observed, scenarios.map(scenario => scenario.outcome),
+  assert.deepEqual(observed.map(result => result.outcome), scenarios.map(scenario => scenario.outcome),
     'the production scan reads cached Name while preserving exact match, mismatch and overflow outcomes');
+  for (const result of observed.slice(0, 3)) {
+    assert.equal(result.scanCompleteCount, 1, 'a complete bounded traversal emits one completion marker');
+    assert.ok(result.lastTraversalIndex >= 0 && result.scanCompleteIndex > result.lastTraversalIndex,
+      'scan completion follows the last captured child traversal');
+    assert.ok(result.terminalIndex > result.scanCompleteIndex,
+      'matching or mismatch output follows scan completion');
+  }
+  assert.equal(observed[3].lastTraversalMarker, 'TUS_UIA_CHILD: phase-next-sibling-done-63',
+    'the 64th child sibling lookup is observed before overflow is rejected');
+  assert.ok(observed[3].lastTraversalIndex >= 0 && observed[3].lastTraversalIndex < observed[3].terminalIndex,
+    'overflow is returned after the child-64 boundary and before unavailable');
+  assert.equal(observed[3].scanCompleteCount, 0,
+    'a truncated overflow scan emits no completion marker');
+  assert.ok(observed[3].scanCompleteIndex < 0,
+    'the fail-closed overflow path never claims scan completion');
 });
 
 test('native quit prompt body uses exact message text and bounded STA UI Automation', async () => {
@@ -503,7 +529,7 @@ test('safe UIA failure classification distinguishes a child that reached the win
   const { safeUiFailureOutcome } = await import('../scripts/quit-prompt-acceptance.mjs');
   assert.equal(typeof safeUiFailureOutcome, 'function', 'failure classification is available');
   assert.equal(safeUiFailureOutcome(['script-start', 'window-api-ready']) === 'window-api-ready-no-status', true);
-  for (const phase of ['first-child-start', 'child-name-start', 'next-sibling-start']) {
+  for (const phase of ['first-child-start', 'child-name-start', 'next-sibling-start', 'scan-complete']) {
     const outcome = 'prompt-reader-timeout-phase-' + phase;
     assert.equal(safeUiFailureOutcome([outcome]), outcome);
   }

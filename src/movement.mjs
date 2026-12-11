@@ -4,6 +4,7 @@ export const SHAPE_TYPES = ['stairs','ramp'];
 export const SHAPE_DIRECTIONS = ['north','east','south','west'];
 export const SHAPE_DEFAULT_SIZES = {stairs:{x:8,y:2,z:4},ramp:{x:4,y:2,z:8}};
 const PLAYER_RADIUS = 0.32;
+export const PLAYER_BOUNDARY = WORLD_SIZE / 2 - PLAYER_RADIUS;
 const PLAYER_HEIGHT = 1.62;
 
 export function playerOccupiesObject(player, object) {
@@ -28,7 +29,7 @@ export function shapeDimensionsValid(type, direction, size) {
 }
 
 function islandPosition(start, requested) {
-  const limit = WORLD_SIZE / 2 - PLAYER_RADIUS;
+  const limit = PLAYER_BOUNDARY;
   if (start > limit) return Math.min(start, Math.max(limit, requested));
   if (start < -limit) return Math.max(start, Math.min(-limit, requested));
   return Math.max(-limit, Math.min(limit, requested));
