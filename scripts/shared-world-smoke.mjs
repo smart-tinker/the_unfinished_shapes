@@ -104,6 +104,21 @@ async function installJumpTrace(client) {
       return { x: match ? Number(match[1]) : null, y: match ? Number(match[2]) : null, z: match ? Number(match[3]) : null,
         uiRevision: revision && Number.isSafeInteger(Number(revision[1])) ? Number(revision[1]) : null };
     };
+    const observeHudGate = () => {
+      if (trace.hudGate !== null) return;
+      const value = hud();
+      if (Number.isFinite(value.x) && value.x >= 15 && value.x < 17 && Number.isFinite(value.y) && value.y > 0) {
+        const at = Date.now();
+        trace.gateAt = at;
+        trace.hudGate = { at, ...value };
+        trace.hudObserver.disconnect();
+      }
+    };
+    const coordinates = document.querySelector('#coordinates');
+    if (coordinates) {
+      trace.hudObserver = new MutationObserver(observeHudGate);
+      trace.hudObserver.observe(coordinates, { childList: true, characterData: true, subtree: true });
+    }
     // shortcut: 128 events and 64 state samples, increase only if a slow 5s run reaches either cap.
     const record = (type, fields = {}) => {
       if (!trace.active) return;
@@ -213,7 +228,11 @@ async function stopJumpTraceWindow(client, trace, gateAt) {
   trace.gateAt = gateAt; trace.stopped = true;
   await client.page.evaluate(gateAt => {
     const current = window.__TUS_SMOKE_JUMP_TRACE_STATE;
-    if (current) { current.gateAt = gateAt; current.captureRafFrames = false; }
+    if (current) {
+      current.gateAt = gateAt;
+      current.captureRafFrames = false;
+      current.hudObserver?.disconnect();
+    }
   }, gateAt).catch(() => {});
 }
 async function reportJumpTrace(client, trace, gateResult, gateAt, initialSnapshot, landingResult = 'not-reached') {
@@ -324,11 +343,20 @@ async function waitForState(predicate, description, timeoutMs = 10000) {
   }
   throw new Error('Timed out waiting for ' + description + '; players=' + JSON.stringify(last));
 }
-async function connect(client) {
+async function connect(client, returningProfile = false) {
   const page = client.page;
-  await page.waitForFunction(() => document.querySelector('#connection')?.textContent !== 'Connecting');
+  await page.waitForFunction(() => {
+    const status = document.querySelector('#connection')?.textContent || '';
+    return status.includes('World connected') || status.includes('World offline');
+  });
   await page.locator('#settings-open').click();
-  await page.waitForFunction(() => document.querySelector('#settings').open);
+  const settingsDialogVisible = await page.locator('#settings[open]').isVisible();
+  if (returningProfile) {
+    const serverUrlRestored = await page.locator('#server-url').inputValue() === url;
+    console.log('TUS_RETURNING_PROFILE_SETTINGS ' + JSON.stringify({ settingsDialogVisible, serverUrlRestored }));
+    assert.equal(serverUrlRestored, true, 'returning profile restores the saved world URL');
+  }
+  assert.equal(settingsDialogVisible, true, 'Settings dialog is open before editing world settings');
   await page.locator('#server-url').fill(url);
   await page.locator('#token').fill(tokens[client.id]);
   await page.locator('#save-world').click();
@@ -338,13 +366,13 @@ async function connect(client) {
   await page.evaluate(() => document.activeElement?.blur());
   assert.equal(await page.locator('#role').textContent(), 'Role: builder');
 }
-async function launch(id) {
+async function launch(id, returningProfile = false) {
   const executable = process.env.TUS_SMOKE_EXECUTABLE;
   const app = await electron.launch({ ...(executable ? { executablePath: path.resolve(executable) } : {}), args: [...(executable ? [] : ['.']), '--no-sandbox', '--use-gl=angle', '--use-angle=swiftshader', '--tus-smoke-confirm-quit'], env: { ...process.env, TUS_DATA_DIR: path.join(dir, id) }, timeout: 30000 });
   const client = { id, app }; clients.push(client);
   client.page = await app.firstWindow();
   client.graphics = await observeGraphics(client.page, { label: id });
-  await connect(client);
+  await connect(client, returningProfile);
   return client;
 }
 async function focus(client) {
@@ -517,28 +545,24 @@ await withSmokeCleanup(async () => {
   await alice.page.keyboard.down('d');
   await alice.page.keyboard.down('Space');
   await startJumpTraceWindow(alice, jumpTrace);
-  let gateAt, gateResult = 'timeout';
+  let gateAt, gateResult = 'timeout', keyupFailed = false;
   try {
-    await alice.page.waitForFunction(() => {
-      const parts = document.querySelector('#coordinates')?.textContent.split(' · ');
-      const x = Number(parts?.[0]?.slice(2)), y = Number(parts?.[1]?.slice(2)), z = Number(parts?.[2]?.slice(2));
-      const qualifies = Number.isFinite(x) && Number.isFinite(y) && x >= 15 && x < 17 && y > 0;
-      const trace = window.__TUS_SMOKE_JUMP_TRACE_STATE;
-      if (qualifies && trace && trace.hudGate === null) {
-        const at = Date.now(), revision = /^REV (\d+)$/.exec(document.querySelector('#revision')?.textContent || '');
-        trace.gateAt = at;
-        trace.hudGate = { at, x, y, z, uiRevision: revision && Number.isSafeInteger(Number(revision[1])) ? Number(revision[1]) : null };
-      }
-      return qualifies;
-    }, undefined, { polling: 'raf', timeout: 5000 });
+    await alice.page.waitForFunction(() => Boolean(window.__TUS_SMOKE_JUMP_TRACE_STATE?.hudGate),
+      undefined, { polling: 'raf', timeout: 5000 });
     gateResult = 'airborne';
   } catch {
     gateResult = 'timeout';
   } finally {
-    gateAt = Date.now();
+    const keyupResults = await Promise.allSettled([
+      alice.page.keyboard.up('Space'),
+      alice.page.keyboard.up('d'),
+    ]);
+    keyupFailed = keyupResults.some(result => result.status === 'rejected');
+    gateAt = await alice.page.evaluate(() => {
+      const at = window.__TUS_SMOKE_JUMP_TRACE_STATE?.hudGate?.at;
+      return Number.isSafeInteger(at) ? at : Date.now();
+    }).catch(() => Date.now());
     await stopJumpTraceWindow(alice, jumpTrace, gateAt);
-    await alice.page.keyboard.up('Space');
-    await alice.page.keyboard.up('d');
   }
   if (gateResult === 'timeout') {
     const trace = await reportJumpTrace(alice, jumpTrace, gateResult, gateAt, jumpStart, 'not-reached');
@@ -563,8 +587,20 @@ await withSmokeCleanup(async () => {
       delete window.__TUS_SMOKE_JUMP_TRACE_STATE;
     }).catch(() => {});
   }
-  await bob.page.waitForFunction(revision => Number(document.querySelector('#revision').textContent.split(' ')[1]) >= revision, landed.revision);
-  assert.equal((await state('bob')).players.find(player => player.id === 'alice').position.y, 2, 'the second client observes the accepted height');
+  assert.equal(keyupFailed, false, 'jump input key release failed');
+  const bobUiRevision = await bob.page.waitForFunction(revision => {
+    const observed = Number(document.querySelector('#revision').textContent.split(' ')[1]);
+    return Number.isSafeInteger(observed) && observed >= revision ? observed : false;
+  }, landed.revision).then(handle => handle.jsonValue());
+  const bobState = await state('bob');
+  const bobAliceY = bobState.players?.find(player => player.id === 'alice')?.position?.y;
+  console.log('TUS_BOB_LANDING_TRACE ' + JSON.stringify({
+    landedRevision: landed.revision,
+    serverRevision: Number.isSafeInteger(bobState.revision) ? bobState.revision : null,
+    bobUiRevision,
+    aliceY: Number.isFinite(bobAliceY) ? bobAliceY : null,
+  }));
+  assert.equal(bobAliceY, 2, 'the second client observes the accepted height');
   await alice.page.waitForFunction(() => document.querySelector('#coordinates').textContent.includes('Y 2.0'), undefined, { timeout: 5000 });
   // Drag stays local until Apply; the second client must never see the preview.
   await focus(alice);
@@ -666,7 +702,7 @@ await withSmokeCleanup(async () => {
   assert.deepEqual(restored.players.find(player => player.id === 'alice').position, beforeRestart.players.find(player => player.id === 'alice').position, 'server restart preserves the last accepted player position');
   assert.deepEqual(restored.players.map(p => p.id).sort(), ['alice', 'bob']);
   await close(bob);
-  const returning = await launch('bob');
+  const returning = await launch('bob', true);
   await returning.page.waitForFunction(revision => Number(document.querySelector('#revision').textContent.split(' ')[1]) >= revision, restored.revision);
   await select(returning, restored.objects[0]);
   assert.equal(await returning.page.locator('#edit-size-x').inputValue(), '5');
@@ -712,7 +748,7 @@ await withSmokeCleanup(async () => {
   const offlineBob = await waitForState(snapshot => Array.isArray(snapshot.onlinePlayerIds) && !snapshot.onlinePlayerIds.includes('bob'), 'Bob to disappear after disconnect', 15000);
   assert.ok(offlineBob.players.some(player => player.id === 'bob'), 'offline player data remains saved');
   assert.deepEqual(offlineBob.players.find(player => player.id === 'bob').position, savedBobPosition, 'disconnect preserves Bob’s last position');
-  const reconnectedBob = await launch('bob');
+  const reconnectedBob = await launch('bob', true);
   await waitForState(snapshot => snapshot.onlinePlayerIds.includes('bob'), 'Bob to reconnect');
   assert.deepEqual((await state('alice')).players.find(player => player.id === 'bob').position, savedBobPosition, 'reconnect restores Bob at his saved position');
   await reconnectedBob.graphics.assertHealthy();
