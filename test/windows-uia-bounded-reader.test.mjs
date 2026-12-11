@@ -1,5 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { EventEmitter } from 'node:events';
 import { readFileSync } from 'node:fs';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
@@ -7,6 +8,53 @@ import { fileURLToPath } from 'node:url';
 import { safeUiTimingLine } from '../scripts/quit-prompt-acceptance.mjs';
 
 const run = promisify(execFile);
+const waitControlTimingLimitMs = 15000;
+
+function safeWaitControlTimingLine(failed, startedAt, timing) {
+  if (failed !== true) return null;
+  const observed = timing && typeof timing === 'object' ? timing : {};
+  const elapsed = (at) => {
+    if (typeof startedAt !== 'bigint' || typeof at !== 'bigint' || at < startedAt) return null;
+    const ms = Number(at - startedAt) / 1_000_000;
+    return Number.isFinite(ms) && ms <= waitControlTimingLimitMs ? Math.round(ms) : null;
+  };
+  const controlStartMs = elapsed(observed.controlStartAt);
+  const controlPassedMs = elapsed(observed.controlPassedAt);
+  const execFileCloseMs = elapsed(observed.execFileCloseAt);
+  const stage = execFileCloseMs !== null ? 'execfile-close'
+    : controlPassedMs !== null ? 'control-passed'
+    : controlStartMs !== null ? 'control-start' : 'not-started';
+  return 'TUS_UIA_CONTROL_TIMING: stage=' + stage +
+    ';controlStartMs=' + controlStartMs +
+    ';controlPassedMs=' + controlPassedMs +
+    ';execFileCloseMs=' + execFileCloseMs;
+}
+
+function observeWaitControlTiming(child, timing) {
+  let pending = '';
+  try {
+    child?.stdout?.on('data', (chunk) => {
+      try {
+        const receivedAt = process.hrtime.bigint();
+        pending += typeof chunk === 'string' ? chunk : Buffer.from(chunk).toString('utf8');
+        let newline;
+        while ((newline = pending.indexOf('\n')) !== -1) {
+          const line = pending.slice(0, newline).replace(/\r$/, '');
+          pending = pending.slice(newline + 1);
+          if (line === 'TUS_UIA_CONTROL: control-start' && timing.controlStartAt === null) {
+            timing.controlStartAt = receivedAt;
+          } else if (line === 'TUS_UIA_CONTROL: control-passed' && timing.controlPassedAt === null) {
+            timing.controlPassedAt = receivedAt;
+          }
+        }
+        if (pending.length > 128) pending = pending.slice(-128);
+      } catch {}
+    });
+    child?.once?.('close', () => {
+      try { timing.execFileCloseAt = process.hrtime.bigint(); } catch {}
+    });
+  } catch {}
+}
 const readerTest = fileURLToPath(new URL('./windows-uia-bounded-reader.ps1', import.meta.url));
 
 function filterAllowlistedOutput(output, allowedLines) {
@@ -123,16 +171,44 @@ test('synthetic wait control uses a .NET output delegate', () => {
   assert.doesNotMatch(source, /GetNewClosure|\$outputHandler/);
 });
 
+test('WaitForExit failure timing is bounded and retains only fixed milestones', () => {
+  const startedAt = process.hrtime.bigint();
+  const child = new EventEmitter();
+  child.stdout = new EventEmitter();
+  const timing = { controlStartAt: null, controlPassedAt: null, execFileCloseAt: null };
+  observeWaitControlTiming(child, timing);
+  child.stdout.emit('data', Buffer.from('TUS_UIA_CONTROL: control-'));
+  const newline = String.fromCharCode(10);
+  child.stdout.emit('data', Buffer.from([
+    'start', 'UNAPPROVED_PATH', 'TUS_UIA_CONTROL: control-passed', '',
+  ].join(newline)));
+  child.emit('close');
+
+  const line = safeWaitControlTimingLine(true, startedAt, timing);
+  assert.match(line, /^TUS_UIA_CONTROL_TIMING: stage=execfile-close;controlStartMs=\d{1,5};controlPassedMs=\d{1,5};execFileCloseMs=\d{1,5}$/);
+  assert.doesNotMatch(line, /UNAPPROVED_PATH/);
+  assert.equal(safeWaitControlTimingLine(false, startedAt, timing), null);
+  assert.equal(safeWaitControlTimingLine(true, startedAt, {
+    controlStartAt: startedAt - 1n,
+    controlPassedAt: 'invalid',
+    execFileCloseAt: startedAt + 15_000_000_001n,
+  }), 'TUS_UIA_CONTROL_TIMING: stage=not-started;controlStartMs=null;controlPassedMs=null;execFileCloseMs=null');
+});
+
 test('bounded WaitForExit control honors 1000ms with redirected streams and async stdout drain', { skip: process.platform !== 'win32' }, async () => {
   const startedAt = Date.now();
+  const monotonicStartedAt = process.hrtime.bigint();
+  const timing = { controlStartAt: null, controlPassedAt: null, execFileCloseAt: null };
   let stdout = '';
   let processFailed = false;
   let processOutcome = 'success';
   try {
-    ({ stdout } = await run('powershell.exe', [
+    const execution = run('powershell.exe', [
       '-NoLogo', '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass',
       '-File', waitControlTest,
-    ], { timeout: 15000, windowsHide: true }));
+    ], { timeout: 15000, windowsHide: true });
+    observeWaitControlTiming(execution.child, timing);
+    ({ stdout } = await execution);
   } catch (error) {
     processFailed = true;
     const status = Number.isInteger(error?.code) ? 'exit-' + error.code
@@ -147,18 +223,24 @@ test('bounded WaitForExit control honors 1000ms with redirected streams and asyn
   console.log(safeOutput || 'TUS_UIA_CONTROL: no-safe-markers');
   const elapsed = Date.now() - startedAt;
 
-  assert.ok(elapsed < 6000, 'the bounded WaitForExit control completes within six seconds');
-  assert.equal(processFailed, false, 'the control PowerShell process exits successfully (' + processOutcome + ')');
-  for (const marker of [
-    'control-start', 'child-started', 'wait-started',
-    'wait-returned', 'wait-timed-out', 'wait-within-bound',
-    'kill-returned', 'reap-completed', 'process-exited',
-    'stdout-eof-started', 'control-passed',
-  ]) {
-    assert.match(safeOutput, new RegExp('^TUS_UIA_CONTROL: ' + marker + '$', 'm'), marker + ' is recorded');
+  try {
+    assert.ok(elapsed < 6000, 'the bounded WaitForExit control completes within six seconds');
+    assert.equal(processFailed, false, 'the control PowerShell process exits successfully (' + processOutcome + ')');
+    for (const marker of [
+      'control-start', 'child-started', 'wait-started',
+      'wait-returned', 'wait-timed-out', 'wait-within-bound',
+      'kill-returned', 'reap-completed', 'process-exited',
+      'stdout-eof-started', 'control-passed',
+    ]) {
+      assert.match(safeOutput, new RegExp('^TUS_UIA_CONTROL: ' + marker + '$', 'm'), marker + ' is recorded');
+    }
+    assert.match(safeOutput, /^TUS_UIA_CONTROL: stdout-eof-(?:completed|pending)$/m,
+      'stdout EOF is observed without a blocking wait');
+  } catch (error) {
+    const timingLine = safeWaitControlTimingLine(true, monotonicStartedAt, timing);
+    if (timingLine) console.log(timingLine);
+    throw error;
   }
-  assert.match(safeOutput, /^TUS_UIA_CONTROL: stdout-eof-(?:completed|pending)$/m,
-    'stdout EOF is observed without a blocking wait');
 });
 
 test('bounded UIA child preserves only a complete safe phase after kill and reap', { skip: process.platform !== 'win32' }, async () => {
