@@ -423,11 +423,23 @@ test('owner and captured prompt probes are bounded, safe, and diagnostic-only', 
       assert.equal(safeUiDiagnosticLine(line), line);
     }
   }
+  const promptReasons = ['not-run-no-budget', 'identity-mismatch', 'ambiguous-native-result'];
+  for (const reason of promptReasons) {
+    const line = 'TUS_UIA_DIAG: prompt-window-wm-null-reason=' + reason;
+    assert.equal(safeUiDiagnosticLine(line), line);
+    assert.equal(
+      safeUiFailureOutcome(['window-api-ready', line]),
+      'window-api-ready-no-status',
+      'the reason diagnostic cannot change the UI action outcome',
+    );
+  }
   for (const line of [
     'TUS_UIA_DIAG: owner-window-wm-null=responsive C:\\private',
     'TUS_UIA_DIAG: owner-window-wm-null=blocked',
     'TUS_UIA_DIAG: prompt-window-wm-null=responsive C:\\private',
     'TUS_UIA_DIAG: prompt-window-wm-null=blocked',
+    'TUS_UIA_DIAG: prompt-window-wm-null-reason=other',
+    'TUS_UIA_DIAG: prompt-window-wm-null-reason=identity-mismatch C:\\private',
     'The Unfinished Shapes at C:\\private',
   ]) assert.equal(safeUiDiagnosticLine(line), null);
   for (const name of ['owner-window-wm-null', 'prompt-window-wm-null']) {
@@ -456,7 +468,9 @@ test('owner and captured prompt probes are bounded, safe, and diagnostic-only', 
   assert.match(promptSend, /uint timeout = Math\.Min\(250u, timeoutMilliseconds\)/);
   assert.match(promptSend, /SendMessageTimeoutCommand\(promptWindow, WM_NULL,[\s\S]*?SMTO_ABORTIFHUNG\s*\|\s*SMTO_BLOCK,\s*timeout,\s*out ignored\)/);
   assert.match(windowsUI, /SetLastErrorNative\(ERROR_SUCCESS\);[\s\S]*?IntPtr sent = send\(\);[\s\S]*?Marshal\.GetLastWin32Error\(\)/);
-  assert.match(windowsUI, /return error == ERROR_TIMEOUT \? "timeout" : "unknown"/);
+  assert.match(windowsUI, /if \(error == ERROR_TIMEOUT\) return "timeout"/);
+  assert.match(windowsUI, /reason = "ambiguous-native-result";/);
+  assert.match(promptSend, /out string reason/);
   assert.match(windowsUI, /GetWindowTextNative\(dialog, title, title\.Capacity\)/);
   assert.match(windowsUI, /String\.Equals\(title\.ToString\(\), "Codex activity may continue"/);
   assert.match(windowsUI, /finalThreadId != initialThreadId/);
@@ -467,7 +481,9 @@ test('owner and captured prompt probes are bounded, safe, and diagnostic-only', 
   assert.match(reader, /Math\.Min\(250, remaining\)/);
   assert.match(reader, /if \(fromHandleDone\) status = "unknown"/);
   assert.match(reader, /handle = \$WindowHandle\.ToInt64\(\)/);
-  assert.match(reader, /promptWindowProbe\(expectedProcessId, expectedOwnerHandle, promptWindowHandle, timeout\)/);
+  assert.match(reader, /promptWindowProbe\(expectedProcessId, expectedOwnerHandle, promptWindowHandle, timeout, out reason\)/);
+  assert.match(reader, /PromptWindowProbeReason/);
+  assert.match(reader, /\$Apartment -eq 'MTA'[^\n]*PromptWindowProbeStatus -eq 'unknown'[^\n]*FromHandlePending/);
   assert.match(reader, /ExpectedOwnerHandle, \$WindowHandle, \$ownerWindowProbe, \$promptWindowProbe/);
   assert.match(reader, /TUS_UIA_DIAG: owner-window-wm-null=/);
   assert.match(reader, /TUS_UIA_DIAG: prompt-window-wm-null=/);

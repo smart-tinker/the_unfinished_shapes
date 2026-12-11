@@ -205,14 +205,31 @@ public static class TusProbeZeroSender
   $coreProbe = [TusWindowLookup].GetMethod('ProbeExpectedPromptWindowCore', $methodFlags)
   if ($null -eq $coreProbe) { throw 'prompt-probe-core-unavailable' }
   $zeroSender = [Delegate]::CreateDelegate([System.Func[System.IntPtr]], [TusProbeZeroSender].GetMethod('ReturnZero'))
+  $budgetArguments = [object[]]@(
+    [int]$windowProcess.Id, [string]$ownerHandle, [IntPtr]$promptWindow,
+    [uint32]0, $zeroSender, [string]$null
+  )
+  $budgetStatus = [string]$coreProbe.Invoke($null, $budgetArguments)
+  if ($budgetStatus -ne 'unknown' -or [string]$budgetArguments[5] -ne 'not-run-no-budget') { throw 'no-budget-reason-unavailable' }
+  [Console]::Out.WriteLine('TUS_UIA_PROBE_TEST: no-budget')
+
+  $identityArguments = [object[]]@(
+    [int]($windowProcess.Id + 1), [string]$ownerHandle, [IntPtr]$promptWindow,
+    [uint32]250, $zeroSender, [string]$null
+  )
+  $identityStatus = [string]$coreProbe.Invoke($null, $identityArguments)
+  if ($identityStatus -ne 'unknown' -or [string]$identityArguments[5] -ne 'identity-mismatch') { throw 'identity-mismatch-reason-unavailable' }
+  [Console]::Out.WriteLine('TUS_UIA_PROBE_TEST: identity-mismatch')
+
   $staleArguments = [object[]]@(
     [int]$windowProcess.Id, [string]$ownerHandle, [IntPtr]$promptWindow,
-    [uint32]250, $zeroSender
+    [uint32]250, $zeroSender, [string]$null
   )
   [TusProbeZeroSender]::SeedLastError(1460)
   $staleStatus = [string]$coreProbe.Invoke($null, $staleArguments)
-  if ($staleStatus -ne 'unknown') { throw 'stale-zero-was-not-unknown' }
+  if ($staleStatus -ne 'unknown' -or [string]$staleArguments[5] -ne 'ambiguous-native-result') { throw 'stale-zero-reason-unavailable' }
   [Console]::Out.WriteLine('TUS_UIA_PROBE_TEST: stale-zero-unknown')
+  [Console]::Out.WriteLine('TUS_UIA_PROBE_TEST: stale-zero-ambiguous-native')
 
   $probeChild = @'
 $ErrorActionPreference = 'Stop'

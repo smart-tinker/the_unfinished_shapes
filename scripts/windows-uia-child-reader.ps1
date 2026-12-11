@@ -159,7 +159,7 @@ using System.Diagnostics;
 using System.Text.RegularExpressions;
 using System.Threading;
 public delegate string TusExpectedWindowProbe(int expectedProcessId, string expectedOwnerHandle, uint timeoutMilliseconds);
-public delegate string TusExpectedPromptWindowProbe(int expectedProcessId, string expectedOwnerHandle, IntPtr promptWindowHandle, uint timeoutMilliseconds);
+public delegate string TusExpectedPromptWindowProbe(int expectedProcessId, string expectedOwnerHandle, IntPtr promptWindowHandle, uint timeoutMilliseconds, out string reason);
 public sealed class TusUiaOutputCapture
 {
     private static readonly Regex TokenMatcher = new Regex(@"^TUS_UIA_CHILD: (phase-(?:child-start|payload-read-(?:start|done)|payload-parse-(?:start|done)|payload-decode-(?:start|done)|payload-json-(?:start|done)|addtype-(?:types|client)-(?:start|done)|fromhandle-(?:start|done)|first-child-(?:start|done)|child-name-(?:start|done)|next-sibling-(?:start|done))|matched-[01]|mismatch)$", RegexOptions.CultureInvariant);
@@ -179,7 +179,9 @@ public sealed class TusUiaOutputCapture
     private volatile bool promptProbeComplete;
     private volatile string ownerProbeStatus = "unknown";
     private volatile string promptProbeStatus = "unknown";
+    private volatile string promptProbeReason = "not-run-no-budget";
     public bool FromHandleObserved { get { return fromHandleObserved; } }
+    public bool FromHandlePending { get { return fromHandleObserved && !fromHandleDone; } }
     public string OwnerWindowProbeStatus
     {
         get { return ownerProbeComplete &&
@@ -189,6 +191,14 @@ public sealed class TusUiaOutputCapture
     {
         get { return promptProbeComplete &&
             (promptProbeStatus == "responsive" || promptProbeStatus == "timeout") ? promptProbeStatus : "unknown"; }
+    }
+    public string PromptWindowProbeReason
+    {
+        get {
+            string value = promptProbeReason;
+            return value == "not-run-no-budget" || value == "identity-mismatch" ||
+                value == "ambiguous-native-result" ? value : "not-run-no-budget";
+        }
     }
     public long FromHandleMilliseconds
     {
@@ -230,6 +240,7 @@ public sealed class TusUiaOutputCapture
     private void ProbePromptWindow(object state)
     {
         string status = "unknown";
+        string reason = "not-run-no-budget";
         try
         {
             Thread.Sleep(10);
@@ -237,12 +248,14 @@ public sealed class TusUiaOutputCapture
             if (!fromHandleDone && remaining > 0)
             {
                 uint timeout = (uint)Math.Min(250, remaining);
-                status = promptWindowProbe(expectedProcessId, expectedOwnerHandle, promptWindowHandle, timeout);
-                if (fromHandleDone) status = "unknown";
+                status = promptWindowProbe(expectedProcessId, expectedOwnerHandle, promptWindowHandle, timeout, out reason);
+                if (fromHandleDone) { status = "unknown"; reason = "not-run-no-budget"; }
             }
         }
-        catch { status = "unknown"; }
+        catch { status = "unknown"; reason = "not-run-no-budget"; }
         promptProbeStatus = status == "responsive" || status == "timeout" ? status : "unknown";
+        promptProbeReason = reason == "identity-mismatch" || reason == "ambiguous-native-result" ||
+            reason == "not-run-no-budget" ? reason : "not-run-no-budget";
         promptProbeComplete = true;
     }
 
@@ -493,6 +506,9 @@ public sealed class TusUiaOutputCapture
       if ($outputCapture.FromHandleObserved) {
         [Console]::Out.WriteLine('TUS_UIA_DIAG: owner-window-wm-null=' + $outputCapture.OwnerWindowProbeStatus)
         [Console]::Out.WriteLine('TUS_UIA_DIAG: prompt-window-wm-null=' + $outputCapture.PromptWindowProbeStatus)
+        if ($Apartment -eq 'MTA' -and $outputCapture.PromptWindowProbeStatus -eq 'unknown' -and $outputCapture.FromHandlePending) {
+          [Console]::Out.WriteLine('TUS_UIA_DIAG: prompt-window-wm-null-reason=' + $outputCapture.PromptWindowProbeReason)
+        }
         [Console]::Out.Flush()
       }
     } catch {}
