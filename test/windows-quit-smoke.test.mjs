@@ -132,21 +132,29 @@ test('bounded UIA child overflow is unavailable, not a definite mismatch', async
   const traversalStart = uia.indexOf('for ($childOrdinal');
   const traversalEnd = uia.indexOf('for ($index', traversalStart);
   const traversal = uia.slice(traversalStart, traversalEnd);
+  assert.ok(traversalStart >= 0, 'the production child loop exists');
+  assert.ok(traversalEnd > traversalStart, 'the matcher follows the bounded child loop');
   const cap = traversal.indexOf('if ($childOrdinal -eq 63) {');
-  const overflow = traversal.slice(cap);
   assert.ok(cap >= 0, 'the reader reaches its bound after 64 entries');
-  assert.ok(traversal.indexOf('$nextElement = $walker.GetNextSibling($element, $cacheRequest)') < cap,
-    'in-bound children are returned with the cached Name property');
-  assert.ok(overflow.indexOf('$nextElement = $walker.GetNextSibling($element)') <
-    overflow.indexOf('if ($null -ne $nextElement)'),
-    'the overflow probe checks for a sibling without requesting its Name');
-  assert.ok(overflow.indexOf('if ($null -ne $nextElement)') <
-    overflow.indexOf("[Console]::Out.WriteLine('unavailable')"));
-  assert.ok(overflow.indexOf("[Console]::Out.WriteLine('unavailable')") <
-    overflow.indexOf('exit 1'));
-  assert.ok(uia.indexOf('exit 1', traversalStart) < traversalEnd,
-    'overflow exits before the complete-scan mismatch path');
-  assert.ok(uia.indexOf("TUS_UIA_CHILD: mismatch") > traversalEnd);
+  const guardElse = traversal.indexOf('} else {', cap);
+  assert.ok(guardElse >= 0, 'the child-64 guard has a separate in-bound branch');
+  const uncachedSibling = traversal.indexOf('$nextElement = $walker.GetNextSibling($element)', cap);
+  assert.ok(uncachedSibling >= 0, 'the overflow check requests only sibling existence');
+  const cachedSibling = traversal.indexOf('$nextElement = $walker.GetNextSibling($element, $cacheRequest)', cap);
+  assert.ok(cachedSibling >= 0, 'in-bound children request cached Name');
+  const existenceCheck = traversal.indexOf('if ($null -ne $nextElement)', guardElse);
+  assert.ok(existenceCheck >= 0, 'the overflow result is checked after sibling lookup');
+  const unavailable = traversal.indexOf("[Console]::Out.WriteLine('unavailable')", existenceCheck);
+  assert.ok(unavailable >= 0, 'overflow emits unavailable');
+  const unavailableExit = traversal.indexOf('exit 1', unavailable);
+  assert.ok(unavailableExit >= 0, 'unavailable exits unsuccessfully');
+  assert.ok(uncachedSibling < guardElse, 'child 64 checks its next sibling without a cache request');
+  assert.ok(cachedSibling > guardElse, 'only the in-bound branch requests cached Name');
+  assert.ok(existenceCheck > cachedSibling, 'the existing sibling result is checked after branch selection');
+  assert.ok(unavailable > existenceCheck && unavailableExit > unavailable && unavailableExit < traversalEnd,
+    'a sibling beyond child 64 returns unavailable before the mismatch matcher');
+  const mismatch = uia.indexOf("TUS_UIA_CHILD: mismatch");
+  assert.ok(mismatch >= 0 && mismatch > traversalEnd, 'a truncated scan never reaches definite mismatch');
   assert.match(uia, /if \(\$process\.ExitCode -eq 0 -and \$results\.Count -gt 0\)[\s\S]*return 'unavailable'/,
     'overflow failure remains unavailable at the parent-reader boundary');
 });
