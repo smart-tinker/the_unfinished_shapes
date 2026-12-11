@@ -5,7 +5,7 @@ import { spawn } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import path from 'node:path';
 import os from 'node:os';
-import { observeGraphics, closeSmokeApp, withSmokeCleanup } from './graphics-smoke.mjs';
+import { observeGraphics, closeSmokeApp, withSmokeCleanup, bestEffortPageEvaluate } from './graphics-smoke.mjs';
 
 import { stopServerProcess } from './server-smoke-process.mjs';
 import { selectObject } from './ui-acceptance.mjs';
@@ -610,7 +610,7 @@ await withSmokeCleanup(async () => {
     }, undefined, { timeout: 5000 });
   } catch (error) {
     const waitResolvedAt = Date.now();
-    const diagnostic = await alice.page.evaluate(({ resolvedAt, gateAt }) => {
+    const diagnostic = await bestEffortPageEvaluate(alice.page, ({ resolvedAt, gateAt }) => {
       const current = window.__TUS_SMOKE_JUMP_TRACE_STATE;
       const started = current?.lateHudCaptureStarted === true;
       const frames = started && Array.isArray(current.rafFrames) ? current.rafFrames : [];
@@ -636,19 +636,19 @@ await withSmokeCleanup(async () => {
         domRevision: revision && Number.isSafeInteger(Number(revision[1])) ? Number(revision[1]) : null,
         lastAcceptedAckRevision,
       };
-    }, { resolvedAt: waitResolvedAt, gateAt }).catch(() => null);
+    }, { resolvedAt: waitResolvedAt, gateAt });
     console.log('TUS_LATE_HUD_TRACE ' + JSON.stringify(diagnostic ?? {
       traceStatus: 'UNKNOWN', gateToWaitResolvedMs: Number.isSafeInteger(gateAt) ? Math.max(0, waitResolvedAt - gateAt) : null,
       postKeyupRafCount: null, droppedRafFrames: null, postKeyupRafSamples: [], domY: null, domRevision: null, lastAcceptedAckRevision: null,
     }));
     throw error;
   } finally {
-    await alice.page.evaluate(() => {
+    await bestEffortPageEvaluate(alice.page, () => {
       const current = window.__TUS_SMOKE_JUMP_TRACE_STATE;
       if (current) { current.active = false; current.captureRafFrames = false; }
       delete window.__TUS_SMOKE_JUMP_TRACE;
       delete window.__TUS_SMOKE_JUMP_TRACE_STATE;
-    }).catch(() => {});
+    });
   }
   // Drag stays local until Apply; the second client must never see the preview.
   await focus(alice);
