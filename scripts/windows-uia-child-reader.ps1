@@ -51,6 +51,9 @@ try {
   [Console]::Out.Flush()
   if ($null -eq $root) { throw 'window-unavailable' }
   $expected = @($payload.expectedMessages)
+  $cacheRequest = New-Object System.Windows.Automation.CacheRequest
+  $cacheRequest.TreeScope = [System.Windows.Automation.TreeScope]::Element
+  $cacheRequest.Add([System.Windows.Automation.AutomationElement]::NameProperty)
   $walker = [System.Windows.Automation.TreeWalker]::ControlViewWalker
   function Test-ExpectedPromptDetail {
     param([int]$Index, [string]$Detail)
@@ -74,21 +77,24 @@ try {
   $elements = @()
   [Console]::Out.WriteLine('TUS_UIA_CHILD: phase-first-child-start')
   [Console]::Out.Flush()
-  $element = $walker.GetFirstChild($root)
+  $element = $walker.GetFirstChild($root, $cacheRequest)
   [Console]::Out.WriteLine('TUS_UIA_CHILD: phase-first-child-done')
   [Console]::Out.Flush()
   # shortcut: 64 direct children, raise only if packaged evidence exceeds this bound.
   for ($childOrdinal = 0; $null -ne $element -and $childOrdinal -lt 64; $childOrdinal++) {
     [Console]::Out.WriteLine('TUS_UIA_CHILD: phase-child-name-start-' + $childOrdinal)
     [Console]::Out.Flush()
-    $elementName = [string]$element.GetCurrentPropertyValue(
-      [System.Windows.Automation.AutomationElement]::NameProperty)
+    $elementName = [string]$element.Cached.Name
     [Console]::Out.WriteLine('TUS_UIA_CHILD: phase-child-name-done-' + $childOrdinal)
     [Console]::Out.Flush()
     $elements += [pscustomobject]@{ Element = $element; Name = $elementName }
     [Console]::Out.WriteLine('TUS_UIA_CHILD: phase-next-sibling-start-' + $childOrdinal)
     [Console]::Out.Flush()
-    $nextElement = $walker.GetNextSibling($element)
+    if ($childOrdinal -eq 63) {
+      $nextElement = $walker.GetNextSibling($element)
+    } else {
+      $nextElement = $walker.GetNextSibling($element, $cacheRequest)
+    }
     [Console]::Out.WriteLine('TUS_UIA_CHILD: phase-next-sibling-done-' + $childOrdinal)
     [Console]::Out.Flush()
     if ($childOrdinal -eq 63) {
