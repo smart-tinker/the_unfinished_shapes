@@ -545,7 +545,7 @@ await withSmokeCleanup(async () => {
   await alice.page.keyboard.down('d');
   await alice.page.keyboard.down('Space');
   await startJumpTraceWindow(alice, jumpTrace);
-  let gateAt, gateResult = 'timeout';
+  let gateAt, gateResult = 'timeout', keyupFailed = false;
   try {
     await alice.page.waitForFunction(() => Boolean(window.__TUS_SMOKE_JUMP_TRACE_STATE?.hudGate),
       undefined, { polling: 'raf', timeout: 5000 });
@@ -553,13 +553,16 @@ await withSmokeCleanup(async () => {
   } catch {
     gateResult = 'timeout';
   } finally {
+    const keyupResults = await Promise.allSettled([
+      alice.page.keyboard.up('Space'),
+      alice.page.keyboard.up('d'),
+    ]);
+    keyupFailed = keyupResults.some(result => result.status === 'rejected');
     gateAt = await alice.page.evaluate(() => {
       const at = window.__TUS_SMOKE_JUMP_TRACE_STATE?.hudGate?.at;
       return Number.isSafeInteger(at) ? at : Date.now();
     }).catch(() => Date.now());
     await stopJumpTraceWindow(alice, jumpTrace, gateAt);
-    await alice.page.keyboard.up('Space');
-    await alice.page.keyboard.up('d');
   }
   if (gateResult === 'timeout') {
     const trace = await reportJumpTrace(alice, jumpTrace, gateResult, gateAt, jumpStart, 'not-reached');
@@ -584,8 +587,20 @@ await withSmokeCleanup(async () => {
       delete window.__TUS_SMOKE_JUMP_TRACE_STATE;
     }).catch(() => {});
   }
-  await bob.page.waitForFunction(revision => Number(document.querySelector('#revision').textContent.split(' ')[1]) >= revision, landed.revision);
-  assert.equal((await state('bob')).players.find(player => player.id === 'alice').position.y, 2, 'the second client observes the accepted height');
+  assert.equal(keyupFailed, false, 'jump input key release failed');
+  const bobUiRevision = await bob.page.waitForFunction(revision => {
+    const observed = Number(document.querySelector('#revision').textContent.split(' ')[1]);
+    return Number.isSafeInteger(observed) && observed >= revision ? observed : false;
+  }, landed.revision).then(handle => handle.jsonValue());
+  const bobState = await state('bob');
+  const bobAliceY = bobState.players?.find(player => player.id === 'alice')?.position?.y;
+  console.log('TUS_BOB_LANDING_TRACE ' + JSON.stringify({
+    landedRevision: landed.revision,
+    serverRevision: Number.isSafeInteger(bobState.revision) ? bobState.revision : null,
+    bobUiRevision,
+    aliceY: Number.isFinite(bobAliceY) ? bobAliceY : null,
+  }));
+  assert.equal(bobAliceY, 2, 'the second client observes the accepted height');
   await alice.page.waitForFunction(() => document.querySelector('#coordinates').textContent.includes('Y 2.0'), undefined, { timeout: 5000 });
   // Drag stays local until Apply; the second client must never see the preview.
   await focus(alice);
