@@ -556,3 +556,143 @@ test('held D reaches the platform when two server syncs precede the next rendere
     alice: alice?.position, bobAlice: bobAlice?.position,
   }));
 });
+
+test('one applied wall fallback leaves a qualifying server position before the unchanged HUD gate advances past it', async t => {
+  const directory = await mkdtemp(path.join(tmpdir(), 'shapes-jump-single-fallback-'));
+  const dataPath = path.join(directory, 'world.json');
+  const originalNow = Date.now;
+  let now = 1000, app, clockAt = 1000, clockReads = 0;
+  const clock = { getDelta() { clockReads++; const delta = (now - clockAt) / 1000; clockAt = now; return delta; } };
+  t.after(async () => {
+    Date.now = originalNow;
+    try { if (app?.listening) await app.shutdown(); }
+    finally { await rm(directory, { recursive: true, force: true }); }
+  });
+  Date.now = () => now;
+
+  const users = {
+    'test-only-alice-token': { id: 'alice', role: 'builder' },
+    'test-only-bob-token': { id: 'bob', role: 'viewer' },
+  };
+  const initial = emptyWorld();
+  initial.revision = 20;
+  initial.objects.push({
+    id: 'jump-platform', type: 'block', position: { x: 16, y: 1, z: 0 },
+    size: { x: 2, y: 2, z: 2 }, color: '#c8a570', ownerId: 'alice',
+    blocksMovement: true, supportsPlayer: true,
+  });
+  initial.players.push({ id: 'alice', position: { x: 14.4, y: 0, z: 0 }, velocityY: 0 });
+  await writeFile(dataPath, JSON.stringify(initial));
+  app = await createWorldServer({ dataPath, users, port: 0 });
+  await app.start();
+  const url = 'http://127.0.0.1:' + app.address().port;
+  const send = async (body, token = 'test-only-alice-token') => {
+    const response = await fetch(url + '/command', {
+      method: 'POST',
+      headers: { Authorization: 'Bearer ' + token, 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+    });
+    return { status: response.status, body: await response.json() };
+  };
+  const readState = async token => {
+    const response = await fetch(url + '/state', { headers: { Authorization: 'Bearer ' + token } });
+    assert.equal(response.status, 200);
+    return response.json();
+  };
+
+  const primed = await send({ type: 'move', position: { x: 14.4, y: 0, z: 0 }, jump: false });
+  assert.equal(primed.status, 200);
+  assert.equal(primed.body.revision, 21);
+  const initialState = await readState('test-only-alice-token');
+  const h = syncHarness(), calls = [];
+  const jumpStartedAt = 1250;
+  const trace = { active: true, startedAt: jumpStartedAt, captureRafFrames: true, rafFrames: [], droppedRafFrames: 0 };
+  Object.assign(h.context, {
+    Date, MAX_SMOKE_RAF_FRAMES: 512, smokeMovementFrameSequence: 0, smokeMoveRequestSequence: 0, latestSmokeMovementFrame: null,
+    movementFrameEpoch: 0, lastMovementSyncFrameEpoch: -1, lastMovementSyncAt: null,
+    clock, performance: { now: () => now },
+    movePlayer, WALK_SPEED, worldState: initialState,
+    playerPosition: { x: 14.4, y: 0, z: 0 }, playerVelocityY: 0, jumpRequested: false,
+    localMovementVersion: 0, latestStateRevision: initialState.revision, meId: 'alice', lastPosition: '',
+    keys: new Set(), scene: {}, camera: {}, controls: { update() {} }, updateBeaconLabels() {},
+    player: { position: { set() {} } },
+    companion: { position: { lerp() {} }, rotation: { y: 0 } },
+    THREE: { Vector3: class { constructor(x, y, z) { Object.assign(this, { x, y, z }); } } },
+    renderer: { setAnimationLoop(callback) { h.context.runRafFrame = callback; }, render() {} },
+  });
+  h.context.document.hasFocus = () => true;
+  h.context.window.__TUS_SMOKE_JUMP_TRACE_STATE = trace;
+  h.context.request = async (route, method, body) => {
+    const response = await send(body);
+    calls.push({ at: now, route, method, request: body, ...response });
+    return response.body;
+  };
+  h.load("window.addEventListener('keydown', event => {", "window.addEventListener('keyup', event =>");
+  h.dispatchWindowEvent('keydown', { code: 'KeyD', key: 'd', repeat: false, preventDefault() {} });
+  h.dispatchWindowEvent('keydown', { code: 'Space', key: ' ', repeat: false, preventDefault() {} });
+
+  const rendererSource = readFileSync(new URL('../src/renderer.mjs', import.meta.url), 'utf8');
+  const frameStart = rendererSource.indexOf('renderer.setAnimationLoop(() => {');
+  const frameEndMarker = '\n  });';
+  const frameEnd = rendererSource.indexOf(frameEndMarker, frameStart);
+  assert.ok(frameStart >= 0 && frameEnd > frameStart, 'production renderer frame callback is available');
+  h.run(rendererSource.slice(frameStart, frameEnd + frameEndMarker.length));
+  assert.equal(typeof h.context.runRafFrame, 'function');
+
+  now = jumpStartedAt;
+  h.run('runRafFrame()');
+  await h.run('syncPosition()');
+  const jumpTrace = h.jumpTrace();
+  assert.equal(jumpTrace.spaceKeydown, true);
+  assert.equal(jumpTrace.firstMoveJump, true);
+  assert.equal(jumpTrace.firstMoveResult, 'accepted');
+  assert.equal(jumpTrace.jumpPostResponse.serverRevision, 22);
+  assert.equal(jumpTrace.jumpPostResponse.clientApplied, true);
+  assert.ok(Math.abs(jumpTrace.jumpPostResponse.serverPosition.x - 14.68) < 1e-9);
+  assert.ok(Math.abs(jumpTrace.jumpPostResponse.serverPosition.y - 1.775) < 1e-9);
+
+  now = jumpStartedAt + 249;
+  await h.run('syncPosition()');
+  const fallback = calls[1];
+  assert.equal(fallback.status, 200);
+  assert.equal(fallback.body.revision, 23);
+  assert.ok(Math.abs(fallback.body.position.x - 15.915) < .02);
+  assert.ok(fallback.body.position.y > 0);
+  assert.ok(fallback.body.velocityY > 0);
+  assert.equal(h.context.playerPosition.x, fallback.body.position.x);
+  assert.equal(clockReads, 2, 'the applied fallback ACK consumes the interval before the next RAF');
+
+  const aliceAtFallback = await readState('test-only-alice-token');
+  const bobAtFallback = await readState('test-only-bob-token');
+  const alice = aliceAtFallback.players.find(player => player.id === 'alice');
+  const bobAlice = bobAtFallback.players.find(player => player.id === 'alice');
+  assert.equal(aliceAtFallback.revision, 23);
+  assert.equal(bobAtFallback.revision, 23);
+  assert.ok(Math.abs(alice.position.x - 15.915) < .02);
+  assert.deepEqual(bobAlice.position, alice.position);
+
+  now = jumpStartedAt + 249 + 230.1;
+  h.run('runRafFrame()');
+  const nextFrame = trace.rafFrames[1];
+  assert.ok(Math.abs(nextFrame.dt - .2301) < 1e-9);
+  assert.equal(nextFrame.dHeld, true);
+  assert.equal(nextFrame.inputX, 1);
+  assert.ok(Math.abs(nextFrame.desired.x - 17.0655) < 1e-6);
+  assert.ok(Math.abs(nextFrame.resolved.x - 17.0655) < 1e-6);
+  assert.ok(nextFrame.resolved.y > 0);
+
+  await h.run('syncPosition()');
+  assert.equal(calls.length, 3);
+  assert.deepEqual(calls.map(call => call.body.revision), [22, 23, 24]);
+  assert.ok(Math.abs(calls[2].body.position.x - 17.0655) < 1e-6);
+  assert.ok(calls.every(call => call.status === 200 && !call.body.error));
+  assert.ok(now - jumpStartedAt < 5000);
+
+  const [xPart, yPart] = h.element('coordinates').textContent.split(' · ');
+  const hudX = Number(xPart.slice(2)), hudY = Number(yPart.slice(2));
+  assert.equal(hudX, 17.1);
+  assert.ok(hudY > 0);
+  assert.ok(hudX >= 15 && hudX < 17 && hudY > 0,
+    'unchanged airborne HUD gate misses after persisted rev23 x≈15.915: ' +
+    JSON.stringify({ revision: fallback.body.revision, serverX: fallback.body.position.x, nextFrameX: nextFrame.resolved.x, hudX, hudY }));
+});
