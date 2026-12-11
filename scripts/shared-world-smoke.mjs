@@ -239,7 +239,7 @@ async function reportJumpTrace(client, trace, gateResult, gateAt, initialSnapsho
   const raw = await client.page.evaluate(() => {
     const current = window.__TUS_SMOKE_JUMP_TRACE_STATE;
     if (!current) return {};
-    current.active = false;
+    // Keep the bounded event trace available until the caller's final cleanup.
     return {
       startedAt: current.startedAt, spaceKeydown: current.spaceKeydown, jumpRequested: current.jumpRequested, firstMoveJump: current.firstMoveJump,
       firstMoveSkip: current.firstMoveSkip, firstMoveResult: current.firstMoveResult, jumpPostResponse: current.jumpPostResponse,
@@ -582,10 +582,6 @@ await withSmokeCleanup(async () => {
     landingResult = 'landed';
   } finally {
     await reportJumpTrace(alice, jumpTrace, gateResult, gateAt, jumpStart, landingResult);
-    await alice.page.evaluate(() => {
-      delete window.__TUS_SMOKE_JUMP_TRACE;
-      delete window.__TUS_SMOKE_JUMP_TRACE_STATE;
-    }).catch(() => {});
   }
   assert.equal(keyupFailed, false, 'jump input key release failed');
   const bobUiRevision = await bob.page.waitForFunction(revision => {
@@ -601,7 +597,59 @@ await withSmokeCleanup(async () => {
     aliceY: Number.isFinite(bobAliceY) ? bobAliceY : null,
   }));
   assert.equal(bobAliceY, 2, 'the second client observes the accepted height');
-  await alice.page.waitForFunction(() => document.querySelector('#coordinates').textContent.includes('Y 2.0'), undefined, { timeout: 5000 });
+  try {
+    await alice.page.waitForFunction(() => {
+      const current = window.__TUS_SMOKE_JUMP_TRACE_STATE;
+      if (current && current.lateHudCaptureStarted !== true) {
+        current.lateHudCaptureStarted = true;
+        current.rafFrames = [];
+        current.droppedRafFrames = 0;
+        current.captureRafFrames = true;
+      }
+      return document.querySelector('#coordinates').textContent.includes('Y 2.0');
+    }, undefined, { timeout: 5000 });
+  } catch (error) {
+    const waitResolvedAt = Date.now();
+    const diagnostic = await alice.page.evaluate(({ resolvedAt, gateAt }) => {
+      const current = window.__TUS_SMOKE_JUMP_TRACE_STATE;
+      const started = current?.lateHudCaptureStarted === true;
+      const frames = started && Array.isArray(current.rafFrames) ? current.rafFrames : [];
+      const droppedRafFrames = started && Number.isSafeInteger(current.droppedRafFrames) ? current.droppedRafFrames : null;
+      const coordinates = /^X (-?\d+(?:\.\d+)?) · Y (-?\d+(?:\.\d+)?) · Z (-?\d+(?:\.\d+)?)$/.exec(document.querySelector('#coordinates')?.textContent || '');
+      const revision = /^REV (\d+)$/.exec(document.querySelector('#revision')?.textContent || '');
+      const eventsComplete = Boolean(current && Array.isArray(current.events) && current.droppedEvents === 0 && current.droppedBeforeGate === 0 && current.droppedAfterGate === 0);
+      let lastAcceptedAckRevision = null;
+      if (eventsComplete) for (const event of current.events) {
+        if ((event.type === 'move.response' || event.type === 'jump.response' && event.responseReceived === true) && event.outcome === 'accepted' && Number.isSafeInteger(event.serverRevision)) lastAcceptedAckRevision = event.serverRevision;
+      }
+      return {
+        traceStatus: started && Array.isArray(current.rafFrames) && droppedRafFrames === 0 && eventsComplete ? 'complete' : 'UNKNOWN',
+        gateToWaitResolvedMs: Number.isSafeInteger(gateAt) ? Math.max(0, resolvedAt - gateAt) : null,
+        postKeyupRafCount: started && Number.isSafeInteger(droppedRafFrames) ? frames.length + droppedRafFrames : null,
+        droppedRafFrames,
+        postKeyupRafSamples: frames.slice(0, 8).map(frame => ({
+          atMs: Number.isFinite(frame?.at) && Number.isSafeInteger(gateAt) ? Math.max(0, frame.at - gateAt) : null,
+          localY: Number.isFinite(frame?.resolved?.y) ? frame.resolved.y : null,
+          movementVersion: Number.isSafeInteger(frame?.movementVersion) ? frame.movementVersion : null,
+        })),
+        domY: coordinates ? Number(coordinates[2]) : null,
+        domRevision: revision && Number.isSafeInteger(Number(revision[1])) ? Number(revision[1]) : null,
+        lastAcceptedAckRevision,
+      };
+    }, { resolvedAt: waitResolvedAt, gateAt }).catch(() => null);
+    console.log('TUS_LATE_HUD_TRACE ' + JSON.stringify(diagnostic ?? {
+      traceStatus: 'UNKNOWN', gateToWaitResolvedMs: Number.isSafeInteger(gateAt) ? Math.max(0, waitResolvedAt - gateAt) : null,
+      postKeyupRafCount: null, droppedRafFrames: null, postKeyupRafSamples: [], domY: null, domRevision: null, lastAcceptedAckRevision: null,
+    }));
+    throw error;
+  } finally {
+    await alice.page.evaluate(() => {
+      const current = window.__TUS_SMOKE_JUMP_TRACE_STATE;
+      if (current) { current.active = false; current.captureRafFrames = false; }
+      delete window.__TUS_SMOKE_JUMP_TRACE;
+      delete window.__TUS_SMOKE_JUMP_TRACE_STATE;
+    }).catch(() => {});
+  }
   // Drag stays local until Apply; the second client must never see the preview.
   await focus(alice);
   await alice.page.keyboard.down('a');
