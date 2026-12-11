@@ -47,6 +47,7 @@ const safeControlMarkers = new Set([
 const safeDiagnosticMarkers = new Set([
   'TUS_UIA_TEST: result=timeout-phase-child-start',
   'TUS_UIA_TEST: result=timeout-phase-fromhandle-start',
+  'TUS_UIA_TEST: result=timeout-phase-next-sibling-done-63',
   'TUS_UIA: ui-child-killing',
   'TUS_UIA: ui-child-kill-waiting',
   'TUS_UIA: ui-child-exit-checking',
@@ -94,7 +95,14 @@ test('safe UI timing output retains only bounded phase labels and durations', ()
   assert.equal(safeUiTimingLine('TUS_UIA_TIMING: reader-wait-ms=6500'), 'TUS_UIA_TIMING: reader-wait-ms=6500');
   assert.equal(safeUiTimingLine('TUS_UIA_TIMING: ui-assert-body-mismatch-rejected-ms=30500'), 'TUS_UIA_TIMING: ui-assert-body-mismatch-rejected-ms=30500');
   assert.equal(safeUiTimingLine('TUS_UIA_TIMING: app-close-ms=2700000'), 'TUS_UIA_TIMING: app-close-ms=2700000');
+  assert.equal(safeUiTimingLine('TUS_UIA_TIMING: payload-split-json-ms=7400,utf16-base64-ms=300'),
+    'TUS_UIA_TIMING: payload-split-json-ms=7400,utf16-base64-ms=300');
+  assert.equal(safeUiTimingLine('TUS_UIA_TIMING: payload-split-json-ms=999999,utf16-base64-ms=0'),
+    'TUS_UIA_TIMING: payload-split-json-ms=999999,utf16-base64-ms=0');
   for (const line of [
+    'TUS_UIA_TIMING: payload-split-json-ms=1000000,utf16-base64-ms=0',
+    'TUS_UIA_TIMING: payload-split-json-ms=12',
+    'TUS_UIA_TIMING: payload-split-json-ms=12,utf16-base64-ms=3 C:\\\\private',
     'TUS_UIA_TIMING: reader-wait-ms=100000000',
     'TUS_UIA_TIMING: unknown-ms=12',
     'TUS_UIA_TIMING: reader-wait-ms=12 C:\\\\private',
@@ -175,8 +183,8 @@ test('bounded UIA child preserves only a complete safe phase after kill and reap
 
   assert.ok(elapsed < 8000, 'the timeout, kill, reap and output drain remain bounded');
   assert.equal(processFailed, false, 'the PowerShell test process exits successfully');
-  assert.match(safeOutput, /^TUS_UIA_TEST: result=timeout-phase-fromhandle-start$/m,
-    'the complete allowlisted phase is retained after the timed-out child is reaped');
+  assert.match(safeOutput, /^TUS_UIA_TEST: result=timeout-phase-next-sibling-done-63$/m,
+    'the production reader retains a bounded indexed phase token from the reaped child');
   assert.doesNotMatch(safeOutput, /^TUS_UIA_TIMING: fromhandle-ms=/m,
     'an unfinished FromHandle call has no measured duration');
   assert.match(safeOutput, /^TUS_UIA_DIAG: diagnostic-enabled$/m,
@@ -203,6 +211,8 @@ test('bounded UIA child preserves only a complete safe phase after kill and reap
   for (const phase of ['reader-setup','process-start','payload-encode','payload-write','reader-wait','child-kill','child-reap','output-drain']) {
     assert.match(safeOutput, new RegExp('^TUS_UIA_TIMING: ' + phase + '-ms=[0-9]{1,6}$', 'm'), phase + ' duration is recorded');
   }
+  assert.match(safeOutput, /^TUS_UIA_TIMING: payload-split-json-ms=[0-9]{1,6},utf16-base64-ms=[0-9]{1,6}$/m,
+    'the production reader emits both safe payload timing components');
   assert.equal(/UNAPPROVED_PROMPT_TEST_PAYLOAD|phase-unapproved-test-output|phase-payload-read-start-partial/.test(stdout + stderr), false,
     'arbitrary and unterminated child output is never surfaced');
 });
@@ -251,6 +261,12 @@ test('UIA phase matcher rejects unapproved child phases', () => {
   assert.ok(patternEnd > patternStart, 'the production matcher closes after its pattern');
   const matcher = new RegExp(source.slice(patternStart, patternEnd));
   assert.match('TUS_UIA_CHILD: phase-child-start', matcher);
+  for (const phase of ['child-name-start', 'child-name-done', 'next-sibling-start', 'next-sibling-done']) {
+    assert.match('TUS_UIA_CHILD: phase-' + phase, matcher, 'unindexed legacy phase remains accepted');
+    assert.match('TUS_UIA_CHILD: phase-' + phase + '-0', matcher, 'ordinal zero is accepted');
+    assert.match('TUS_UIA_CHILD: phase-' + phase + '-63', matcher, 'ordinal 63 is accepted');
+    assert.doesNotMatch('TUS_UIA_CHILD: phase-' + phase + '-64', matcher, 'ordinal above the loop bound is rejected');
+  }
   assert.doesNotMatch('TUS_UIA_CHILD: phase-unapproved-test-output', matcher,
     'only emitted safe phases should be accepted');
 });
