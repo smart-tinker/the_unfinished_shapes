@@ -12,6 +12,7 @@ let settingsGeneration = 0, ordinaryTurn = false;
 let agentControlState = null, agentControlRead = 0, agentControlLoading = false, agentControlBusy = false, goalMessageContextId = null;
 let pollRunning = false, moveRunning = false, playerPosition = { x: 0, y: 0, z: 0 }, playerVelocityY = 0, jumpRequested = false, meId = null, localMovementVersion = 0, latestStateRevision = -1;
 const MAX_SMOKE_RAF_FRAMES = 512;
+let movementFrameEpoch = 0, lastMovementSyncFrameEpoch = -1, lastMovementSyncAt = null;
 let smokeMovementFrameSequence = 0, smokeMoveRequestSequence = 0, latestSmokeMovementFrame = null;
 let worldState = { lighting:{version:0,ambientIntensity:2.6,sunIntensity:3.1}, objects: [] };
 let scene, renderer, camera, controls, player, companion, ambientLight, sunLight, worldLightingPreview=null, lightingInputVersion=-1;
@@ -207,6 +208,7 @@ function initScene() {
   });
   window.addEventListener('resize', resizeRenderer); watchPixelRatio();
   renderer.setAnimationLoop(() => {
+    movementFrameEpoch++;
     const dt = Math.min(clock.getDelta(), .25), typing = ['INPUT', 'TEXTAREA', 'SELECT'].includes(document.activeElement?.tagName) || Boolean(document.querySelector('dialog[open]'));
     let x = typing ? 0 : Number(keys.has('d')) - Number(keys.has('a'));
     let z = typing ? 0 : Number(keys.has('s')) - Number(keys.has('w'));
@@ -907,6 +909,20 @@ function currentSmokeMovementFrame() {
 }
 async function syncPosition() {
   const position = { ...playerPosition }, key = positionKey(playerPosition), generation = settingsGeneration, movementVersion = localMovementVersion, jump = jumpRequested;
+  const requestAt = performance.now(), rafEpoch = movementFrameEpoch;
+  const fallbackSync = lastMovementSyncFrameEpoch === rafEpoch && playerVelocityY !== 0;
+  if (fallbackSync) {
+    const typing = ['INPUT', 'TEXTAREA', 'SELECT'].includes(document.activeElement?.tagName) || Boolean(document.querySelector('dialog[open]'));
+    let x = !typing && document.hasFocus() ? Number(keys.has('d')) - Number(keys.has('a')) : 0;
+    let z = !typing && document.hasFocus() ? Number(keys.has('s')) - Number(keys.has('w')) : 0;
+    const length = Math.hypot(x, z);
+    if (length && lastMovementSyncAt !== null) {
+      x /= length; z /= length;
+      const dt = Math.min(.25, Math.max(0, (requestAt - lastMovementSyncAt) / 1000));
+      position.x += x * dt * WALK_SPEED;
+      position.z += z * dt * WALK_SPEED;
+    }
+  }
   const traceActive = window.__TUS_SMOKE_JUMP_TRACE_STATE?.active === true;
   if (moveRunning) { traceSmokeJump('move.skip', 'move-running', { movementFrame: currentSmokeMovementFrame() }); return; }
   if (key === lastPosition && !jump && playerVelocityY === 0) { traceSmokeJump('move.skip', 'stationary', { movementFrame: currentSmokeMovementFrame() }); return; }
@@ -915,6 +931,7 @@ async function syncPosition() {
   const requestId = traceActive ? ++smokeMoveRequestSequence : null;
   const requestFrame = traceActive ? currentSmokeMovementFrame() : null;
   moveRunning = true;
+  lastMovementSyncFrameEpoch = rafEpoch; lastMovementSyncAt = requestAt;
   let responseFrame = null;
   try {
     traceSmokeJump('move.jump', jump, {
@@ -934,6 +951,8 @@ async function syncPosition() {
         playerPosition = result.position;
         playerVelocityY = result.velocityY ?? 0;
         clientApplied = true;
+        // This server fallback already advanced the idle RAF interval.
+        if (fallbackSync) clock.getDelta();
       }
       if (jump) jumpRequested = false;
       lastPosition = positionKey(result.position ?? position);

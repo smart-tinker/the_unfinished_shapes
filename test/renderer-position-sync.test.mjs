@@ -21,12 +21,14 @@ function syncHarness() {
   const sent = [];
   Object.assign(h.context, {
     scene: {}, bridge: {}, playerPosition: { x: 0, y: 0, z: 0 }, meId: null,
+    movementFrameEpoch: 0, lastMovementSyncFrameEpoch: -1, lastMovementSyncAt: null, performance: { now: () => 0 }, clock: { getDelta: () => 0 }, keys: new Set(),
     settingsGeneration: 0, pollRunning: false, moveRunning: false, jumpRequested: false, playerVelocityY: 0, localMovementVersion: 0, latestStateRevision: -1, worldRevision: -1, objectSnapshot: '[]',
     role: 'viewer', selectedId: null, objectData: new Map(), meshes: new Map(), otherPlayers: new Map(),
     sceneRoot: {}, sent,
     request: async (...args) => { sent.push(args); return { revision: 10 }; },
   });
   h.element('connection').classList = { add() {}, remove() {} };
+  h.context.document.hasFocus = () => true;
   h.load('function selectObject(', 'function renderWorld(');
   h.load('function renderWorld(', 'async function command(');
   return h;
@@ -312,11 +314,55 @@ test('jump trace captures a move-running skip and a failed request without its e
   assert.doesNotMatch(JSON.stringify(trace), /private request detail|alice|token/i);
 });
 
+test('a delayed fallback ACK cannot overwrite a newer RAF or reset its clock', async () => {
+  const h = syncHarness();
+  let now = 1250, clockReads = 0;
+  const clock = { getDelta() { clockReads++; return .25; } };
+  Object.assign(h.context, {
+    Date, MAX_SMOKE_RAF_FRAMES: 512, smokeMovementFrameSequence: 0, latestSmokeMovementFrame: null,
+    movementFrameEpoch: 4, lastMovementSyncFrameEpoch: 4, lastMovementSyncAt: 1000,
+    performance: { now: () => now }, clock, keys: new Set(['d']), meId: 'alice',
+    playerPosition: { x: 14.68, y: 1.775, z: 0 }, playerVelocityY: 5,
+    localMovementVersion: 1, latestStateRevision: 10, movePlayer, WALK_SPEED,
+    worldState: { objects: [] }, scene: {}, camera: {}, controls: { update() {} }, updateBeaconLabels() {},
+    player: { position: { set() {} } },
+    companion: { position: { lerp() {} }, rotation: { y: 0 } },
+    THREE: { Vector3: class { constructor(x, y, z) { Object.assign(this, { x, y, z }); } } },
+    renderer: { setAnimationLoop(callback) { h.context.runRafFrame = callback; }, render() {} },
+  });
+  let resolveMove;
+  h.context.request = (...args) => {
+    h.context.sent.push(args);
+    return new Promise(resolve => { resolveMove = resolve; });
+  };
+  const rendererSource = readFileSync(new URL('../src/renderer.mjs', import.meta.url), 'utf8');
+  const frameStart = rendererSource.indexOf('renderer.setAnimationLoop(() => {');
+  const frameEndMarker = '\n  });';
+  const frameEnd = rendererSource.indexOf(frameEndMarker, frameStart);
+  assert.ok(frameStart >= 0 && frameEnd > frameStart);
+  h.run(rendererSource.slice(frameStart, frameEnd + frameEndMarker.length));
+
+  const pending = h.run('syncPosition()');
+  assert.equal(h.context.sent[0][2].position.x, 15.93, 'one bounded target is sent');
+  assert.equal(h.context.playerPosition.x, 14.68, 'the target is not locally applied before the ACK');
+  now = 1529;
+  h.run('runRafFrame()');
+  assert.equal(h.context.movementFrameEpoch, 5);
+  assert.equal(h.context.playerPosition.x, 15.93, 'the real RAF advances locally while the ACK is pending');
+  clock.getDelta();
+  resolveMove({ revision: 11, position: { x: 15.93, y: 2.425, z: 0 }, velocityY: .5 });
+  await pending;
+  assert.equal(h.context.playerPosition.x, 15.93, 'the newer RAF state wins over the delayed ACK');
+  assert.equal(h.context.playerPosition.y, 2.425);
+  assert.equal(clockReads, 1, 'a stale ACK does not consume the RAF clock again');
+});
+
 test('held D reaches the platform when two server syncs precede the next renderer frame', async t => {
   const directory = await mkdtemp(path.join(tmpdir(), 'shapes-jump-sync-'));
   const dataPath = path.join(directory, 'world.json');
   const originalNow = Date.now;
-  let now = 1000, app;
+  let now = 1000, app, clockAt = 1000, clockReads = 0, loseFallbackAck = true;
+  const clock = { getDelta() { clockReads++; const delta = (now - clockAt) / 1000; clockAt = now; return delta; } };
   t.after(async () => {
     Date.now = originalNow;
     try { if (app?.listening) await app.shutdown(); }
@@ -361,7 +407,8 @@ test('held D reaches the platform when two server syncs precede the next rendere
   const trace = { active: true, startedAt: jumpStartedAt, captureRafFrames: true, rafFrames: [], droppedRafFrames: 0 };
   Object.assign(h.context, {
     Date, MAX_SMOKE_RAF_FRAMES: 512, smokeMovementFrameSequence: 0, smokeMoveRequestSequence: 0, latestSmokeMovementFrame: null,
-    clock: { getDelta: () => 0.25 }, performance: { now: () => now },
+    movementFrameEpoch: 0, lastMovementSyncFrameEpoch: -1, lastMovementSyncAt: null,
+    clock, performance: { now: () => now },
     movePlayer, WALK_SPEED, worldState: initialState,
     playerPosition: { x: 14.4, y: 0, z: 0 }, playerVelocityY: 0, jumpRequested: false,
     localMovementVersion: 0, latestStateRevision: initialState.revision, meId: 'alice', lastPosition: '',
@@ -376,6 +423,7 @@ test('held D reaches the platform when two server syncs precede the next rendere
   h.context.request = async (route, method, body) => {
     const response = await send(body);
     calls.push({ at: now, route, method, request: body, ...response });
+    if (loseFallbackAck && now === jumpStartedAt + 250) { loseFallbackAck = false; throw new Error('test-only response loss'); }
     return response.body;
   };
   h.load("window.addEventListener('keydown', event => {", "window.addEventListener('keyup', event =>");
@@ -411,8 +459,18 @@ test('held D reaches the platform when two server syncs precede the next rendere
 
   now = jumpStartedAt + 250;
   await h.run('syncPosition()');
+  assert.equal(clockReads, 1, 'a failed fallback ACK does not reset the RAF clock');
+  assert.equal(h.context.playerPosition.x, 14.68, 'the fallback target is not locally applied before an ACK');
   now = jumpStartedAt + 500;
   await h.run('syncPosition()');
+  assert.equal(calls[1].request.position.x, calls[2].request.position.x, 'lost-ACK retry repeats the same absolute target');
+  assert.equal(calls[1].body.position.x, calls[2].body.position.x, 'the repeated target does not double-step server X');
+  assert.equal(clockReads, 2, 'only the applied fallback ACK consumes the idle RAF interval');
+  const [gateXPart, gateYPart] = h.element('coordinates').textContent.split(' · ');
+  const gateX = Number(gateXPart.slice(2)), gateY = Number(gateYPart.slice(2));
+  assert.ok(gateX >= 15 && gateX < 17 && gateY > 0, 'the accepted server response reaches the unchanged HUD gate');
+  h.dispatchWindowEvent('keyup', { code: 'Space', key: ' ' });
+  h.dispatchWindowEvent('keyup', { code: 'KeyD', key: 'd' });
   assert.equal(calls.length, 3);
   assert.deepEqual(calls.map(call => call.at - jumpStartedAt), [0, 250, 500]);
   assert.ok(calls.slice(1).every(call => call.at < jumpStartedAt + 529 && call.status === 200));
@@ -420,9 +478,13 @@ test('held D reaches the platform when two server syncs precede the next rendere
   h.run('runRafFrame()');
   const secondFrame = trace.rafFrames[1];
   assert.equal(secondFrame.focused, true);
-  assert.equal(secondFrame.dHeld, true);
-  assert.equal(secondFrame.inputX, 1);
-  assert.ok(Math.abs(secondFrame.desired.x - 15.93) < 1e-9);
+  assert.equal(secondFrame.dHeld, false);
+  assert.equal(secondFrame.inputX, 0);
+  assert.ok(Math.abs(secondFrame.dt - .029) < 1e-9, 'the RAF uses only time after the applied fallback ACK');
+  assert.ok(Math.abs(secondFrame.desired.x - secondFrame.before.x) < 1e-9);
+  assert.ok(Math.abs(secondFrame.resolved.x - secondFrame.before.x) < 1e-9);
+  assert.equal(secondFrame.resolved.y, 2);
+  assert.equal(clockReads, 3);
   assert.equal(secondFrame.at - jumpStartedAt, 529);
 
   now = jumpStartedAt + 750;
@@ -430,7 +492,8 @@ test('held D reaches the platform when two server syncs precede the next rendere
   now = jumpStartedAt + 1000;
   await h.run('syncPosition()');
   assert.ok(now - jumpStartedAt < 5000, 'the controlled schedule stays within the packaged smoke budget');
-  assert.equal(calls.length, 5);
+  assert.equal(calls.length, 3, 'grounded stationary syncs after landing do not send extra movement');
+  assert.deepEqual(calls.map(call => call.at - jumpStartedAt), [0, 250, 500]);
   assert.ok(calls.every(call => call.route === '/command' && call.method === 'POST' &&
     call.status === 200 && !call.body.error && Number.isSafeInteger(call.body.revision)));
   assert.equal(trace.droppedRafFrames, 0);
