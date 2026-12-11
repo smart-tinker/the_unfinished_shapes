@@ -47,41 +47,67 @@ function seedWorld(objectCount, clientCount) {
 }
 function sleep(ms) { return new Promise(resolve=>setTimeout(resolve,ms)); }
 async function measureFrames(page,durationMs,context) {
-  const nodeStarted=performance.now();
-  const result=await page.evaluate(duration=>new Promise(resolve=>{
-    const samples=[];let previous=null,done=false,firstCallbackOffsetMs=null,safety;
-    const pageState=()=>({
-      hidden:document.hidden,
-      visibilityState:document.visibilityState,
-      focused:document.hasFocus(),
-      readyState:document.readyState,
-      canvasPresent:Boolean(document.querySelector('#viewport canvas')),
-      contextLost:typeof window.__smokeContextLost==='boolean'?window.__smokeContextLost:null,
-    });
-    const startState=pageState(),started=performance.now();
-    const finish=reason=>{
-      if(done)return;
-      done=true;
-      clearTimeout(safety);
-      const endState=pageState(),pageElapsedMs=performance.now()-started;
-      resolve({samples,diagnostic:{
-        rafCallbacks:samples.length+Number(previous!==null),
-        callbackOffsetsMs:firstCallbackOffsetMs===null?[]:[firstCallbackOffsetMs],
-        finishReason:reason,pageElapsedMs,pageState:{start:startState,end:endState},
-      }});
-    };
-    safety=setTimeout(()=>finish('safety-timeout'),duration+2500);
-    const frame=now=>{
-      if(done)return;
-      if(previous!==null)samples.push(now-previous);else firstCallbackOffsetMs=now-started;
-      previous=now;
-      if(now-started>=duration)finish('duration-reached');else requestAnimationFrame(frame);
-    };
-    requestAnimationFrame(frame);
-  }),durationMs);
+  const nodeStarted=performance.now(),captureHeartbeat=context.phase==='update'&&durationMs===1200;
+  const nodeHeartbeat={count:0,offsetsMs:[],lastOffsetMs:null,maxGapMs:0};
+  let previousNodeHeartbeatMs=null;
+  const nodeHeartbeatTimer=captureHeartbeat?setInterval(()=>{
+    const offsetMs=performance.now()-nodeStarted;
+    nodeHeartbeat.count++;
+    if(nodeHeartbeat.offsetsMs.length<8)nodeHeartbeat.offsetsMs.push(offsetMs);
+    if(previousNodeHeartbeatMs!==null)nodeHeartbeat.maxGapMs=Math.max(nodeHeartbeat.maxGapMs,offsetMs-previousNodeHeartbeatMs);
+    nodeHeartbeat.lastOffsetMs=offsetMs;previousNodeHeartbeatMs=offsetMs;
+  },250):null;
+  let result;
+  try {
+    result=await page.evaluate(({durationMs,captureHeartbeat})=>new Promise(resolve=>{
+      const samples=[];let previous=null,done=false,firstCallbackOffsetMs=null,safety,heartbeatTimer;
+      const pageState=()=>({
+        hidden:document.hidden,
+        visibilityState:document.visibilityState,
+        focused:document.hasFocus(),
+        readyState:document.readyState,
+        canvasPresent:Boolean(document.querySelector('#viewport canvas')),
+        contextLost:typeof window.__smokeContextLost==='boolean'?window.__smokeContextLost:null,
+      });
+      const startState=pageState(),started=performance.now();
+      const pageHeartbeat={count:0,offsetsMs:[],lastOffsetMs:null,maxGapMs:0};
+      let previousPageHeartbeatMs=null;
+      const heartbeat=()=>{
+        const offsetMs=performance.now()-started;
+        pageHeartbeat.count++;
+        if(pageHeartbeat.offsetsMs.length<8)pageHeartbeat.offsetsMs.push(offsetMs);
+        if(previousPageHeartbeatMs!==null)pageHeartbeat.maxGapMs=Math.max(pageHeartbeat.maxGapMs,offsetMs-previousPageHeartbeatMs);
+        pageHeartbeat.lastOffsetMs=offsetMs;previousPageHeartbeatMs=offsetMs;
+      };
+      const finish=reason=>{
+        if(done)return;
+        done=true;
+        clearTimeout(safety);clearInterval(heartbeatTimer);
+        const endState=pageState(),pageElapsedMs=performance.now()-started;
+        resolve({samples,diagnostic:{
+          rafCallbacks:samples.length+Number(previous!==null),
+          callbackOffsetsMs:firstCallbackOffsetMs===null?[]:[firstCallbackOffsetMs],
+          finishReason:reason,pageElapsedMs,pageState:{start:startState,end:endState},
+          pageHeartbeat:captureHeartbeat?pageHeartbeat:null,
+        }});
+      };
+      if(captureHeartbeat)heartbeatTimer=setInterval(heartbeat,250);
+      safety=setTimeout(()=>finish('safety-timeout'),durationMs+2500);
+      const frame=now=>{
+        if(done)return;
+        if(previous!==null)samples.push(now-previous);else firstCallbackOffsetMs=now-started;
+        previous=now;
+        if(now-started>=durationMs)finish('duration-reached');else requestAnimationFrame(frame);
+      };
+      requestAnimationFrame(frame);
+    }),{durationMs,captureHeartbeat});
+  } finally {
+    if(nodeHeartbeatTimer)clearInterval(nodeHeartbeatTimer);
+  }
   const nodeWaitMs=performance.now()-nodeStarted;
   if (!result.samples.length) {
-    console.log('TUS_BENCHMARK_EMPTY_FRAME_WINDOW '+JSON.stringify({...context,durationMs,...result.diagnostic,nodeWaitMs}));
+    console.log('TUS_BENCHMARK_EMPTY_FRAME_WINDOW '+JSON.stringify({...context,durationMs,...result.diagnostic,
+      nodeHeartbeat:captureHeartbeat?nodeHeartbeat:null,nodeWaitMs}));
     assert.fail('the packaged renderer produced no animation-frame samples; page='+JSON.stringify(result.diagnostic.pageState.end));
   }
   assert.ok(result.samples.every(value=>Number.isFinite(value)&&value>0),'renderer frame samples must be finite and positive');
