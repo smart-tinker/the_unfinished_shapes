@@ -135,8 +135,11 @@ test('bounded UIA child overflow is unavailable, not a definite mismatch', async
   const cap = traversal.indexOf('if ($childOrdinal -eq 63) {');
   const overflow = traversal.slice(cap);
   assert.ok(cap >= 0, 'the reader reaches its bound after 64 entries');
-  assert.ok(traversal.indexOf('$nextElement = $walker.GetNextSibling($element)') < cap,
-    'the reader checks whether a 65th sibling exists');
+  assert.ok(traversal.indexOf('$nextElement = $walker.GetNextSibling($element, $cacheRequest)') < cap,
+    'in-bound children are returned with the cached Name property');
+  assert.ok(overflow.indexOf('$nextElement = $walker.GetNextSibling($element)') <
+    overflow.indexOf('if ($null -ne $nextElement)'),
+    'the overflow probe checks for a sibling without requesting its Name');
   assert.ok(overflow.indexOf('if ($null -ne $nextElement)') <
     overflow.indexOf("[Console]::Out.WriteLine('unavailable')"));
   assert.ok(overflow.indexOf("[Console]::Out.WriteLine('unavailable')") <
@@ -156,7 +159,7 @@ test('Windows UIA child scan rejects an expected message and detail beyond child
   const childEnd = source.indexOf("\n'@", childStart);
   assert.ok(childStart >= 0 && childEnd > childStart, 'the production child script is present');
   const childScript = source.slice(childStart + "$childScript = @'\n".length, childEnd);
-  const scanStart = childScript.indexOf('$expected = @($payload.expectedMessages)');
+  const scanStart = childScript.indexOf('$cacheRequest = New-Object System.Windows.Automation.CacheRequest');
   const scanEnd = childScript.indexOf('\n} catch {', scanStart);
   assert.ok(scanStart >= 0 && scanEnd > scanStart, 'the production scan and matcher are present');
   const productionWalker = '$walker = [System.Windows.Automation.TreeWalker]::ControlViewWalker';
@@ -166,6 +169,7 @@ test('Windows UIA child scan rejects an expected message and detail beyond child
 
   const powershell = [
     'Add-Type -AssemblyName UIAutomationTypes',
+    'Add-Type -AssemblyName UIAutomationClient',
     '$payload = [pscustomobject]@{',
     '  expectedMessages = @("Codex may still be working in this conversation.", "The current Codex activity is unknown.")',
     '  expectedDetails = @("Quitting TUS closes its Codex connection but does not confirm that a Goal or turn stopped. Keep the game open to pause or clear the Goal, or quit anyway.", "Codex state could not be confirmed. Keep the game open and reconnect to check the conversation, or quit anyway.")',
@@ -176,13 +180,12 @@ test('Windows UIA child scan rejects an expected message and detail beyond child
     '  $name = "child-" + ($index + 1)',
     '  if ($index -eq 64) { $name = $payload.expectedMessages[0] }',
     '  if ($index -eq 65) { $name = $payload.goalStatusPrefix + "active. " + $payload.expectedDetails[0] }',
-    '  $node = [pscustomobject]@{ Name = $name }',
-    '  $node | Add-Member -MemberType ScriptMethod -Name GetCurrentPropertyValue -Value { param($property) return $this.Name }',
+    '  $node = [pscustomobject]@{ Cached = [pscustomobject]@{ Name = $name } }',
     '  $nodes += $node',
     '}',
     '$walker = [pscustomobject]@{ Nodes = $nodes }',
-    '$walker | Add-Member -MemberType ScriptMethod -Name GetFirstChild -Value { param($root) return $this.Nodes[0] }',
-    '$walker | Add-Member -MemberType ScriptMethod -Name GetNextSibling -Value { param($current) $index = [array]::IndexOf($this.Nodes, $current); if ($index + 1 -lt $this.Nodes.Count) { return $this.Nodes[$index + 1] }; return $null }',
+    '$walker | Add-Member -MemberType ScriptMethod -Name GetFirstChild -Value { param($root, $cacheRequest) return $this.Nodes[0] }',
+    '$walker | Add-Member -MemberType ScriptMethod -Name GetNextSibling -Value { param($current, $cacheRequest) $index = [array]::IndexOf($this.Nodes, $current); if ($index + 1 -lt $this.Nodes.Count) { return $this.Nodes[$index + 1] }; return $null }',
     '$root = [pscustomobject]@{}',
     scanAndMatch,
   ].join('\n');
@@ -212,7 +215,7 @@ test('Windows UIA cached-name fixture exercises exact matching, mismatch and 64-
   const childEnd = source.indexOf("\n'@", childStart);
   assert.ok(childStart >= 0 && childEnd > childStart, 'the production child script is present');
   const childScript = source.slice(childStart + "$childScript = @'\n".length, childEnd);
-  const scanStart = childScript.indexOf('$expected = @($payload.expectedMessages)');
+  const scanStart = childScript.indexOf('$cacheRequest = New-Object System.Windows.Automation.CacheRequest');
   const scanEnd = childScript.indexOf('\n} catch {', scanStart);
   assert.ok(scanStart >= 0 && scanEnd > scanStart, 'the production scan and matcher are present');
   const productionWalker = '$walker = [System.Windows.Automation.TreeWalker]::ControlViewWalker';
@@ -253,7 +256,7 @@ test('Windows UIA cached-name fixture exercises exact matching, mismatch and 64-
       '}',
       '$walkerFixture = [pscustomobject]@{ Nodes = $nodes; FirstChildCalls = 0; NextSiblingCalls = 0 }',
       '$walkerFixture | Add-Member -MemberType ScriptMethod -Name GetFirstChild -Value { param($root, $cacheRequest) $this.FirstChildCalls++; if ($null -ne $cacheRequest -and $cacheRequest.GetType().FullName -eq "System.Windows.Automation.CacheRequest" -and $cacheRequest.TreeScope -eq [System.Windows.Automation.TreeScope]::Element) { $this.Nodes[0].CacheNameAvailable = $true }; return $this.Nodes[0] }',
-      '$walkerFixture | Add-Member -MemberType ScriptMethod -Name GetNextSibling -Value { param($current, $cacheRequest) $this.NextSiblingCalls++; $index = [array]::IndexOf($this.Nodes, $current); if ($index + 1 -lt $this.Nodes.Count) { $next = $this.Nodes[$index + 1]; if ($null -ne $cacheRequest -and $cacheRequest.GetType().FullName -eq "System.Windows.Automation.CacheRequest" -and $cacheRequest.TreeScope -eq [System.Windows.Automation.TreeScope]::Element) { $next.CacheNameAvailable = $true }; return $next }; return $null }',
+      '$walkerFixture | Add-Member -MemberType ScriptMethod -Name GetNextSibling -Value { param($current, $cacheRequest) $this.NextSiblingCalls++; $index = [array]::IndexOf($this.Nodes, $current); if ($index -eq 63 -and $null -ne $cacheRequest) { throw "overflow-name-cache-requested" }; if ($index + 1 -lt $this.Nodes.Count) { $next = $this.Nodes[$index + 1]; if ($null -ne $cacheRequest -and $cacheRequest.GetType().FullName -eq "System.Windows.Automation.CacheRequest" -and $cacheRequest.TreeScope -eq [System.Windows.Automation.TreeScope]::Element) { $next.CacheNameAvailable = $true }; return $next }; return $null }',
       '$root = [pscustomobject]@{}',
       'if ($null -eq $walkerFixture.Nodes[0].Name) { throw "fixture-not-ready" }',
       '[Console]::Out.WriteLine("TUS_UIA_FIXTURE: walker-ready")',
@@ -310,10 +313,16 @@ test('native quit prompt body uses exact message text and bounded STA UI Automat
 
   const uia = await readFile(new URL('../scripts/windows-uia-child-reader.ps1', import.meta.url), 'utf8');
   assert.match(uia, /TreeWalker\]::ControlViewWalker/);
-  assert.match(uia, /\.GetFirstChild\(\$root\)/);
+  assert.match(uia, /\.GetFirstChild\(\$root,\s*\$cacheRequest\)/);
   assert.doesNotMatch(uia, /\.FindFirst\(/);
   assert.match(uia, /\$childOrdinal -lt 64/);
   assert.match(uia, /GetNextSibling/);
+  assert.match(uia, /\$cacheRequest = New-Object System\.Windows\.Automation\.CacheRequest/);
+  assert.match(uia, /\$cacheRequest\.TreeScope = \[System\.Windows\.Automation\.TreeScope\]::Element/);
+  assert.match(uia, /\$cacheRequest\.Add\(\[System\.Windows\.Automation\.AutomationElement\]::NameProperty\)/);
+  assert.match(uia, /\$element\.Cached\.Name/);
+  assert.match(uia, /\.GetNextSibling\(\$element,\s*\$cacheRequest\)/);
+  assert.doesNotMatch(uia, /\.GetCurrentPropertyValue\(/, 'production names come only from the cached element property');
   assert.match(uia, /detail/);
   assert.match(uia, /TUS_UIA_CHILD: phase-fromhandle-start/);
   for (const marker of ['phase-child-start', 'phase-payload-read-start', 'phase-payload-parse-start', 'phase-payload-decode-start', 'phase-payload-decode-done', 'phase-payload-json-start', 'phase-payload-json-done', 'phase-addtype-types-start', 'phase-addtype-client-start', 'phase-first-child-start']) {
