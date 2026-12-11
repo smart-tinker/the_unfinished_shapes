@@ -37,7 +37,7 @@ The PR workflows use read-only permissions. Draft creation and trusted platform 
 
 The staging and publication scripts accept RC versions and publish with the pre-release flag. They do not implement a stable-release path or stable-specific acceptance. A stable release therefore requires a separate reviewed tooling/workflow change and the owner's explicit stable-release approval. Use a new final version and tag, run its own required checks, and mark it Latest only after stable acceptance. Do not simply uncheck `prerelease` on an RC.
 
-The update UI also distinguishes stable and prerelease versions. Its selected channel is a saved user preference; it never installs or downgrades automatically. See the in-app release check and exact package acceptance criteria in issue #81.
+The updater offers Stable releases only; its channel selector and saved channel preference are removed. Drafts, GitHub releases marked `prerelease`, and prerelease SemVer tags are ignored, while legacy `updateChannel` settings are tolerated and dropped on save. Stable-only selection and the no-eligible-Stable outcome are part of issue #81 acceptance. The controlled mixed-catalog package test uses isolated fake network/signature seams and is not a public installation. Public install acceptance against the exact final artifact is tracked under #129.
 
 ## Failure and evidence rules
 
