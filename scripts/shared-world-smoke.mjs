@@ -155,7 +155,7 @@ async function keyTrace(page, phase, startedAt) {
         trace.events.push({ type, ...sample(), ...(event ? { code: 'KeyD', dKey: event.key.toLowerCase() === 'd', trusted: event.isTrusted, repeat: Boolean(event.repeat) } : {}) });
       };
       const handlers = {
-        keydown: event => { if (event.key.toLowerCase() === 'd') trace.dHeld = true; if (event.code === 'KeyD') record('keydown', event); },
+        keydown: event => { if (event.key.toLowerCase() === 'd') trace.dHeld = true; if (event.code === 'KeyD' && !event.repeat) record('keydown', event); },
         keyup: event => { if (event.key.toLowerCase() === 'd') trace.dHeld = false; if (event.code === 'KeyD') record('keyup', event); },
         focus: () => record('focus', null),
         blur: () => { trace.dHeld = false; record('blur', null); },
@@ -247,12 +247,23 @@ await withSmokeCleanup(async () => {
   ]);
   const traceValue = result => result.status === 'fulfilled' ? result.value : { available: false, reason: 'evaluation-error' };
   const [aliceTraceSetup, bobTraceSetup, keyTraceSetup] = traceSetupResults.map(traceValue);
-  await alice.page.keyboard.down('d');
-  await alice.page.waitForTimeout(400);
-  await alice.page.keyboard.up('d');
-  let manualMove, manualFailure, manualStage = 'server-position-wait';
+  let manualMove, manualFailure, manualStage = 'server-position-wait', firstObservedServerMoveMsFromDDown = null;
   try {
-    manualMove = await waitForState(snapshot => snapshot.players.find(player => player.id === 'alice')?.position.x > acceptedAgentPosition.players.find(player => player.id === 'alice').position.x, 'manual movement to continue from the agent position');
+    await alice.page.keyboard.down('d');
+    const dDownAt = Date.now();
+    try {
+      manualMove = await waitForState(snapshot => {
+        const observedX = snapshot.players.find(player => player.id === 'alice')?.position.x;
+        const baselineX = acceptedAgentPosition.players.find(player => player.id === 'alice').position.x;
+        if (observedX > baselineX) {
+          firstObservedServerMoveMsFromDDown = Math.max(0, Date.now() - dDownAt);
+          return true;
+        }
+        return false;
+      }, 'manual movement to continue from the agent position');
+    } finally {
+      await alice.page.keyboard.up('d');
+    }
     manualStage = 'bob-revision-wait';
     await bob.page.waitForFunction(revision => Number(document.querySelector('#revision').textContent.split(' ')[1]) >= revision, manualMove.revision);
     manualStage = 'complete';
@@ -277,7 +288,7 @@ await withSmokeCleanup(async () => {
     bobStatePolls: bobTrace,
     hud: { alice: hudValue(hudResults[0]), bob: hudValue(hudResults[1]) },
     server: { movementWait: movementStateSummary(manualMove), observedByBob: movementStateSummary(bobState) },
-    outcome: { stage: manualStage, movementObserved: Boolean(manualMove), bobStateObserved: Boolean(bobState) },
+    outcome: { stage: manualStage, movementObserved: Boolean(manualMove), firstObservedServerMoveMsFromDDown, bobStateObserved: Boolean(bobState) },
   }));
   if (manualFailure) throw manualFailure;
   if (stateFailure) throw stateFailure;
