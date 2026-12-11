@@ -205,6 +205,100 @@ test('Windows UIA child scan rejects an expected message and detail beyond child
     'the beyond-bound prompt is not accepted by a truncated scan');
 });
 
+test('Windows UIA cached-name fixture exercises exact matching, mismatch and 64-child overflow', { skip: process.platform !== 'win32' }, async () => {
+  const source = (await readFile(new URL('../scripts/windows-uia-child-reader.ps1', import.meta.url), 'utf8'))
+    .replace(/\r\n/g, '\n');
+  const childStart = source.indexOf("$childScript = @'\n");
+  const childEnd = source.indexOf("\n'@", childStart);
+  assert.ok(childStart >= 0 && childEnd > childStart, 'the production child script is present');
+  const childScript = source.slice(childStart + "$childScript = @'\n".length, childEnd);
+  const scanStart = childScript.indexOf('$expected = @($payload.expectedMessages)');
+  const scanEnd = childScript.indexOf('\n} catch {', scanStart);
+  assert.ok(scanStart >= 0 && scanEnd > scanStart, 'the production scan and matcher are present');
+  const productionWalker = '$walker = [System.Windows.Automation.TreeWalker]::ControlViewWalker';
+  const productionScanAndMatch = childScript.slice(scanStart, scanEnd);
+  assert.ok(productionScanAndMatch.includes(productionWalker), 'the production ControlViewWalker is identified');
+  const scanAndMatch = productionScanAndMatch.replace(productionWalker, '$walker = $walkerFixture');
+
+  const expectedMessage = 'Codex may still be working in this conversation.';
+  const expectedDetail = 'Quitting TUS closes its Codex connection but does not confirm that a Goal or turn stopped. Keep the game open to pause or clear the Goal, or quit anyway.';
+  const statusDetail = 'Native Goal status: active. ' + expectedDetail;
+  const overflowNames = Array.from({ length: 64 }, (_, index) => 'fixture-child-' + (index + 1))
+    .concat([expectedMessage, statusDetail]);
+  const scenarios = [
+    { names: [expectedMessage, statusDetail], outcome: 'matched-0' },
+    { names: [expectedMessage + ' changed', statusDetail], outcome: 'mismatch' },
+    { names: [expectedMessage, statusDetail + ' changed'], outcome: 'mismatch' },
+    { names: overflowNames, outcome: 'unavailable' },
+  ];
+
+  const runScenario = async names => {
+    const fixtureNames = names.map(name => "'" + name.replace(/'/g, "''") + "'").join(', ');
+    const powershell = [
+      '$ErrorActionPreference = "Stop"',
+      'Add-Type -AssemblyName UIAutomationTypes',
+      'Add-Type -AssemblyName UIAutomationClient',
+      '$payload = [pscustomobject]@{',
+      '  expectedMessages = @("Codex may still be working in this conversation.", "The current Codex activity is unknown.")',
+      '  expectedDetails = @("Quitting TUS closes its Codex connection but does not confirm that a Goal or turn stopped. Keep the game open to pause or clear the Goal, or quit anyway.", "Codex state could not be confirmed. Keep the game open and reconnect to check the conversation, or quit anyway.")',
+      '  goalStatusPrefix = "Native Goal status: "',
+      '}',
+      '$fixtureNames = @(' + fixtureNames + ')',
+      '$nodes = @()',
+      'foreach ($name in $fixtureNames) {',
+      '  $node = [pscustomobject]@{ Name = $name; CacheNameAvailable = $false; PropertyReadCalls = 0 }',
+      '  $node | Add-Member -MemberType ScriptProperty -Name Cached -Value { if (-not $this.CacheNameAvailable) { throw "cache-request-missing" }; return [pscustomobject]@{ Name = $this.Name } }',
+      '  $node | Add-Member -MemberType ScriptMethod -Name GetCurrentPropertyValue -Value { $this.PropertyReadCalls++; throw "uncached-name-read-used" }',
+      '  $nodes += $node',
+      '}',
+      '$walkerFixture = [pscustomobject]@{ Nodes = $nodes; FirstChildCalls = 0; NextSiblingCalls = 0 }',
+      '$walkerFixture | Add-Member -MemberType ScriptMethod -Name GetFirstChild -Value { param($root, $cacheRequest) $this.FirstChildCalls++; if ($null -ne $cacheRequest -and $cacheRequest.GetType().FullName -eq "System.Windows.Automation.CacheRequest" -and $cacheRequest.TreeScope -eq [System.Windows.Automation.TreeScope]::Element) { $this.Nodes[0].CacheNameAvailable = $true }; return $this.Nodes[0] }',
+      '$walkerFixture | Add-Member -MemberType ScriptMethod -Name GetNextSibling -Value { param($current, $cacheRequest) $this.NextSiblingCalls++; $index = [array]::IndexOf($this.Nodes, $current); if ($index + 1 -lt $this.Nodes.Count) { $next = $this.Nodes[$index + 1]; if ($null -ne $cacheRequest -and $cacheRequest.GetType().FullName -eq "System.Windows.Automation.CacheRequest" -and $cacheRequest.TreeScope -eq [System.Windows.Automation.TreeScope]::Element) { $next.CacheNameAvailable = $true }; return $next }; return $null }',
+      '$root = [pscustomobject]@{}',
+      'if ($null -eq $walkerFixture.Nodes[0].Name) { throw "fixture-not-ready" }',
+      '[Console]::Out.WriteLine("TUS_UIA_FIXTURE: walker-ready")',
+      'try {',
+      scanAndMatch,
+      '} catch {',
+      '  if ($_.Exception.Message -match "uncached-name-read-used" -and $walkerFixture.FirstChildCalls -eq 1 -and $walkerFixture.Nodes[0].PropertyReadCalls -eq 1) {',
+      '    [Console]::Out.WriteLine("TUS_UIA_FIXTURE: uncached-name-read-used")',
+      '    exit 17',
+      '  }',
+      '  [Console]::Out.WriteLine("TUS_UIA_FIXTURE: other-error")',
+      '  exit 18',
+      '}',
+    ].join('\n');
+    const encodedCommand = Buffer.from(powershell, 'utf16le').toString('base64');
+    let exitCode = 0;
+    let stdout = '';
+    try {
+      ({ stdout } = await runPowerShell('powershell.exe', [
+        '-NoLogo', '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-EncodedCommand', encodedCommand,
+      ], { timeout: 15000, windowsHide: true }));
+    } catch (error) {
+      exitCode = Number(error?.code);
+      stdout = String(error?.stdout ?? '');
+    }
+    const output = stdout.split(/\r?\n/);
+    if (!output.includes('TUS_UIA_FIXTURE: walker-ready')) return 'fixture-not-ready';
+    if (exitCode === 17 && output.includes('TUS_UIA_FIXTURE: uncached-name-read-used')) {
+      return 'uncached-name-read-used';
+    }
+    if (exitCode === 18 || output.includes('TUS_UIA_FIXTURE: other-error')) return 'fixture-error';
+    if (exitCode === 0 && output.includes('TUS_UIA_CHILD: matched-0')) return 'matched-0';
+    if (exitCode === 0 && output.includes('TUS_UIA_CHILD: mismatch')) return 'mismatch';
+    if (exitCode === 1 && output.includes('unavailable') && !output.includes('TUS_UIA_CHILD: mismatch')) {
+      return 'unavailable';
+    }
+    return 'fixture-error';
+  };
+
+  const observed = [];
+  for (const scenario of scenarios) observed.push(await runScenario(scenario.names));
+  assert.deepEqual(observed, scenarios.map(scenario => scenario.outcome),
+    'the production scan reads cached Name while preserving exact match, mismatch and overflow outcomes');
+});
+
 test('native quit prompt body uses exact message text and bounded STA UI Automation', async () => {
   const windowsUI = await readFile(new URL('../scripts/windows-quit-prompt.ps1', import.meta.url), 'utf8');
   const expectedBlock = windowsUI.slice(windowsUI.indexOf('$expectedMessages ='), windowsUI.indexOf('switch ($Action)'));
