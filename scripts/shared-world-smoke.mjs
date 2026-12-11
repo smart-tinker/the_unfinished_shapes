@@ -113,7 +113,10 @@ async function worldTrace(client, mode, phase, startedAt) {
     const trace = globalThis[name];
     if (!trace || trace.mode !== mode) return { available: false, events: [], dropped: 0 };
     trace.enabled = false;
-    await Promise.allSettled(trace.events.map(event => event.pending).filter(Boolean));
+    const pending = trace.events.map(event => event.pending).filter(Boolean);
+    let timer;
+    await Promise.race([Promise.allSettled(pending), new Promise(resolve => { timer = setTimeout(resolve, 100); })]);
+    clearTimeout(timer);
     globalThis.fetch = trace.originalFetch;
     delete globalThis[name];
     return { available: true, dropped: trace.dropped, events: trace.events.map(({ pending, ...event }) => event) };
@@ -177,6 +180,17 @@ function movementStateSummary(snapshot) {
   const cleanPosition = value => value && ['x', 'y', 'z'].every(axis => Number.isFinite(value[axis])) ? { x: value.x, y: value.y, z: value.z } : null;
   return { revision: Number.isSafeInteger(snapshot?.revision) ? snapshot.revision : null, alice: cleanPosition(position) };
 }
+async function hudSnapshot(client) {
+  return client.page.evaluate(() => {
+    const match = (document.querySelector('#coordinates')?.textContent || '').match(/X ([0-9.-]+) · Z ([0-9.-]+)/);
+    const revision = Number((document.querySelector('#revision')?.textContent || '').split(' ')[1]);
+    const position = match ? { x: Number(match[1]), z: Number(match[2]) } : null;
+    return {
+      revision: Number.isSafeInteger(revision) ? revision : null,
+      position: position && Number.isFinite(position.x) && Number.isFinite(position.z) ? position : null,
+    };
+  });
+}
 async function connect(client) {
   const page = client.page;
   await page.locator('#settings-open').click();
@@ -233,12 +247,7 @@ await withSmokeCleanup(async () => {
   } catch (error) { manualFailure = error; }
   let bobState, stateFailure;
   try { bobState = await state('bob'); } catch (error) { stateFailure = error; }
-  const hudResults = await Promise.allSettled([
-    alice.page.locator('#revision').textContent(),
-    alice.page.locator('#coordinates').textContent(),
-    bob.page.locator('#revision').textContent(),
-    bob.page.locator('#coordinates').textContent(),
-  ]);
+  const hudResults = await Promise.allSettled([hudSnapshot(alice), hudSnapshot(bob)]);
   const [aliceTraceResult, bobTraceResult, keyTraceResult] = await Promise.allSettled([
     worldTrace(alice, 'alice-move', 'stop', traceStartedAt),
     worldTrace(bob, 'bob-state', 'stop', traceStartedAt),
@@ -253,10 +262,7 @@ await withSmokeCleanup(async () => {
     key: keys,
     aliceMovement: aliceTrace,
     bobStatePolls: bobTrace,
-    hud: {
-      alice: { revision: hudValue(hudResults[0]), coordinates: hudValue(hudResults[1]) },
-      bob: { revision: hudValue(hudResults[2]), coordinates: hudValue(hudResults[3]) },
-    },
+    hud: { alice: hudValue(hudResults[0]), bob: hudValue(hudResults[1]) },
     server: { movementWait: movementStateSummary(manualMove), observedByBob: movementStateSummary(bobState) },
     outcome: { stage: manualStage, movementObserved: Boolean(manualMove), bobStateObserved: Boolean(bobState) },
   }));
@@ -267,7 +273,7 @@ await withSmokeCleanup(async () => {
   assert.equal(keys.available, true, 'keyboard trace must be collected');
   const observedMove = bobState.players.find(player => player.id === 'alice');
   assert.ok(observedMove.position.x > 12, 'the second client sees Alice beyond the agent destination');
-  assert.ok(Number((await alice.page.locator('#coordinates').textContent()).match(/X ([d.-]+)/)?.[1]) > 12, 'the local GUI displays movement continuing from the agent destination');
+  assert.ok(Number((await alice.page.locator('#coordinates').textContent()).match(/X ([0-9.-]+)/)?.[1]) > 12, 'the local GUI displays movement continuing from the agent destination');
   alice.graphics.phase('manual shared construction');
   await alice.page.locator('#build-x').fill('3');
   await alice.page.locator('#build-z').fill('4');
