@@ -341,9 +341,20 @@ public sealed class TusUiaOutputCapture
       handle = $WindowHandle.ToInt64(); expectedMessages = $ExpectedMessages
       expectedDetails = $ExpectedDetails; goalStatusPrefix = $GoalStatusPrefix
     } -Compress
+    $payloadJsonMilliseconds = $phaseWatch.ElapsedMilliseconds
     $payloadLine = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($payload))
     $phaseWatch.Stop()
+    $payloadEncodingMilliseconds = $phaseWatch.ElapsedMilliseconds - $payloadJsonMilliseconds
     Write-UiaTimingMarker 'payload-encode' $phaseWatch.ElapsedMilliseconds
+    if ($payloadJsonMilliseconds -ge 0 -and $payloadJsonMilliseconds -le 999999 -and
+        $payloadEncodingMilliseconds -ge 0 -and $payloadEncodingMilliseconds -le 999999) {
+      try {
+        [Console]::Out.WriteLine(
+          'TUS_UIA_TIMING: payload-split-json-ms=' + $payloadJsonMilliseconds +
+          ',utf16-base64-ms=' + $payloadEncodingMilliseconds)
+        [Console]::Out.Flush()
+      } catch {}
+    }
     Write-UiaPhaseMarker 'ui-payload-ready'
     Write-UiaPhaseMarker 'ui-payload-writing'
     $phaseWatch.Restart()
