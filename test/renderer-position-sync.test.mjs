@@ -1,5 +1,12 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import { createWorldServer } from '../src/server.mjs';
+import { emptyWorld } from '../src/world.mjs';
+import { movePlayer, WALK_SPEED } from '../src/movement.mjs';
 import { rendererHarness } from './support/renderer-harness.mjs';
 
 const state = (revision, x) => ({
@@ -303,4 +310,150 @@ test('jump trace captures a move-running skip and a failed request without its e
     jumpPostResponse: { postAttempted: true, responseReceived: false, outcome: 'request-failed', serverPosition: undefined, serverVelocityY: undefined, serverRevision: undefined, clientApplied: false },
   });
   assert.doesNotMatch(JSON.stringify(trace), /private request detail|alice|token/i);
+});
+
+test('held D reaches the platform when two server syncs precede the next renderer frame', async t => {
+  const directory = await mkdtemp(path.join(tmpdir(), 'shapes-jump-sync-'));
+  const dataPath = path.join(directory, 'world.json');
+  const originalNow = Date.now;
+  let now = 1000, app;
+  t.after(async () => {
+    Date.now = originalNow;
+    try { if (app?.listening) await app.shutdown(); }
+    finally { await rm(directory, { recursive: true, force: true }); }
+  });
+  Date.now = () => now;
+
+  const users = {
+    'test-only-alice-token': { id: 'alice', role: 'builder' },
+    'test-only-bob-token': { id: 'bob', role: 'viewer' },
+  };
+  const initial = emptyWorld();
+  initial.objects.push({
+    id: 'jump-platform', type: 'block', position: { x: 16, y: 1, z: 0 },
+    size: { x: 2, y: 2, z: 2 }, color: '#c8a570', ownerId: 'alice',
+    blocksMovement: true, supportsPlayer: true,
+  });
+  initial.players.push({ id: 'alice', position: { x: 14.4, y: 0, z: 0 }, velocityY: 0 });
+  await writeFile(dataPath, JSON.stringify(initial));
+  app = await createWorldServer({ dataPath, users, port: 0 });
+  await app.start();
+  const url = `http://127.0.0.1:${app.address().port}`;
+  const send = async (body, token = 'test-only-alice-token') => {
+    const response = await fetch(`${url}/command`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+    });
+    return { status: response.status, body: await response.json() };
+  };
+  const readState = async token => {
+    const response = await fetch(`${url}/state`, { headers: { Authorization: `Bearer ${token}` } });
+    assert.equal(response.status, 200);
+    return response.json();
+  };
+
+  const setup = await send({ type: 'move', position: { x: 14.4, y: 0, z: 0 }, jump: false });
+  assert.equal(setup.status, 200);
+  const initialState = await readState('test-only-alice-token');
+  const h = syncHarness(), calls = [];
+  const jumpStartedAt = 1250;
+  const trace = { active: true, startedAt: jumpStartedAt, captureRafFrames: true, rafFrames: [], droppedRafFrames: 0 };
+  Object.assign(h.context, {
+    Date, MAX_SMOKE_RAF_FRAMES: 8, smokeMovementFrameSequence: 0, latestSmokeMovementFrame: null,
+    clock: { getDelta: () => 0.25 }, performance: { now: () => now },
+    movePlayer, WALK_SPEED, worldState: { objects: initialState.objects },
+    playerPosition: { x: 14.4, y: 0, z: 0 }, playerVelocityY: 0, jumpRequested: false,
+    localMovementVersion: 0, latestStateRevision: initialState.revision, meId: 'alice', lastPosition: '',
+    keys: new Set(), scene: {}, camera: {}, controls: { update() {} }, updateBeaconLabels() {},
+    player: { position: { set() {} } },
+    companion: { position: { lerp() {} }, rotation: { y: 0 } },
+    THREE: { Vector3: class { constructor(x, y, z) { Object.assign(this, { x, y, z }); } } },
+    renderer: { setAnimationLoop(callback) { h.context.runRafFrame = callback; }, render() {} },
+  });
+  h.context.document.hasFocus = () => true;
+  h.context.window.__TUS_SMOKE_JUMP_TRACE_STATE = trace;
+  h.context.request = async (route, method, body) => {
+    const response = await send(body);
+    calls.push({ at: now, route, method, request: body, ...response });
+    return response.body;
+  };
+  h.load("window.addEventListener('keydown', event => {", "window.addEventListener('keyup', event =>");
+  h.dispatchWindowEvent('keydown', { code: 'KeyD', key: 'd', repeat: false, preventDefault() {} });
+  h.dispatchWindowEvent('keydown', { code: 'Space', key: ' ', repeat: false, preventDefault() {} });
+
+  const rendererSource = readFileSync(new URL('../src/renderer.mjs', import.meta.url), 'utf8');
+  const frameStart = rendererSource.indexOf('renderer.setAnimationLoop(() => {');
+  const frameEndMarker = '\n  });';
+  const frameEnd = rendererSource.indexOf(frameEndMarker, frameStart);
+  assert.ok(frameStart >= 0 && frameEnd > frameStart, 'production renderer frame callback is available');
+  h.run(rendererSource.slice(frameStart, frameEnd + frameEndMarker.length));
+  assert.equal(typeof h.context.runRafFrame, 'function', 'production renderer callback is installed');
+
+  now = jumpStartedAt;
+  h.run('runRafFrame()');
+  await h.run('syncPosition()');
+  const jumpTrace = h.jumpTrace();
+  assert.equal(jumpTrace.spaceKeydown, true);
+  assert.equal(jumpTrace.firstMoveJump, true);
+  assert.equal(jumpTrace.firstMoveResult, 'accepted');
+  assert.equal(jumpTrace.jumpPostResponse.clientApplied, true);
+  const firstFrame = trace.rafFrames[0];
+  assert.equal(firstFrame.focused, true);
+  assert.equal(firstFrame.dHeld, true);
+  assert.equal(firstFrame.jumpRequested, true);
+  assert.equal(firstFrame.inputX, 1);
+  assert.ok(Math.abs(firstFrame.desired.x - 15.65) < 1e-9);
+  assert.ok(Math.abs(firstFrame.resolved.x - 14.68) < 1e-9);
+  assert.ok(Math.abs(jumpTrace.jumpPostResponse.serverPosition.x - 14.68) < 1e-9);
+  assert.ok(Math.abs(jumpTrace.jumpPostResponse.serverPosition.y - 1.775) < 1e-9);
+  assert.equal(firstFrame.at, jumpStartedAt);
+
+  now = jumpStartedAt + 250;
+  await h.run('syncPosition()');
+  now = jumpStartedAt + 500;
+  await h.run('syncPosition()');
+  assert.equal(calls.length, 3);
+  assert.deepEqual(calls.map(call => call.at - jumpStartedAt), [0, 250, 500]);
+  assert.ok(calls.slice(1).every(call => call.at < jumpStartedAt + 529 && call.status === 200));
+  now = jumpStartedAt + 529;
+  h.run('runRafFrame()');
+  const secondFrame = trace.rafFrames[1];
+  assert.equal(secondFrame.focused, true);
+  assert.equal(secondFrame.dHeld, true);
+  assert.equal(secondFrame.inputX, 1);
+  assert.ok(Math.abs(secondFrame.desired.x - 15.93) < 1e-9);
+  assert.equal(secondFrame.at - jumpStartedAt, 529);
+
+  now = jumpStartedAt + 750;
+  await h.run('syncPosition()');
+  now = jumpStartedAt + 1000;
+  await h.run('syncPosition()');
+  assert.ok(now - jumpStartedAt < 5000, 'the controlled schedule stays within the packaged smoke budget');
+  assert.equal(calls.length, 5);
+  assert.ok(calls.every(call => call.route === '/command' && call.method === 'POST' &&
+    call.status === 200 && !call.body.error && Number.isSafeInteger(call.body.revision)));
+  assert.equal(trace.droppedRafFrames, 0);
+
+  const aliceState = await readState('test-only-alice-token');
+  const bobState = await readState('test-only-bob-token');
+  const alice = aliceState.players.find(player => player.id === 'alice');
+  const bobAlice = bobState.players.find(player => player.id === 'alice');
+  const [xPart, yPart] = h.element('coordinates').textContent.split(' · ');
+  const hudX = Number(xPart?.slice(2)), hudY = Number(yPart?.slice(2));
+  const observed = {
+    airborneHud: Number.isFinite(hudX) && hudX >= 15 && hudX < 17 && hudY > 0,
+    serverLanding: alice?.position.y === 2,
+    bobLanding: bobAlice?.position.y === 2,
+    bobRevision: bobState.revision === aliceState.revision,
+  };
+  assert.deepEqual(observed, {
+    airborneHud: true, serverLanding: true, bobLanding: true, bobRevision: true,
+  }, JSON.stringify({
+    frame2: { atMs: secondFrame.at - jumpStartedAt, before: secondFrame.before, desired: secondFrame.desired, resolved: secondFrame.resolved },
+    responses: calls.map(({ at, request, status, body }) => ({
+      atMs: at - jumpStartedAt, request, status, revision: body.revision, position: body.position, velocityY: body.velocityY,
+    })),
+    alice: alice?.position, bobAlice: bobAlice?.position,
+  }));
 });
