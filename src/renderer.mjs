@@ -911,6 +911,7 @@ async function syncPosition() {
   const position = { ...playerPosition }, key = positionKey(playerPosition), generation = settingsGeneration, movementVersion = localMovementVersion, jump = jumpRequested;
   const requestAt = performance.now(), rafEpoch = movementFrameEpoch;
   const fallbackSync = lastMovementSyncFrameEpoch === rafEpoch && playerVelocityY !== 0;
+  let fallbackStepApplied = false;
   if (fallbackSync) {
     const typing = ['INPUT', 'TEXTAREA', 'SELECT'].includes(document.activeElement?.tagName) || Boolean(document.querySelector('dialog[open]'));
     let x = !typing && document.hasFocus() ? Number(keys.has('d')) - Number(keys.has('a')) : 0;
@@ -919,8 +920,11 @@ async function syncPosition() {
     if (length && lastMovementSyncAt !== null) {
       x /= length; z /= length;
       const dt = Math.min(.25, Math.max(0, (requestAt - lastMovementSyncAt) / 1000));
-      position.x += x * dt * WALK_SPEED;
-      position.z += z * dt * WALK_SPEED;
+      if (dt > 0) {
+        position.x += x * dt * WALK_SPEED;
+        position.z += z * dt * WALK_SPEED;
+        fallbackStepApplied = true;
+      }
     }
   }
   const traceActive = window.__TUS_SMOKE_JUMP_TRACE_STATE?.active === true;
@@ -952,7 +956,7 @@ async function syncPosition() {
         playerVelocityY = result.velocityY ?? 0;
         clientApplied = true;
         // This server fallback already advanced the idle RAF interval.
-        if (fallbackSync) clock.getDelta();
+        if (fallbackStepApplied) clock.getDelta();
       }
       if (jump) jumpRequested = false;
       lastPosition = positionKey(result.position ?? position);

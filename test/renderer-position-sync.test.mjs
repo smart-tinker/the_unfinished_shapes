@@ -356,6 +356,39 @@ test('a delayed fallback ACK cannot overwrite a newer RAF or reset its clock', a
   assert.equal(clockReads, 1, 'a stale ACK does not consume the RAF clock again');
 });
 
+test('airborne syncs without a bounded held-axis step leave the RAF clock untouched', async () => {
+  for (const mode of ['no-input', 'blur', 'typing', 'zero-dt']) {
+    const h = syncHarness();
+    let clockReads = 0;
+    Object.assign(h.context, {
+      movementFrameEpoch: 4, lastMovementSyncFrameEpoch: 4,
+      lastMovementSyncAt: mode === 'zero-dt' ? 1250 : 1000,
+      performance: { now: () => 1250 },
+      clock: { getDelta() { clockReads++; return .25; } },
+      keys: new Set(mode === 'no-input' ? [] : ['d']),
+      meId: 'alice',
+      playerPosition: { x: 14.68, y: 1.775, z: 0 },
+      playerVelocityY: 5, localMovementVersion: 1, latestStateRevision: 10,
+    });
+    h.context.document.hasFocus = () => mode !== 'blur';
+    if (mode === 'typing') h.context.document.activeElement = { tagName: 'INPUT' };
+    h.context.request = async (...args) => {
+      h.context.sent.push(args);
+      return {
+        revision: 11,
+        position: { x: 14.68, y: mode === 'zero-dt' ? 1.775 : 2.425, z: 0 },
+        velocityY: mode === 'zero-dt' ? 5 : .5,
+      };
+    };
+
+    await h.run('syncPosition()');
+    const sent = JSON.parse(h.run('JSON.stringify(sent[0])'));
+    assert.deepEqual(sent[2].position, { x: 14.68, y: 1.775, z: 0 }, mode + ' sends no X/Z step');
+    assert.equal(h.context.playerPosition.y, mode === 'zero-dt' ? 1.775 : 2.425);
+    assert.equal(clockReads, 0, mode + ' accepted ACK does not consume the RAF clock');
+  }
+});
+
 test('held D reaches the platform when two server syncs precede the next renderer frame', async t => {
   const directory = await mkdtemp(path.join(tmpdir(), 'shapes-jump-sync-'));
   const dataPath = path.join(directory, 'world.json');
