@@ -318,6 +318,7 @@ test('a delayed fallback ACK cannot overwrite a newer RAF or reset its clock', a
   const h = syncHarness();
   let now = 1250, clockReads = 0;
   const clock = { getDelta() { clockReads++; return .25; } };
+  const presentations = [];
   Object.assign(h.context, {
     Date, MAX_SMOKE_RAF_FRAMES: 512, smokeMovementFrameSequence: 0, latestSmokeMovementFrame: null,
     movementFrameEpoch: 4, lastMovementSyncFrameEpoch: 4, lastMovementSyncAt: 1000,
@@ -325,7 +326,7 @@ test('a delayed fallback ACK cannot overwrite a newer RAF or reset its clock', a
     playerPosition: { x: 14.68, y: 1.775, z: 0 }, playerVelocityY: 5,
     localMovementVersion: 1, latestStateRevision: 10, movePlayer, WALK_SPEED,
     worldState: { objects: [] }, scene: {}, camera: {}, controls: { update() {} }, updateBeaconLabels() {},
-    player: { position: { set() {} } },
+    player: { position: { set(x, y, z) { presentations.push({ x, y, z }); } } },
     companion: { position: { lerp() {} }, rotation: { y: 0 } },
     THREE: { Vector3: class { constructor(x, y, z) { Object.assign(this, { x, y, z }); } } },
     renderer: { setAnimationLoop(callback) { h.context.runRafFrame = callback; }, render() {} },
@@ -347,12 +348,16 @@ test('a delayed fallback ACK cannot overwrite a newer RAF or reset its clock', a
   assert.equal(h.context.playerPosition.x, 14.68, 'the target is not locally applied before the ACK');
   now = 1529;
   h.run('runRafFrame()');
+  const hudAfterRaf = h.element('coordinates').textContent;
+  assert.equal(presentations.length, 1);
   assert.equal(h.context.movementFrameEpoch, 5);
   assert.equal(h.context.playerPosition.x, 15.93, 'the real RAF advances locally while the ACK is pending');
   resolveMove({ revision: 11, position: { x: 15.93, y: 2.425, z: 0 }, velocityY: .5 });
   await pending;
   assert.equal(h.context.playerPosition.x, 15.93, 'the newer RAF state wins over the delayed ACK');
   assert.equal(h.context.playerPosition.y, 2.425);
+  assert.equal(presentations.length, 1, 'stale ACK does not update the avatar presentation');
+  assert.equal(h.element('coordinates').textContent, hudAfterRaf, 'stale ACK does not update the HUD');
   assert.equal(clockReads, 1, 'a stale ACK does not consume the RAF clock again');
 });
 
@@ -360,12 +365,16 @@ test('airborne syncs without a bounded held-axis step leave the RAF clock untouc
   for (const mode of ['no-input', 'blur', 'typing', 'zero-dt']) {
     const h = syncHarness();
     let clockReads = 0;
+    const presentations = [];
+    const previousHud = 'X 14.7 · Y 1.8 · Z 0.0';
+    h.element('coordinates').textContent = previousHud;
     Object.assign(h.context, {
       movementFrameEpoch: 4, lastMovementSyncFrameEpoch: 4,
       lastMovementSyncAt: mode === 'zero-dt' ? 1250 : 1000,
       performance: { now: () => 1250 },
       clock: { getDelta() { clockReads++; return .25; } },
       keys: new Set(mode === 'no-input' ? [] : ['d']),
+      player: { position: { set(x, y, z) { presentations.push({ x, y, z }); } } },
       meId: 'alice',
       playerPosition: { x: 14.68, y: 1.775, z: 0 },
       playerVelocityY: 5, localMovementVersion: 1, latestStateRevision: 10,
@@ -386,6 +395,8 @@ test('airborne syncs without a bounded held-axis step leave the RAF clock untouc
     assert.deepEqual(sent[2].position, { x: 14.68, y: 1.775, z: 0 }, mode + ' sends no X/Z step');
     assert.equal(h.context.playerPosition.y, mode === 'zero-dt' ? 1.775 : 2.425);
     assert.equal(clockReads, 0, mode + ' accepted ACK does not consume the RAF clock');
+    assert.equal(h.element('coordinates').textContent, previousHud, mode + ' accepted ACK leaves HUD unchanged');
+    assert.deepEqual(presentations, [], mode + ' accepted ACK leaves avatar presentation unchanged');
   }
 });
 
@@ -434,7 +445,7 @@ test('held D reaches the platform when two server syncs precede the next rendere
   const setup = await send({ type: 'move', position: { x: 14.4, y: 0, z: 0 }, jump: false });
   assert.equal(setup.status, 200);
   const initialState = await readState('test-only-alice-token');
-  const h = syncHarness(), calls = [];
+  const h = syncHarness(), calls = [], presentations = [];
   const jumpStartedAt = 1250;
   const trace = { active: true, startedAt: jumpStartedAt, captureRafFrames: true, rafFrames: [], droppedRafFrames: 0 };
   Object.assign(h.context, {
@@ -445,7 +456,7 @@ test('held D reaches the platform when two server syncs precede the next rendere
     playerPosition: { x: 14.4, y: 0, z: 0 }, playerVelocityY: 0, jumpRequested: false,
     localMovementVersion: 0, latestStateRevision: initialState.revision, meId: 'alice', lastPosition: '',
     keys: new Set(), scene: {}, camera: {}, controls: { update() {} }, updateBeaconLabels() {},
-    player: { position: { set() {} } },
+    player: { position: { set(x, y, z) { presentations.push({ x, y, z }); } } },
     companion: { position: { lerp() {} }, rotation: { y: 0 } },
     THREE: { Vector3: class { constructor(x, y, z) { Object.assign(this, { x, y, z }); } } },
     renderer: { setAnimationLoop(callback) { h.context.runRafFrame = callback; }, render() {} },
@@ -473,6 +484,7 @@ test('held D reaches the platform when two server syncs precede the next rendere
   now = jumpStartedAt;
   h.run('runRafFrame()');
   await h.run('syncPosition()');
+  const hudBeforeLostAck = h.element('coordinates').textContent;
   const jumpTrace = h.jumpTrace();
   assert.equal(jumpTrace.spaceKeydown, true);
   assert.equal(jumpTrace.firstMoveJump, true);
@@ -493,11 +505,17 @@ test('held D reaches the platform when two server syncs precede the next rendere
   await h.run('syncPosition()');
   assert.equal(clockReads, 1, 'a failed fallback ACK does not reset the RAF clock');
   assert.equal(h.context.playerPosition.x, 14.68, 'the fallback target is not locally applied before an ACK');
+  assert.equal(presentations.length, 1, 'lost ACK does not update the avatar presentation');
+  assert.equal(h.element('coordinates').textContent, hudBeforeLostAck, 'lost ACK does not update the HUD');
   now = jumpStartedAt + 500;
   await h.run('syncPosition()');
   assert.equal(calls[1].request.position.x, calls[2].request.position.x, 'lost-ACK retry repeats the same absolute target');
   assert.equal(calls[1].body.position.x, calls[2].body.position.x, 'the repeated target does not double-step server X');
   assert.equal(clockReads, 2, 'only the applied fallback ACK consumes the idle RAF interval');
+  assert.equal(presentations.length, 2, 'the accepted retry updates the avatar presentation');
+  assert.equal(h.element('coordinates').textContent,
+    `X ${h.context.playerPosition.x.toFixed(1)} · Y ${h.context.playerPosition.y.toFixed(1)} · Z ${h.context.playerPosition.z.toFixed(1)}`,
+    'the accepted retry updates the HUD from its server ACK');
   now = jumpStartedAt + 529;
   h.run('runRafFrame()');
   const secondFrame = trace.rafFrames[1];
@@ -557,11 +575,11 @@ test('held D reaches the platform when two server syncs precede the next rendere
   }));
 });
 
-test('one applied wall fallback leaves a qualifying server position before the unchanged HUD gate advances past it', async t => {
+test('an applied wall fallback presents the qualifying ACK before the next RAF retains the overshoot', async t => {
   const directory = await mkdtemp(path.join(tmpdir(), 'shapes-jump-single-fallback-'));
   const dataPath = path.join(directory, 'world.json');
   const originalNow = Date.now;
-  let now = 1000, app, clockAt = 1000, clockReads = 0;
+  let now = 1000, app, clockAt = 1000, clockReads = 0, avatarPosition = null;
   const clock = { getDelta() { clockReads++; const delta = (now - clockAt) / 1000; clockAt = now; return delta; } };
   t.after(async () => {
     Date.now = originalNow;
@@ -615,7 +633,7 @@ test('one applied wall fallback leaves a qualifying server position before the u
     playerPosition: { x: 14.4, y: 0, z: 0 }, playerVelocityY: 0, jumpRequested: false,
     localMovementVersion: 0, latestStateRevision: initialState.revision, meId: 'alice', lastPosition: '',
     keys: new Set(), scene: {}, camera: {}, controls: { update() {} }, updateBeaconLabels() {},
-    player: { position: { set() {} } },
+    player: { position: { set(x, y, z) { avatarPosition = { x, y, z }; } } },
     companion: { position: { lerp() {} }, rotation: { y: 0 } },
     THREE: { Vector3: class { constructor(x, y, z) { Object.assign(this, { x, y, z }); } } },
     renderer: { setAnimationLoop(callback) { h.context.runRafFrame = callback; }, render() {} },
@@ -660,6 +678,11 @@ test('one applied wall fallback leaves a qualifying server position before the u
   assert.ok(fallback.body.position.y > 0);
   assert.ok(fallback.body.velocityY > 0);
   assert.equal(h.context.playerPosition.x, fallback.body.position.x);
+  assert.deepEqual(avatarPosition, fallback.body.position, 'the accepted ACK immediately presents the server position on the avatar');
+  const [ackXPart, ackYPart] = h.element('coordinates').textContent.split(' · ');
+  const ackHudX = Number(ackXPart.slice(2)), ackHudY = Number(ackYPart.slice(2));
+  assert.ok(ackHudX >= 15 && ackHudX < 17 && ackHudY > 0,
+    'the actual HUD presents the qualifying ACK before the next RAF');
   assert.equal(clockReads, 2, 'the applied fallback ACK consumes the interval before the next RAF');
 
   const aliceAtFallback = await readState('test-only-alice-token');
@@ -674,6 +697,7 @@ test('one applied wall fallback leaves a qualifying server position before the u
   now = jumpStartedAt + 249 + 230.1;
   h.run('runRafFrame()');
   const nextFrame = trace.rafFrames[1];
+  assert.deepEqual(avatarPosition, nextFrame.resolved, 'the next RAF still presents its naturally overshooting frame');
   assert.ok(Math.abs(nextFrame.dt - .2301) < 1e-9);
   assert.equal(nextFrame.dHeld, true);
   assert.equal(nextFrame.inputX, 1);
@@ -695,7 +719,7 @@ test('one applied wall fallback leaves a qualifying server position before the u
   const hudX = Number(xPart.slice(2)), hudY = Number(yPart.slice(2));
   assert.equal(hudX, 17.1);
   assert.ok(hudY > 0);
-  assert.ok(hudX >= 15 && hudX < 17 && hudY > 0,
-    'unchanged airborne HUD gate misses after persisted rev23 x≈15.915: ' +
+  assert.ok(!(hudX >= 15 && hudX < 17 && hudY > 0),
+    'the next RAF retains the overshoot outside the unchanged HUD gate: ' +
     JSON.stringify({ revision: fallback.body.revision, serverX: fallback.body.position.x, nextFrameX: nextFrame.resolved.x, hudX, hudY }));
 });

@@ -235,9 +235,8 @@ function initScene() {
       if (traceState.rafFrames.length < MAX_SMOKE_RAF_FRAMES) traceState.rafFrames.push(latestSmokeMovementFrame);
       else traceState.droppedRafFrames++;
     }
-    player.position.set(playerPosition.x, playerPosition.y, playerPosition.z);
+    updatePlayerPresentation();
     companion.position.lerp(new THREE.Vector3(playerPosition.x + 1.5, playerPosition.y + 1.7 + Math.sin(performance.now() / 700) * .12, playerPosition.z + 1.2), .05); companion.rotation.y += dt * .4;
-    $('coordinates').textContent = `X ${playerPosition.x.toFixed(1)} · Y ${playerPosition.y.toFixed(1)} · Z ${playerPosition.z.toFixed(1)}`;
     controls.update(); updateBeaconLabels(); renderer.render(scene, camera);
   });
 }
@@ -907,6 +906,10 @@ function currentSmokeMovementFrame() {
   const frame = latestSmokeMovementFrame;
   return frame && frame.at >= trace.startedAt ? frame : null;
 }
+function updatePlayerPresentation() {
+  player.position.set(playerPosition.x, playerPosition.y, playerPosition.z);
+  $('coordinates').textContent = `X ${playerPosition.x.toFixed(1)} · Y ${playerPosition.y.toFixed(1)} · Z ${playerPosition.z.toFixed(1)}`;
+}
 async function syncPosition() {
   const position = { ...playerPosition }, key = positionKey(playerPosition), generation = settingsGeneration, movementVersion = localMovementVersion, jump = jumpRequested;
   const requestAt = performance.now(), rafEpoch = movementFrameEpoch;
@@ -956,7 +959,10 @@ async function syncPosition() {
         playerVelocityY = result.velocityY ?? 0;
         clientApplied = true;
         // This server fallback already advanced the idle RAF interval.
-        if (fallbackStepApplied) clock.getDelta();
+        if (fallbackStepApplied) {
+          clock.getDelta();
+          updatePlayerPresentation();
+        }
       }
       if (jump) jumpRequested = false;
       lastPosition = positionKey(result.position ?? position);
