@@ -228,8 +228,8 @@ test('WaitForExit failure timing is bounded and retains only fixed milestones', 
     beforeAddTypeAt: startedAt + 2n,
   }), /;phase=add-type;/);
   assert.equal(safeWaitControlTimingLine(true, startedAt, {
-    execFileSpawnAt: startedAt + 1n,
-    beforeAddTypeAt: startedAt + 2n,
+    execFileSpawnAt: startedAt + 1_000_000n,
+    beforeAddTypeAt: startedAt + 2_000_000n,
     afterAddTypeAt: startedAt + 15_000_000_001n,
   }), 'TUS_UIA_CONTROL_TIMING: stage=not-started;phase=add-type;execFileSpawnMs=1;beforeAddTypeMs=2;afterAddTypeMs=null;controlStartMs=null;controlPassedMs=null;execFileCloseMs=null');
   assert.equal(safeWaitControlTimingLine(true, startedAt, {
