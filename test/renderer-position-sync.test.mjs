@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { createWorldServer } from '../src/server.mjs';
 import { emptyWorld } from '../src/world.mjs';
-import { movePlayer, WALK_SPEED } from '../src/movement.mjs';
+import { movePlayer, PLAYER_BOUNDARY, WALK_SPEED } from '../src/movement.mjs';
 import { rendererHarness } from './support/renderer-harness.mjs';
 
 const state = (revision, x) => ({
@@ -220,6 +220,29 @@ test('a grounded landing is synced when the server position differs below the tw
   assert.equal(sent[1][2].position.y, 2);
 });
 
+test('position keys distinguish exact island edges without changing ordinary grounded dedupe', async () => {
+  const h = syncHarness(), edge = PLAYER_BOUNDARY, offset = 0.001;
+  const edgeCases = [
+    [{ x: edge - offset, y: 0, z: 0 }, { x: edge, y: 0, z: 0 }],
+    [{ x: -edge + offset, y: 0, z: 0 }, { x: -edge, y: 0, z: 0 }],
+    [{ x: 0, y: 0, z: edge - offset }, { x: 0, y: 0, z: edge }],
+    [{ x: 0, y: 0, z: -edge + offset }, { x: 0, y: 0, z: -edge }],
+  ];
+  for (const [inside, boundary] of edgeCases) {
+    h.context.inside = inside;
+    h.context.boundary = boundary;
+    assert.notEqual(h.run('positionKey(inside)'), h.run('positionKey(boundary)'));
+  }
+
+  const ordinaryBefore = { x: 4.231, y: 0, z: 0 }, ordinaryAfter = { x: 4.234, y: 0, z: 0 };
+  h.context.ordinaryBefore = ordinaryBefore;
+  h.context.ordinaryAfter = ordinaryAfter;
+  assert.equal(h.run('positionKey(ordinaryBefore)'), h.run('positionKey(ordinaryAfter)'));
+  h.run('lastPosition = positionKey(ordinaryBefore); playerPosition = ordinaryAfter; meId = "alice"; jumpRequested = false; playerVelocityY = 0; moveRunning = false');
+  await h.run('syncPosition()');
+  assert.equal(h.context.sent.length, 0, 'ordinary grounded sub-centimetre updates remain deduplicated');
+});
+
 test('grounded D input posts the final clamped step to the island edge', async t => {
   const directory = await mkdtemp(path.join(tmpdir(), 'shapes-island-edge-'));
   const dataPath = path.join(directory, 'world.json');
@@ -328,6 +351,15 @@ test('grounded D input posts the final clamped step to the island edge', async t
   assert.ok(aliceAtEdge.position.x >= 23.679999);
   assert.equal(alice.revision, bob.revision);
   assert.deepEqual(bobAlice.position, aliceAtEdge.position);
+
+  h.context.acknowledgedEdge = aliceAtEdge.position;
+  assert.equal(h.run('lastPosition'), h.run('positionKey(acknowledgedEdge)'));
+  await h.run('syncPosition()');
+  await h.run('syncPosition()');
+  assert.equal(posts.length, 1, 'the acknowledged edge does not post again');
+  assert.deepEqual(movementEvents.slice(-2).map(event => [event.event, event.value]), [
+    ['move.skip', 'stationary'], ['move.skip', 'stationary'],
+  ]);
 
   const outward = await send({ type: 'move', position: { x: 30, y: 0, z: 0 } });
   assert.equal(outward.status, 200);
