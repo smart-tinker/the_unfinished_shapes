@@ -12,6 +12,7 @@ import { create as createTar } from 'tar';
 import yauzl from 'yauzl';
 import { createZipWriteBatcher, downloadVerifiedAsset, extractVerifiedArchive, openZipReadStream, safeArchiveEntryPath, safeUpdaterFailureCode, safeVerifierErrorType, safeVerifierSetupStage, safeZipExtractionStreamSnapshot, verifyDownloadedFile, verifyReleaseAttestation } from '../src/update-package.mjs';
 import { safeMainDiagnostics } from '../scripts/updater-smoke-diagnostics.mjs';
+import { selectReleaseAsset, selectReleaseCandidates } from '../src/update-release.mjs';
 
 const tag = 'v0.1.0-rc11';
 const asset = {
@@ -165,6 +166,103 @@ test('downloads only the exact official asset and requires its matching signed a
     assert.ok(calls.some(call => call.url.includes('/attestations/sha256:')));
   } finally {
     await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('selects a Stable release from a mixed catalog and verifies its exact package through extraction', async () => {
+  const parent = await mkdtemp(path.join(os.tmpdir(), 'tus-stable-update-'));
+  const sourceRoot = path.join(parent, 'TheUnfinishedShapes-linux-x64');
+  const executable = path.join(sourceRoot, 'TheUnfinishedShapes');
+  const archivePath = path.join(parent, 'stable.tar.gz');
+  const downloadDir = path.join(parent, 'downloads');
+  const extractDir = path.join(parent, 'extract');
+  const stableTag = 'v0.1.0';
+  const stableSourceSha = 'c'.repeat(40);
+  try {
+    await mkdir(sourceRoot);
+    await writeFile(executable, 'stable executable fixture', { mode: 0o755 });
+    await createTar({ file: archivePath, gzip: true, cwd: parent, portable: true }, ['TheUnfinishedShapes-linux-x64']);
+    const archiveBytes = await readFile(archivePath);
+    const digest = createHash('sha256').update(archiveBytes).digest('hex');
+    const assetName = 'TheUnfinishedShapes-0.1.0-linux-x64.tar.gz';
+    const stableAsset = {
+      name: assetName,
+      size: archiveBytes.length,
+      digest: 'sha256:' + digest,
+      browser_download_url: 'https://github.com/smart-tinker/the_unfinished_shapes/releases/download/' + stableTag + '/' + assetName,
+    };
+    const stableRelease = { tag_name: stableTag, draft: false, prerelease: false, assets: [stableAsset] };
+    const selected = selectReleaseCandidates([
+      { tag_name: 'v0.3.0', draft: true, prerelease: false },
+      { tag_name: 'v0.2.0-rc.1', draft: false, prerelease: false },
+      { tag_name: 'v0.1.0-rc.11', draft: false, prerelease: true },
+      stableRelease,
+    ]);
+    assert.equal(selected.stable, stableRelease);
+    assert.deepEqual(Object.keys(selected), ['stable']);
+    const selectedAsset = selectReleaseAsset(selected.stable, {
+      platform: 'linux', architecture: 'x64', distribution: 'archive',
+    });
+    assert.equal(selectedAsset, stableAsset);
+
+    const stableRef = 'refs/heads/release/0.1.0';
+    const stableIdentity = 'https://github.com/smart-tinker/the_unfinished_shapes/.github/workflows/stage-release.yml@' + stableRef;
+    const signed = statement();
+    signed.subject = [{ name: assetName, digest: { sha256: digest } }];
+    signed.predicate.buildDefinition.externalParameters.workflow.ref = stableRef;
+    signed.predicate.buildDefinition.resolvedDependencies[0].uri =
+      'git+https://github.com/smart-tinker/the_unfinished_shapes@' + stableRef;
+    signed.predicate.buildDefinition.resolvedDependencies[0].digest.gitCommit = stableSourceSha;
+    signed.predicate.runDetails.builder.id = stableIdentity;
+    const requests = [];
+    const verifierIdentities = [];
+    const downloaded = await downloadVerifiedAsset({
+      asset: selectedAsset, tag: stableTag, directory: downloadDir,
+      fetcher: async (url, options) => {
+        requests.push({ url, redirect: options.redirect });
+        if (url === stableAsset.browser_download_url) {
+          return new Response(null, { status: 302, headers: {
+            location: 'https://release-assets.githubusercontent.com/stable-package?signature=fixture',
+          } });
+        }
+        if (url === 'https://release-assets.githubusercontent.com/stable-package?signature=fixture') {
+          return new Response(archiveBytes, { status: 200, headers: { 'content-length': String(archiveBytes.length) } });
+        }
+        if (url === 'https://api.github.com/repos/smart-tinker/the_unfinished_shapes/attestations/sha256:' + digest) {
+          return new Response(JSON.stringify({ attestations: [{ bundle: bundle(signed) }] }), { status: 200 });
+        }
+        throw new Error('Unexpected destination');
+      },
+      verifySignature: async (_bundle, identity) => { verifierIdentities.push(identity); return {}; },
+    });
+    assert.deepEqual(requests.map(({ url }) => url), [
+      stableAsset.browser_download_url,
+      'https://release-assets.githubusercontent.com/stable-package?signature=fixture',
+      'https://api.github.com/repos/smart-tinker/the_unfinished_shapes/attestations/sha256:' + digest,
+    ]);
+    assert.deepEqual(verifierIdentities, [{
+      certificateIdentityURI: '^' + stableIdentity.replaceAll('.', '\\.') + '$',
+      certificateIssuer: 'https://token.actions.githubusercontent.com',
+    }]);
+    assert.equal(downloaded.assetName, assetName);
+    assert.equal(downloaded.sha256, digest);
+    assert.equal(downloaded.size, archiveBytes.length);
+    assert.equal(downloaded.sourceSha, stableSourceSha);
+    assert.deepEqual(await readFile(downloaded.filePath), archiveBytes);
+
+    await mkdir(extractDir);
+    const extracted = await extractVerifiedArchive({
+      filePath: downloaded.filePath,
+      directory: extractDir,
+      tag: stableTag,
+      assetName,
+      sha256: digest,
+      platform: 'linux',
+    });
+    assert.equal(extracted.target, path.join(await realpath(extractDir), 'TheUnfinishedShapes-0.1.0'));
+    assert.deepEqual(await readFile(extracted.executablePath), Buffer.from('stable executable fixture'));
+  } finally {
+    await rm(parent, { recursive: true, force: true });
   }
 });
 
