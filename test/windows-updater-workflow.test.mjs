@@ -81,6 +81,21 @@ test('Windows updater workflow runs after native smoke failure only when both pa
     assert.match(installerStep, /if:\s*\$\{\{[^}]*!\s*cancelled\(\)[^}]*steps\.package\.conclusion\s*==\s*'success'[^}]*\}\}/,
       'installer build runs only after a successful portable package and not after cancellation');
     assert.match(installerStep, /run: npm run installer:win/, 'the standard installer command remains');
+    const minimatchStart = job.indexOf('      - name: Verify packaged minimatch 11.0.12 in app.asar\n', installerStart);
+    assert.ok(minimatchStart > installerStart && minimatchStart < nativeStart, 'the separate packaged minimatch readback follows installer build before lifecycle smoke');
+    const minimatchStep = step(minimatchStart);
+    assert.match(minimatchStep, /if:\s*\$\{\{[^}]*!\s*cancelled\(\)[^}]*steps\.package\.conclusion\s*==\s*'success'[^}]*\}\}/,
+      'the packaged minimatch readback only runs after a successful package and not after cancellation');
+    assert.ok(minimatchStep.includes("?.packages?.['node_modules/minimatch']?.version"), 'the readback uses the exact root lock entry');
+    assert.ok(minimatchStep.includes("path.join('node_modules', 'minimatch', 'package.json')"), 'the readback inspects minimatch in the packaged ASAR');
+    assert.ok(minimatchStep.includes("lockedVersion === '11.0.12'"), 'the locked minimatch version must be exactly 11.0.12');
+    assert.ok(minimatchStep.includes("manifest.name === 'minimatch'") && minimatchStep.includes("manifest.version === '11.0.12'"),
+      'the packaged manifest name and version must match the locked release');
+    assert.ok(minimatchStep.includes("? 'match'\n                : 'mismatch';"), 'wrong lock or packaged values classify as mismatch');
+    assert.ok(minimatchStep.includes('console.log(`TUS_MINIMATCH_ASAR status=${result}`);'), 'the readback reports one fixed status marker');
+    assert.equal(minimatchStep.split('console.log(').length - 1, 1, 'the minimatch readback emits no paths or manifest text');
+    assert.ok(minimatchStep.includes("if (result !== 'match') process.exitCode = 1"), 'unavailable or mismatched ASAR contents fail the readback');
+    assert.ok(minimatchStep.includes('if ($LASTEXITCODE -ne 0) { exit 1 }'), 'the workflow propagates readback failure to the job');
     const nativeCondition = native.match(/^\s*if:\s*\$\{\{([^}]+)\}\}/m)?.[1] || '';
     assert.match(nativeCondition, /steps\.package\.conclusion\s*==\s*'success'/);
     assert.match(nativeCondition, /steps\.installer\.conclusion\s*==\s*'success'/);
