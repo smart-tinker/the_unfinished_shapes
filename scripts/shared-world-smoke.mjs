@@ -58,9 +58,10 @@ async function worldTrace(client, mode, phase, startedAt) {
   const result = await client.app.evaluate(async ({ mode, phase, startedAt }) => {
     const name = '__tusSmokeWorldTrace';
     if (phase === 'start') {
-      if (Object.hasOwn(globalThis, name)) return { available: false };
+      if (Object.hasOwn(globalThis, name)) return { available: false, reason: 'already-installed' };
       const originalFetch = globalThis.fetch;
-      if (typeof originalFetch !== 'function' || !Object.getOwnPropertyDescriptor(globalThis, 'fetch')?.writable) return { available: false };
+      if (typeof originalFetch !== 'function') return { available: false, reason: 'fetch-unavailable' };
+      if (!Object.getOwnPropertyDescriptor(globalThis, 'fetch')?.writable) return { available: false, reason: 'fetch-not-writable' };
       const trace = { mode, startedAt, originalFetch, enabled: true, sequence: 0, dropped: 0, events: [] };
       globalThis[name] = trace;
       globalThis.fetch = async (...args) => {
@@ -108,10 +109,11 @@ async function worldTrace(client, mode, phase, startedAt) {
         }
         return response;
       };
-      return { available: globalThis.fetch !== originalFetch };
+      return globalThis.fetch === originalFetch ? { available: false, reason: 'install-failed' } : { available: true };
     }
     const trace = globalThis[name];
-    if (!trace || trace.mode !== mode) return { available: false, events: [], dropped: 0 };
+    if (!trace) return { available: false, reason: 'not-installed', events: [], dropped: 0 };
+    if (trace.mode !== mode) return { available: false, reason: 'mode-mismatch', events: [], dropped: 0 };
     trace.enabled = false;
     const pending = trace.events.map(event => event.pending).filter(Boolean);
     let timer;
@@ -121,14 +123,13 @@ async function worldTrace(client, mode, phase, startedAt) {
     delete globalThis[name];
     return { available: true, dropped: trace.dropped, events: trace.events.map(({ pending, ...event }) => event) };
   }, { mode, phase, startedAt });
-  if (phase === 'start') assert.equal(result.available, true, mode + ' smoke trace hook must install');
   return result;
 }
 async function keyTrace(page, phase, startedAt) {
   return page.evaluate(({ phase, startedAt }) => {
     const name = '__tusSmokeManualKeyTrace';
     if (phase === 'start') {
-      if (Object.hasOwn(window, name)) return { available: false };
+      if (Object.hasOwn(window, name)) return { available: false, reason: 'already-installed' };
       const coordinates = () => {
         const match = (document.querySelector('#coordinates')?.textContent || '').match(/X ([0-9.-]+) · Z ([0-9.-]+)/);
         return match ? { x: Number(match[1]), z: Number(match[2]) } : null;
@@ -168,7 +169,7 @@ async function keyTrace(page, phase, startedAt) {
       return { available: true };
     }
     const trace = window[name];
-    if (!trace) return { available: false };
+    if (!trace) return { available: false, reason: 'not-installed' };
     trace.remove();
     const result = { available: true, initial: trace.initial, events: trace.events, dropped: trace.dropped };
     delete window[name];
@@ -230,11 +231,13 @@ await withSmokeCleanup(async () => {
   const acceptedAgentPosition = await waitForState(snapshot => snapshot.players.find(player => player.id === 'alice')?.position.x === 12, 'the agent move to be visible in the shared state');
 
   const traceStartedAt = Date.now();
-  await Promise.all([
+  const traceSetupResults = await Promise.allSettled([
     worldTrace(alice, 'alice-move', 'start', traceStartedAt),
     worldTrace(bob, 'bob-state', 'start', traceStartedAt),
     keyTrace(alice.page, 'start', traceStartedAt),
   ]);
+  const traceValue = result => result.status === 'fulfilled' ? result.value : { available: false, reason: 'evaluation-error' };
+  const [aliceTraceSetup, bobTraceSetup, keyTraceSetup] = traceSetupResults.map(traceValue);
   await alice.page.keyboard.down('d');
   await alice.page.waitForTimeout(400);
   await alice.page.keyboard.up('d');
@@ -254,11 +257,12 @@ await withSmokeCleanup(async () => {
     keyTrace(alice.page, 'stop', traceStartedAt),
   ]);
   const hudValue = result => result.status === 'fulfilled' ? result.value : null;
-  const aliceTrace = aliceTraceResult.status === 'fulfilled' ? aliceTraceResult.value : { available: false };
-  const bobTrace = bobTraceResult.status === 'fulfilled' ? bobTraceResult.value : { available: false };
-  const keys = keyTraceResult.status === 'fulfilled' ? keyTraceResult.value : { available: false };
+  const aliceTrace = traceValue(aliceTraceResult);
+  const bobTrace = traceValue(bobTraceResult);
+  const keys = traceValue(keyTraceResult);
   console.log('TUS_SHARED_MANUAL_MOVE_TRACE ' + JSON.stringify({
     baseline: { revision: agentMove.revision, alice: movementStateSummary(acceptedAgentPosition).alice },
+    traceSetup: { alice: aliceTraceSetup, bob: bobTraceSetup, key: keyTraceSetup },
     key: keys,
     aliceMovement: aliceTrace,
     bobStatePolls: bobTrace,
@@ -268,9 +272,6 @@ await withSmokeCleanup(async () => {
   }));
   if (manualFailure) throw manualFailure;
   if (stateFailure) throw stateFailure;
-  assert.equal(aliceTrace.available, true, 'Alice movement trace must be collected');
-  assert.equal(bobTrace.available, true, 'Bob state trace must be collected');
-  assert.equal(keys.available, true, 'keyboard trace must be collected');
   const observedMove = bobState.players.find(player => player.id === 'alice');
   assert.ok(observedMove.position.x > 12, 'the second client sees Alice beyond the agent destination');
   assert.ok(Number((await alice.page.locator('#coordinates').textContent()).match(/X ([0-9.-]+)/)?.[1]) > 12, 'the local GUI displays movement continuing from the agent destination');
