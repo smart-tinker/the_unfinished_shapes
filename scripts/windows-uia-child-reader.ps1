@@ -79,17 +79,17 @@ try {
   [Console]::Out.Flush()
   # shortcut: 64 direct children, raise only if packaged evidence exceeds this bound.
   for ($childOrdinal = 0; $null -ne $element -and $childOrdinal -lt 64; $childOrdinal++) {
-    [Console]::Out.WriteLine('TUS_UIA_CHILD: phase-child-name-start')
+    [Console]::Out.WriteLine('TUS_UIA_CHILD: phase-child-name-start-' + $childOrdinal)
     [Console]::Out.Flush()
     $elementName = [string]$element.GetCurrentPropertyValue(
       [System.Windows.Automation.AutomationElement]::NameProperty)
-    [Console]::Out.WriteLine('TUS_UIA_CHILD: phase-child-name-done')
+    [Console]::Out.WriteLine('TUS_UIA_CHILD: phase-child-name-done-' + $childOrdinal)
     [Console]::Out.Flush()
     $elements += [pscustomobject]@{ Element = $element; Name = $elementName }
-    [Console]::Out.WriteLine('TUS_UIA_CHILD: phase-next-sibling-start')
+    [Console]::Out.WriteLine('TUS_UIA_CHILD: phase-next-sibling-start-' + $childOrdinal)
     [Console]::Out.Flush()
     $nextElement = $walker.GetNextSibling($element)
-    [Console]::Out.WriteLine('TUS_UIA_CHILD: phase-next-sibling-done')
+    [Console]::Out.WriteLine('TUS_UIA_CHILD: phase-next-sibling-done-' + $childOrdinal)
     [Console]::Out.Flush()
     if ($childOrdinal -eq 63) {
       if ($null -ne $nextElement) {
@@ -162,7 +162,7 @@ public delegate string TusExpectedWindowProbe(int expectedProcessId, string expe
 public delegate string TusExpectedPromptWindowProbe(int expectedProcessId, string expectedOwnerHandle, IntPtr promptWindowHandle, uint timeoutMilliseconds, out string reason);
 public sealed class TusUiaOutputCapture
 {
-    private static readonly Regex TokenMatcher = new Regex(@"^TUS_UIA_CHILD: (phase-(?:child-start|payload-read-(?:start|done)|payload-parse-(?:start|done)|payload-decode-(?:start|done)|payload-json-(?:start|done)|addtype-(?:types|client)-(?:start|done)|fromhandle-(?:start|done)|first-child-(?:start|done)|child-name-(?:start|done)|next-sibling-(?:start|done))|matched-[01]|mismatch)$", RegexOptions.CultureInvariant);
+    private static readonly Regex TokenMatcher = new Regex(@"^TUS_UIA_CHILD: (phase-(?:child-start|payload-read-(?:start|done)|payload-parse-(?:start|done)|payload-decode-(?:start|done)|payload-json-(?:start|done)|addtype-(?:types|client)-(?:start|done)|fromhandle-(?:start|done)|first-child-(?:start|done)|child-name-(?:start|done)(?:-(?:[0-9]|[1-5][0-9]|6[0-3]))?|next-sibling-(?:start|done)(?:-(?:[0-9]|[1-5][0-9]|6[0-3]))?)|matched-[01]|mismatch)$", RegexOptions.CultureInvariant);
     public readonly List<string> Tokens = new List<string>();
     private Stopwatch fromHandleWatch;
     private readonly int expectedProcessId;

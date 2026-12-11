@@ -47,6 +47,7 @@ const safeControlMarkers = new Set([
 const safeDiagnosticMarkers = new Set([
   'TUS_UIA_TEST: result=timeout-phase-child-start',
   'TUS_UIA_TEST: result=timeout-phase-fromhandle-start',
+  'TUS_UIA_TEST: result=timeout-phase-next-sibling-done-63',
   'TUS_UIA: ui-child-killing',
   'TUS_UIA: ui-child-kill-waiting',
   'TUS_UIA: ui-child-exit-checking',
@@ -175,8 +176,8 @@ test('bounded UIA child preserves only a complete safe phase after kill and reap
 
   assert.ok(elapsed < 8000, 'the timeout, kill, reap and output drain remain bounded');
   assert.equal(processFailed, false, 'the PowerShell test process exits successfully');
-  assert.match(safeOutput, /^TUS_UIA_TEST: result=timeout-phase-fromhandle-start$/m,
-    'the complete allowlisted phase is retained after the timed-out child is reaped');
+  assert.match(safeOutput, /^TUS_UIA_TEST: result=timeout-phase-next-sibling-done-63$/m,
+    'the production reader retains a bounded indexed phase token from the reaped child');
   assert.doesNotMatch(safeOutput, /^TUS_UIA_TIMING: fromhandle-ms=/m,
     'an unfinished FromHandle call has no measured duration');
   assert.match(safeOutput, /^TUS_UIA_DIAG: diagnostic-enabled$/m,
@@ -251,6 +252,12 @@ test('UIA phase matcher rejects unapproved child phases', () => {
   assert.ok(patternEnd > patternStart, 'the production matcher closes after its pattern');
   const matcher = new RegExp(source.slice(patternStart, patternEnd));
   assert.match('TUS_UIA_CHILD: phase-child-start', matcher);
+  for (const phase of ['child-name-start', 'child-name-done', 'next-sibling-start', 'next-sibling-done']) {
+    assert.match('TUS_UIA_CHILD: phase-' + phase, matcher, 'unindexed legacy phase remains accepted');
+    assert.match('TUS_UIA_CHILD: phase-' + phase + '-0', matcher, 'ordinal zero is accepted');
+    assert.match('TUS_UIA_CHILD: phase-' + phase + '-63', matcher, 'ordinal 63 is accepted');
+    assert.doesNotMatch('TUS_UIA_CHILD: phase-' + phase + '-64', matcher, 'ordinal above the loop bound is rejected');
+  }
   assert.doesNotMatch('TUS_UIA_CHILD: phase-unapproved-test-output', matcher,
     'only emitted safe phases should be accepted');
 });

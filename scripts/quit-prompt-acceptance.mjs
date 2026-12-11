@@ -24,7 +24,7 @@ const safeUiPromptStatuses = new Set([
   'expected-body-mismatch', 'expected-body-timeout', 'expected-body-unavailable',
   'owner-window-unavailable', 'window-not-found', 'window-title-mismatch', 'window-owner-mismatch', 'window-process-mismatch', 'window-ambiguous', 'foreground-activation-rejected',
 ]);
-const safeUiTimeoutPhase = /^prompt-reader-timeout-phase-(?:child-start|payload-read-(?:start|done)|payload-parse-(?:start|done)|payload-decode-(?:start|done)|payload-json-(?:start|done)|addtype-(?:types|client)-(?:start|done)|fromhandle-(?:start|done)|first-child-(?:start|done)|child-name-(?:start|done)|next-sibling-(?:start|done))$/;
+const safeUiTimeoutPhase = /^prompt-reader-timeout-phase-(?:child-start|payload-read-(?:start|done)|payload-parse-(?:start|done)|payload-decode-(?:start|done)|payload-json-(?:start|done)|addtype-(?:types|client)-(?:start|done)|fromhandle-(?:start|done)|first-child-(?:start|done)|child-name-(?:start|done)(?:-(?:[0-9]|[1-5][0-9]|6[0-3]))?|next-sibling-(?:start|done)(?:-(?:[0-9]|[1-5][0-9]|6[0-3]))?)$/;
 const safeUiActions = new Set([
   'keep-open', 'quit-anyway', 'assert-body-mismatch-rejected',
   'assert-exact-body-recognized', 'dismiss-test-prompt', 'file-menu-open', 'file-menu-exit',

@@ -222,12 +222,13 @@ test('native quit prompt body uses exact message text and bounded STA UI Automat
   assert.match(uia, /GetNextSibling/);
   assert.match(uia, /detail/);
   assert.match(uia, /TUS_UIA_CHILD: phase-fromhandle-start/);
-  for (const marker of ['phase-child-start', 'phase-payload-read-start', 'phase-payload-parse-start', 'phase-payload-decode-start', 'phase-payload-decode-done', 'phase-payload-json-start', 'phase-payload-json-done', 'phase-addtype-types-start', 'phase-addtype-client-start', 'phase-first-child-start', 'phase-child-name-start', 'phase-next-sibling-start']) {
+  for (const marker of ['phase-child-start', 'phase-payload-read-start', 'phase-payload-parse-start', 'phase-payload-decode-start', 'phase-payload-decode-done', 'phase-payload-json-start', 'phase-payload-json-done', 'phase-addtype-types-start', 'phase-addtype-client-start', 'phase-first-child-start']) {
     assert.ok(uia.includes('TUS_UIA_CHILD: ' + marker), 'UIA child reports ' + marker);
   }
+  for (const phase of ['child-name-start', 'child-name-done', 'next-sibling-start', 'next-sibling-done']) {
+    assert.ok(uia.includes("'TUS_UIA_CHILD: phase-" + phase + "-' + $childOrdinal"), 'UIA child reports bounded indexed phase ' + phase);
+  }
   assert.match(uia, /TUS_UIA_CHILD: phase-first-child-start/);
-  assert.match(uia, /TUS_UIA_CHILD: phase-child-name-start/);
-  assert.match(uia, /TUS_UIA_CHILD: phase-next-sibling-start/);
   assert.match(uia, /Test-ExpectedPromptDetail/);
   assert.match(uia, /\[ValidateSet\('STA','MTA'\)\]\[string\]\$Apartment = 'MTA'/);
   assert.match(uia, /NonInteractive -' \+ \$Apartment \+ ' -EncodedCommand/);
@@ -395,6 +396,12 @@ test('safe UIA failure classification distinguishes a child that reached the win
     const outcome = 'prompt-reader-timeout-phase-' + phase;
     assert.equal(safeUiFailureOutcome([outcome]), outcome);
   }
+  for (const phase of ['child-name-start-0', 'child-name-done-63', 'next-sibling-start-0', 'next-sibling-done-63']) {
+    const outcome = 'prompt-reader-timeout-phase-' + phase;
+    assert.equal(safeUiFailureOutcome([outcome]), outcome);
+  }
+  assert.equal(safeUiFailureOutcome(['prompt-reader-timeout-phase-next-sibling-done-64']), 'probe-failed',
+    'out-of-range ordinals do not become safe timeout phases');
   assert.equal(safeUiFailureOutcome(['prompt-reader-timeout-phase-first-child-start', 'prompt-expected-body-timeout']),
     'prompt-reader-timeout-phase-first-child-start', 'the reader timeout phase wins over the generic body-timeout status');
   assert.equal(safeUiFailureOutcome(['prompt-reader-timeout-phase-first-child-start', 'prompt-expected-body-mismatch']),

@@ -25,6 +25,8 @@ $testChildScript = @'
 [Console]::Out.Flush()
 [Console]::Out.WriteLine('TUS_UIA_CHILD: phase-fromhandle-start')
 [Console]::Out.Flush()
+[Console]::Out.WriteLine('TUS_UIA_CHILD: phase-next-sibling-done-63')
+[Console]::Out.Flush()
 [Console]::Out.WriteLine('UNAPPROVED_PROMPT_TEST_PAYLOAD')
 [Console]::Out.Flush()
 [Console]::Out.WriteLine('TUS_UIA_CHILD: phase-unapproved-test-output')
