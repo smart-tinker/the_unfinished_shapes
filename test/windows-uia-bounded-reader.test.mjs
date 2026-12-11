@@ -209,64 +209,7 @@ test('bounded UIA child preserves only a complete safe phase after kill and reap
     assert.match(safeOutput, new RegExp('^TUS_UIA: ' + phase + '$', 'm'), phase + ' is exercised');
   }
   for (const phase of ['reader-setup','process-start','payload-encode','payload-write','reader-wait','child-kill','child-reap','output-drain']) {
-    assert.match(safeOutput, new RegExp('^TUS_UIA_TIMING: ' + phase + '-ms=[0-9]{1,6}  assert.equal(/UNAPPROVED_PROMPT_TEST_PAYLOAD|phase-unapproved-test-output|phase-payload-read-start-partial/.test(stdout + stderr), false,
-    'arbitrary and unterminated child output is never surfaced');
-});
-
-test('the captured prompt HWND probe observes blocked and recovered windows without changing UIA outcome', { skip: process.platform !== 'win32' }, async () => {
-  const startedAt = Date.now();
-  let stdout = '';
-  let processFailed = false;
-  try {
-    ({ stdout } = await run('powershell.exe', [
-      '-NoLogo', '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass',
-      '-File', fileURLToPath(new URL('./windows-uia-prompt-probe.ps1', import.meta.url)),
-    ], { timeout: 30000, windowsHide: true }));
-  } catch (error) {
-    processFailed = true;
-    stdout = String(error?.stdout ?? '');
-  }
-  const safeOutput = safeDiagnosticOutput(stdout);
-  console.log(safeOutput || 'TUS_UIA_PROBE_TEST: no-safe-markers');
-  assert.equal(processFailed, false, 'the controlled-window probe test exits successfully');
-  assert.ok(Date.now() - startedAt < 25000, 'two bounded probe samples and cleanup stay within the test bound');
-  for (const marker of [
-    'TUS_UIA_PROBE_TEST: owner-responsive',
-    'TUS_UIA_PROBE_TEST: blocked-prompt-entered',
-    'TUS_UIA_PROBE_TEST: stale-zero-unknown',
-    'TUS_UIA_PROBE_TEST: recovered-prompt',
-  ]) assert.ok(safeOutput.includes(marker), marker);
-  const promptStatuses = [...safeOutput.matchAll(/^TUS_UIA_DIAG: prompt-window-wm-null=(responsive|timeout|unknown)$/gm)]
-    .map(match => match[1]);
-  assert.equal(promptStatuses.length, 2, 'both captured prompt samples are reported');
-  assert.ok(['timeout', 'unknown'].includes(promptStatuses[0]), 'a blocked prompt is never classified as responsive');
-  assert.equal(promptStatuses[1], 'responsive', 'the same prompt is responsive after recovery');
-  assert.equal((safeOutput.match(/^TUS_UIA_DIAG: owner-window-wm-null=responsive$/gm) || []).length, 2,
-    'the owner remains responsive during both prompt samples');
-  assert.equal(/Codex activity may continue|0x[0-9a-f]{5,}|[A-Z]:\\/i.test(stdout), false,
-    'the test never prints the prompt title, HWND, or path');
-});
-
-test('UIA phase matcher rejects unapproved child phases', () => {
-  const source = readFileSync(fileURLToPath(new URL('../scripts/windows-uia-child-reader.ps1', import.meta.url)), 'utf8');
-  const matcherPrefix = 'private static readonly Regex TokenMatcher = new Regex(@"';
-  const matcherStart = source.indexOf(matcherPrefix);
-  assert.notEqual(matcherStart, -1, 'the production child-output matcher is present');
-  const patternStart = matcherStart + matcherPrefix.length;
-  const patternEnd = source.indexOf('", RegexOptions.CultureInvariant)', patternStart);
-  assert.ok(patternEnd > patternStart, 'the production matcher closes after its pattern');
-  const matcher = new RegExp(source.slice(patternStart, patternEnd));
-  assert.match('TUS_UIA_CHILD: phase-child-start', matcher);
-  for (const phase of ['child-name-start', 'child-name-done', 'next-sibling-start', 'next-sibling-done']) {
-    assert.match('TUS_UIA_CHILD: phase-' + phase, matcher, 'unindexed legacy phase remains accepted');
-    assert.match('TUS_UIA_CHILD: phase-' + phase + '-0', matcher, 'ordinal zero is accepted');
-    assert.match('TUS_UIA_CHILD: phase-' + phase + '-63', matcher, 'ordinal 63 is accepted');
-    assert.doesNotMatch('TUS_UIA_CHILD: phase-' + phase + '-64', matcher, 'ordinal above the loop bound is rejected');
-  }
-  assert.doesNotMatch('TUS_UIA_CHILD: phase-unapproved-test-output', matcher,
-    'only emitted safe phases should be accepted');
-});
-, 'm'), phase + ' duration is recorded');
+    assert.match(safeOutput, new RegExp('^TUS_UIA_TIMING: ' + phase + '-ms=[0-9]{1,6}$', 'm'), phase + ' duration is recorded');
   }
   assert.match(safeOutput, /^TUS_UIA_TIMING: payload-split-json-ms=[0-9]{1,6},utf16-base64-ms=[0-9]{1,6}$/m,
     'the production reader emits both safe payload timing components');
