@@ -104,6 +104,21 @@ async function installJumpTrace(client) {
       return { x: match ? Number(match[1]) : null, y: match ? Number(match[2]) : null, z: match ? Number(match[3]) : null,
         uiRevision: revision && Number.isSafeInteger(Number(revision[1])) ? Number(revision[1]) : null };
     };
+    const observeHudGate = () => {
+      if (trace.hudGate !== null) return;
+      const value = hud();
+      if (Number.isFinite(value.x) && value.x >= 15 && value.x < 17 && Number.isFinite(value.y) && value.y > 0) {
+        const at = Date.now();
+        trace.gateAt = at;
+        trace.hudGate = { at, ...value };
+        trace.hudObserver.disconnect();
+      }
+    };
+    const coordinates = document.querySelector('#coordinates');
+    if (coordinates) {
+      trace.hudObserver = new MutationObserver(observeHudGate);
+      trace.hudObserver.observe(coordinates, { childList: true, characterData: true, subtree: true });
+    }
     // shortcut: 128 events and 64 state samples, increase only if a slow 5s run reaches either cap.
     const record = (type, fields = {}) => {
       if (!trace.active) return;
@@ -213,7 +228,11 @@ async function stopJumpTraceWindow(client, trace, gateAt) {
   trace.gateAt = gateAt; trace.stopped = true;
   await client.page.evaluate(gateAt => {
     const current = window.__TUS_SMOKE_JUMP_TRACE_STATE;
-    if (current) { current.gateAt = gateAt; current.captureRafFrames = false; }
+    if (current) {
+      current.gateAt = gateAt;
+      current.captureRafFrames = false;
+      current.hudObserver?.disconnect();
+    }
   }, gateAt).catch(() => {});
 }
 async function reportJumpTrace(client, trace, gateResult, gateAt, initialSnapshot, landingResult = 'not-reached') {
@@ -519,23 +538,16 @@ await withSmokeCleanup(async () => {
   await startJumpTraceWindow(alice, jumpTrace);
   let gateAt, gateResult = 'timeout';
   try {
-    await alice.page.waitForFunction(() => {
-      const parts = document.querySelector('#coordinates')?.textContent.split(' · ');
-      const x = Number(parts?.[0]?.slice(2)), y = Number(parts?.[1]?.slice(2)), z = Number(parts?.[2]?.slice(2));
-      const qualifies = Number.isFinite(x) && Number.isFinite(y) && x >= 15 && x < 17 && y > 0;
-      const trace = window.__TUS_SMOKE_JUMP_TRACE_STATE;
-      if (qualifies && trace && trace.hudGate === null) {
-        const at = Date.now(), revision = /^REV (\d+)$/.exec(document.querySelector('#revision')?.textContent || '');
-        trace.gateAt = at;
-        trace.hudGate = { at, x, y, z, uiRevision: revision && Number.isSafeInteger(Number(revision[1])) ? Number(revision[1]) : null };
-      }
-      return qualifies;
-    }, undefined, { polling: 'raf', timeout: 5000 });
+    await alice.page.waitForFunction(() => Boolean(window.__TUS_SMOKE_JUMP_TRACE_STATE?.hudGate),
+      undefined, { polling: 'raf', timeout: 5000 });
     gateResult = 'airborne';
   } catch {
     gateResult = 'timeout';
   } finally {
-    gateAt = Date.now();
+    gateAt = await alice.page.evaluate(() => {
+      const at = window.__TUS_SMOKE_JUMP_TRACE_STATE?.hudGate?.at;
+      return Number.isSafeInteger(at) ? at : Date.now();
+    }).catch(() => Date.now());
     await stopJumpTraceWindow(alice, jumpTrace, gateAt);
     await alice.page.keyboard.up('Space');
     await alice.page.keyboard.up('d');
