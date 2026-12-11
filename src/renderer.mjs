@@ -1,6 +1,6 @@
 import * as THREE from 'three';
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
-import { movePlayer, WALK_SPEED, WORLD_SIZE, SHAPE_DEFAULT_SIZES } from './movement.mjs';
+import { movePlayer, WALK_SPEED, WORLD_SIZE, PLAYER_BOUNDARY, SHAPE_DEFAULT_SIZES } from './movement.mjs';
 import { placementPosition, positionUpdateCommand } from './placement.mjs';
 
 const $ = id => document.getElementById(id);
@@ -12,6 +12,7 @@ let settingsGeneration = 0, ordinaryTurn = false;
 let agentControlState = null, agentControlRead = 0, agentControlLoading = false, agentControlBusy = false, goalMessageContextId = null;
 let pollRunning = false, moveRunning = false, playerPosition = { x: 0, y: 0, z: 0 }, playerVelocityY = 0, jumpRequested = false, meId = null, localMovementVersion = 0, latestStateRevision = -1;
 const MAX_SMOKE_RAF_FRAMES = 512;
+let movementFrameEpoch = 0, lastMovementSyncFrameEpoch = -1, lastMovementSyncAt = null;
 let smokeMovementFrameSequence = 0, smokeMoveRequestSequence = 0, latestSmokeMovementFrame = null;
 let worldState = { lighting:{version:0,ambientIntensity:2.6,sunIntensity:3.1}, objects: [] };
 let scene, renderer, camera, controls, player, companion, ambientLight, sunLight, worldLightingPreview=null, lightingInputVersion=-1;
@@ -207,6 +208,7 @@ function initScene() {
   });
   window.addEventListener('resize', resizeRenderer); watchPixelRatio();
   renderer.setAnimationLoop(() => {
+    movementFrameEpoch++;
     const dt = Math.min(clock.getDelta(), .25), typing = ['INPUT', 'TEXTAREA', 'SELECT'].includes(document.activeElement?.tagName) || Boolean(document.querySelector('dialog[open]'));
     let x = typing ? 0 : Number(keys.has('d')) - Number(keys.has('a'));
     let z = typing ? 0 : Number(keys.has('s')) - Number(keys.has('w'));
@@ -233,9 +235,8 @@ function initScene() {
       if (traceState.rafFrames.length < MAX_SMOKE_RAF_FRAMES) traceState.rafFrames.push(latestSmokeMovementFrame);
       else traceState.droppedRafFrames++;
     }
-    player.position.set(playerPosition.x, playerPosition.y, playerPosition.z);
+    updatePlayerPresentation();
     companion.position.lerp(new THREE.Vector3(playerPosition.x + 1.5, playerPosition.y + 1.7 + Math.sin(performance.now() / 700) * .12, playerPosition.z + 1.2), .05); companion.rotation.y += dt * .4;
-    $('coordinates').textContent = `X ${playerPosition.x.toFixed(1)} · Y ${playerPosition.y.toFixed(1)} · Z ${playerPosition.z.toFixed(1)}`;
     controls.update(); updateBeaconLabels(); renderer.render(scene, camera);
   });
 }
@@ -893,7 +894,8 @@ async function poll() {
   catch (error) { if (generation !== settingsGeneration) return; $('connection').textContent = '○ World offline'; $('connection').classList.add('offline'); feedback(error.message, true); }
   finally { pollRunning = false; }
 }
-function positionKey(position) { return `${position.x.toFixed(2)},${position.y.toFixed(8)},${position.z.toFixed(2)}`; }
+const positionKeyCoordinate = value => value === PLAYER_BOUNDARY ? 'edge+' : value === -PLAYER_BOUNDARY ? 'edge-' : value.toFixed(2);
+function positionKey(position) { return `${positionKeyCoordinate(position.x)},${position.y.toFixed(8)},${positionKeyCoordinate(position.z)}`; }
 let lastPosition = '';
 // A failed smoke callback must never alter input or movement behavior.
 function traceSmokeJump(event, value, details) {
@@ -905,8 +907,30 @@ function currentSmokeMovementFrame() {
   const frame = latestSmokeMovementFrame;
   return frame && frame.at >= trace.startedAt ? frame : null;
 }
+function updatePlayerPresentation() {
+  player.position.set(playerPosition.x, playerPosition.y, playerPosition.z);
+  $('coordinates').textContent = `X ${playerPosition.x.toFixed(1)} · Y ${playerPosition.y.toFixed(1)} · Z ${playerPosition.z.toFixed(1)}`;
+}
 async function syncPosition() {
   const position = { ...playerPosition }, key = positionKey(playerPosition), generation = settingsGeneration, movementVersion = localMovementVersion, jump = jumpRequested;
+  const requestAt = performance.now(), rafEpoch = movementFrameEpoch;
+  const fallbackSync = lastMovementSyncFrameEpoch === rafEpoch && playerVelocityY !== 0;
+  let fallbackStepApplied = false;
+  if (fallbackSync) {
+    const typing = ['INPUT', 'TEXTAREA', 'SELECT'].includes(document.activeElement?.tagName) || Boolean(document.querySelector('dialog[open]'));
+    let x = !typing && document.hasFocus() ? Number(keys.has('d')) - Number(keys.has('a')) : 0;
+    let z = !typing && document.hasFocus() ? Number(keys.has('s')) - Number(keys.has('w')) : 0;
+    const length = Math.hypot(x, z);
+    if (length && lastMovementSyncAt !== null) {
+      x /= length; z /= length;
+      const dt = Math.min(.25, Math.max(0, (requestAt - lastMovementSyncAt) / 1000));
+      if (dt > 0) {
+        position.x += x * dt * WALK_SPEED;
+        position.z += z * dt * WALK_SPEED;
+        fallbackStepApplied = true;
+      }
+    }
+  }
   const traceActive = window.__TUS_SMOKE_JUMP_TRACE_STATE?.active === true;
   if (moveRunning) { traceSmokeJump('move.skip', 'move-running', { movementFrame: currentSmokeMovementFrame() }); return; }
   if (key === lastPosition && !jump && playerVelocityY === 0) { traceSmokeJump('move.skip', 'stationary', { movementFrame: currentSmokeMovementFrame() }); return; }
@@ -915,6 +939,7 @@ async function syncPosition() {
   const requestId = traceActive ? ++smokeMoveRequestSequence : null;
   const requestFrame = traceActive ? currentSmokeMovementFrame() : null;
   moveRunning = true;
+  lastMovementSyncFrameEpoch = rafEpoch; lastMovementSyncAt = requestAt;
   let responseFrame = null;
   try {
     traceSmokeJump('move.jump', jump, {
@@ -934,6 +959,11 @@ async function syncPosition() {
         playerPosition = result.position;
         playerVelocityY = result.velocityY ?? 0;
         clientApplied = true;
+        // This server fallback already advanced the idle RAF interval.
+        if (fallbackStepApplied) {
+          clock.getDelta();
+          updatePlayerPresentation();
+        }
       }
       if (jump) jumpRequested = false;
       lastPosition = positionKey(result.position ?? position);
