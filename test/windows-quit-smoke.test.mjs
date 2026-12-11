@@ -132,18 +132,29 @@ test('bounded UIA child overflow is unavailable, not a definite mismatch', async
   const traversalStart = uia.indexOf('for ($childOrdinal');
   const traversalEnd = uia.indexOf('for ($index', traversalStart);
   const traversal = uia.slice(traversalStart, traversalEnd);
+  assert.ok(traversalStart >= 0, 'the production child loop exists');
+  assert.ok(traversalEnd > traversalStart, 'the matcher follows the bounded child loop');
   const cap = traversal.indexOf('if ($childOrdinal -eq 63) {');
-  const overflow = traversal.slice(cap);
   assert.ok(cap >= 0, 'the reader reaches its bound after 64 entries');
-  assert.ok(traversal.indexOf('$nextElement = $walker.GetNextSibling($element)') < cap,
-    'the reader checks whether a 65th sibling exists');
-  assert.ok(overflow.indexOf('if ($null -ne $nextElement)') <
-    overflow.indexOf("[Console]::Out.WriteLine('unavailable')"));
-  assert.ok(overflow.indexOf("[Console]::Out.WriteLine('unavailable')") <
-    overflow.indexOf('exit 1'));
-  assert.ok(uia.indexOf('exit 1', traversalStart) < traversalEnd,
-    'overflow exits before the complete-scan mismatch path');
-  assert.ok(uia.indexOf("TUS_UIA_CHILD: mismatch") > traversalEnd);
+  const guardElse = traversal.indexOf('} else {', cap);
+  assert.ok(guardElse >= 0, 'the child-64 guard has a separate in-bound branch');
+  const uncachedSibling = traversal.indexOf('$nextElement = $walker.GetNextSibling($element)', cap);
+  assert.ok(uncachedSibling >= 0, 'the overflow check requests only sibling existence');
+  const cachedSibling = traversal.indexOf('$nextElement = $walker.GetNextSibling($element, $cacheRequest)', cap);
+  assert.ok(cachedSibling >= 0, 'in-bound children request cached Name');
+  const existenceCheck = traversal.indexOf('if ($null -ne $nextElement)', guardElse);
+  assert.ok(existenceCheck >= 0, 'the overflow result is checked after sibling lookup');
+  const unavailable = traversal.indexOf("[Console]::Out.WriteLine('unavailable')", existenceCheck);
+  assert.ok(unavailable >= 0, 'overflow emits unavailable');
+  const unavailableExit = traversal.indexOf('exit 1', unavailable);
+  assert.ok(unavailableExit >= 0, 'unavailable exits unsuccessfully');
+  assert.ok(uncachedSibling < guardElse, 'child 64 checks its next sibling without a cache request');
+  assert.ok(cachedSibling > guardElse, 'only the in-bound branch requests cached Name');
+  assert.ok(existenceCheck > cachedSibling, 'the existing sibling result is checked after branch selection');
+  assert.ok(unavailable > existenceCheck && unavailableExit > unavailable && unavailableExit < traversalEnd,
+    'a sibling beyond child 64 returns unavailable before the mismatch matcher');
+  const mismatch = uia.indexOf("TUS_UIA_CHILD: mismatch");
+  assert.ok(mismatch >= 0 && mismatch > traversalEnd, 'a truncated scan never reaches definite mismatch');
   assert.match(uia, /if \(\$process\.ExitCode -eq 0 -and \$results\.Count -gt 0\)[\s\S]*return 'unavailable'/,
     'overflow failure remains unavailable at the parent-reader boundary');
 });
@@ -166,6 +177,7 @@ test('Windows UIA child scan rejects an expected message and detail beyond child
 
   const powershell = [
     'Add-Type -AssemblyName UIAutomationTypes',
+    'Add-Type -AssemblyName UIAutomationClient',
     '$payload = [pscustomobject]@{',
     '  expectedMessages = @("Codex may still be working in this conversation.", "The current Codex activity is unknown.")',
     '  expectedDetails = @("Quitting TUS closes its Codex connection but does not confirm that a Goal or turn stopped. Keep the game open to pause or clear the Goal, or quit anyway.", "Codex state could not be confirmed. Keep the game open and reconnect to check the conversation, or quit anyway.")',
@@ -176,13 +188,12 @@ test('Windows UIA child scan rejects an expected message and detail beyond child
     '  $name = "child-" + ($index + 1)',
     '  if ($index -eq 64) { $name = $payload.expectedMessages[0] }',
     '  if ($index -eq 65) { $name = $payload.goalStatusPrefix + "active. " + $payload.expectedDetails[0] }',
-    '  $node = [pscustomobject]@{ Name = $name }',
-    '  $node | Add-Member -MemberType ScriptMethod -Name GetCurrentPropertyValue -Value { param($property) return $this.Name }',
+    '  $node = [pscustomobject]@{ Cached = [pscustomobject]@{ Name = $name } }',
     '  $nodes += $node',
     '}',
     '$walker = [pscustomobject]@{ Nodes = $nodes }',
-    '$walker | Add-Member -MemberType ScriptMethod -Name GetFirstChild -Value { param($root) return $this.Nodes[0] }',
-    '$walker | Add-Member -MemberType ScriptMethod -Name GetNextSibling -Value { param($current) $index = [array]::IndexOf($this.Nodes, $current); if ($index + 1 -lt $this.Nodes.Count) { return $this.Nodes[$index + 1] }; return $null }',
+    '$walker | Add-Member -MemberType ScriptMethod -Name GetFirstChild -Value { param($root, $cacheRequest) return $this.Nodes[0] }',
+    '$walker | Add-Member -MemberType ScriptMethod -Name GetNextSibling -Value { param($current, $cacheRequest) $index = [array]::IndexOf($this.Nodes, $current); if ($index + 1 -lt $this.Nodes.Count) { return $this.Nodes[$index + 1] }; return $null }',
     '$root = [pscustomobject]@{}',
     scanAndMatch,
   ].join('\n');
@@ -205,6 +216,100 @@ test('Windows UIA child scan rejects an expected message and detail beyond child
     'the beyond-bound prompt is not accepted by a truncated scan');
 });
 
+test('Windows UIA cached-name fixture exercises exact matching, mismatch and 64-child overflow', { skip: process.platform !== 'win32' }, async () => {
+  const source = (await readFile(new URL('../scripts/windows-uia-child-reader.ps1', import.meta.url), 'utf8'))
+    .replace(/\r\n/g, '\n');
+  const childStart = source.indexOf("$childScript = @'\n");
+  const childEnd = source.indexOf("\n'@", childStart);
+  assert.ok(childStart >= 0 && childEnd > childStart, 'the production child script is present');
+  const childScript = source.slice(childStart + "$childScript = @'\n".length, childEnd);
+  const scanStart = childScript.indexOf('$expected = @($payload.expectedMessages)');
+  const scanEnd = childScript.indexOf('\n} catch {', scanStart);
+  assert.ok(scanStart >= 0 && scanEnd > scanStart, 'the production scan and matcher are present');
+  const productionWalker = '$walker = [System.Windows.Automation.TreeWalker]::ControlViewWalker';
+  const productionScanAndMatch = childScript.slice(scanStart, scanEnd);
+  assert.ok(productionScanAndMatch.includes(productionWalker), 'the production ControlViewWalker is identified');
+  const scanAndMatch = productionScanAndMatch.replace(productionWalker, '$walker = $walkerFixture');
+
+  const expectedMessage = 'Codex may still be working in this conversation.';
+  const expectedDetail = 'Quitting TUS closes its Codex connection but does not confirm that a Goal or turn stopped. Keep the game open to pause or clear the Goal, or quit anyway.';
+  const statusDetail = 'Native Goal status: active. ' + expectedDetail;
+  const overflowNames = Array.from({ length: 64 }, (_, index) => 'fixture-child-' + (index + 1))
+    .concat([expectedMessage, statusDetail]);
+  const scenarios = [
+    { names: [expectedMessage, statusDetail], outcome: 'matched-0' },
+    { names: [expectedMessage + ' changed', statusDetail], outcome: 'mismatch' },
+    { names: [expectedMessage, statusDetail + ' changed'], outcome: 'mismatch' },
+    { names: overflowNames, outcome: 'unavailable' },
+  ];
+
+  const runScenario = async names => {
+    const fixtureNames = names.map(name => "'" + name.replace(/'/g, "''") + "'").join(', ');
+    const powershell = [
+      '$ErrorActionPreference = "Stop"',
+      'Add-Type -AssemblyName UIAutomationTypes',
+      'Add-Type -AssemblyName UIAutomationClient',
+      '$payload = [pscustomobject]@{',
+      '  expectedMessages = @("Codex may still be working in this conversation.", "The current Codex activity is unknown.")',
+      '  expectedDetails = @("Quitting TUS closes its Codex connection but does not confirm that a Goal or turn stopped. Keep the game open to pause or clear the Goal, or quit anyway.", "Codex state could not be confirmed. Keep the game open and reconnect to check the conversation, or quit anyway.")',
+      '  goalStatusPrefix = "Native Goal status: "',
+      '}',
+      '$fixtureNames = @(' + fixtureNames + ')',
+      '$nodes = @()',
+      'foreach ($name in $fixtureNames) {',
+      '  $node = [pscustomobject]@{ Name = $name; CacheNameAvailable = $false; PropertyReadCalls = 0 }',
+      '  $node | Add-Member -MemberType ScriptProperty -Name Cached -Value { if (-not $this.CacheNameAvailable) { throw "cache-request-missing" }; return [pscustomobject]@{ Name = $this.Name } }',
+      '  $node | Add-Member -MemberType ScriptMethod -Name GetCurrentPropertyValue -Value { $this.PropertyReadCalls++; throw "uncached-name-read-used" }',
+      '  $nodes += $node',
+      '}',
+      '$walkerFixture = [pscustomobject]@{ Nodes = $nodes; FirstChildCalls = 0; NextSiblingCalls = 0 }',
+      '$walkerFixture | Add-Member -MemberType ScriptMethod -Name GetFirstChild -Value { param($root, $cacheRequest) $this.FirstChildCalls++; if ($null -ne $cacheRequest -and $cacheRequest.GetType().FullName -eq "System.Windows.Automation.CacheRequest" -and $cacheRequest.TreeScope -eq [System.Windows.Automation.TreeScope]::Element) { $this.Nodes[0].CacheNameAvailable = $true }; return $this.Nodes[0] }',
+      '$walkerFixture | Add-Member -MemberType ScriptMethod -Name GetNextSibling -Value { param($current, $cacheRequest) $this.NextSiblingCalls++; $index = [array]::IndexOf($this.Nodes, $current); if ($index -eq 63 -and $null -ne $cacheRequest) { throw "overflow-name-cache-requested" }; if ($index + 1 -lt $this.Nodes.Count) { $next = $this.Nodes[$index + 1]; if ($null -ne $cacheRequest -and $cacheRequest.GetType().FullName -eq "System.Windows.Automation.CacheRequest" -and $cacheRequest.TreeScope -eq [System.Windows.Automation.TreeScope]::Element) { $next.CacheNameAvailable = $true }; return $next }; return $null }',
+      '$root = [pscustomobject]@{}',
+      'if ($null -eq $walkerFixture.Nodes[0].Name) { throw "fixture-not-ready" }',
+      '[Console]::Out.WriteLine("TUS_UIA_FIXTURE: walker-ready")',
+      'try {',
+      scanAndMatch,
+      '} catch {',
+      '  if ($_.Exception.Message -match "uncached-name-read-used" -and $walkerFixture.FirstChildCalls -eq 1 -and $walkerFixture.Nodes[0].PropertyReadCalls -eq 1) {',
+      '    [Console]::Out.WriteLine("TUS_UIA_FIXTURE: uncached-name-read-used")',
+      '    exit 17',
+      '  }',
+      '  [Console]::Out.WriteLine("TUS_UIA_FIXTURE: other-error")',
+      '  exit 18',
+      '}',
+    ].join('\n');
+    const encodedCommand = Buffer.from(powershell, 'utf16le').toString('base64');
+    let exitCode = 0;
+    let stdout = '';
+    try {
+      ({ stdout } = await runPowerShell('powershell.exe', [
+        '-NoLogo', '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-EncodedCommand', encodedCommand,
+      ], { timeout: 15000, windowsHide: true }));
+    } catch (error) {
+      exitCode = Number(error?.code);
+      stdout = String(error?.stdout ?? '');
+    }
+    const output = stdout.split(/\r?\n/);
+    if (!output.includes('TUS_UIA_FIXTURE: walker-ready')) return 'fixture-not-ready';
+    if (exitCode === 17 && output.includes('TUS_UIA_FIXTURE: uncached-name-read-used')) {
+      return 'uncached-name-read-used';
+    }
+    if (exitCode === 18 || output.includes('TUS_UIA_FIXTURE: other-error')) return 'fixture-error';
+    if (exitCode === 0 && output.includes('TUS_UIA_CHILD: matched-0')) return 'matched-0';
+    if (exitCode === 0 && output.includes('TUS_UIA_CHILD: mismatch')) return 'mismatch';
+    if (exitCode === 1 && output.includes('unavailable') && !output.includes('TUS_UIA_CHILD: mismatch')) {
+      return 'unavailable';
+    }
+    return 'fixture-error';
+  };
+
+  const observed = [];
+  for (const scenario of scenarios) observed.push(await runScenario(scenario.names));
+  assert.deepEqual(observed, scenarios.map(scenario => scenario.outcome),
+    'the production scan reads cached Name while preserving exact match, mismatch and overflow outcomes');
+});
+
 test('native quit prompt body uses exact message text and bounded STA UI Automation', async () => {
   const windowsUI = await readFile(new URL('../scripts/windows-quit-prompt.ps1', import.meta.url), 'utf8');
   const expectedBlock = windowsUI.slice(windowsUI.indexOf('$expectedMessages ='), windowsUI.indexOf('switch ($Action)'));
@@ -216,18 +321,25 @@ test('native quit prompt body uses exact message text and bounded STA UI Automat
 
   const uia = await readFile(new URL('../scripts/windows-uia-child-reader.ps1', import.meta.url), 'utf8');
   assert.match(uia, /TreeWalker\]::ControlViewWalker/);
-  assert.match(uia, /\.GetFirstChild\(\$root\)/);
+  assert.match(uia, /\.GetFirstChild\(\$root,\s*\$cacheRequest\)/);
   assert.doesNotMatch(uia, /\.FindFirst\(/);
   assert.match(uia, /\$childOrdinal -lt 64/);
   assert.match(uia, /GetNextSibling/);
+  assert.match(uia, /\$cacheRequest = New-Object System\.Windows\.Automation\.CacheRequest/);
+  assert.match(uia, /\$cacheRequest\.TreeScope = \[System\.Windows\.Automation\.TreeScope\]::Element/);
+  assert.match(uia, /\$cacheRequest\.Add\(\[System\.Windows\.Automation\.AutomationElement\]::NameProperty\)/);
+  assert.match(uia, /\$element\.Cached\.Name/);
+  assert.match(uia, /\.GetNextSibling\(\$element,\s*\$cacheRequest\)/);
+  assert.doesNotMatch(uia, /\.GetCurrentPropertyValue\(/, 'production names come only from the cached element property');
   assert.match(uia, /detail/);
   assert.match(uia, /TUS_UIA_CHILD: phase-fromhandle-start/);
-  for (const marker of ['phase-child-start', 'phase-payload-read-start', 'phase-payload-parse-start', 'phase-payload-decode-start', 'phase-payload-decode-done', 'phase-payload-json-start', 'phase-payload-json-done', 'phase-addtype-types-start', 'phase-addtype-client-start', 'phase-first-child-start', 'phase-child-name-start', 'phase-next-sibling-start']) {
+  for (const marker of ['phase-child-start', 'phase-payload-read-start', 'phase-payload-parse-start', 'phase-payload-decode-start', 'phase-payload-decode-done', 'phase-payload-json-start', 'phase-payload-json-done', 'phase-addtype-types-start', 'phase-addtype-client-start', 'phase-first-child-start']) {
     assert.ok(uia.includes('TUS_UIA_CHILD: ' + marker), 'UIA child reports ' + marker);
   }
+  for (const phase of ['child-name-start', 'child-name-done', 'next-sibling-start', 'next-sibling-done']) {
+    assert.ok(uia.includes("'TUS_UIA_CHILD: phase-" + phase + "-' + $childOrdinal"), 'UIA child reports bounded indexed phase ' + phase);
+  }
   assert.match(uia, /TUS_UIA_CHILD: phase-first-child-start/);
-  assert.match(uia, /TUS_UIA_CHILD: phase-child-name-start/);
-  assert.match(uia, /TUS_UIA_CHILD: phase-next-sibling-start/);
   assert.match(uia, /Test-ExpectedPromptDetail/);
   assert.match(uia, /\[ValidateSet\('STA','MTA'\)\]\[string\]\$Apartment = 'MTA'/);
   assert.match(uia, /NonInteractive -' \+ \$Apartment \+ ' -EncodedCommand/);
@@ -395,6 +507,12 @@ test('safe UIA failure classification distinguishes a child that reached the win
     const outcome = 'prompt-reader-timeout-phase-' + phase;
     assert.equal(safeUiFailureOutcome([outcome]), outcome);
   }
+  for (const phase of ['child-name-start-0', 'child-name-done-63', 'next-sibling-start-0', 'next-sibling-done-63']) {
+    const outcome = 'prompt-reader-timeout-phase-' + phase;
+    assert.equal(safeUiFailureOutcome([outcome]), outcome);
+  }
+  assert.equal(safeUiFailureOutcome(['prompt-reader-timeout-phase-next-sibling-done-64']), 'probe-failed',
+    'out-of-range ordinals do not become safe timeout phases');
   assert.equal(safeUiFailureOutcome(['prompt-reader-timeout-phase-first-child-start', 'prompt-expected-body-timeout']),
     'prompt-reader-timeout-phase-first-child-start', 'the reader timeout phase wins over the generic body-timeout status');
   assert.equal(safeUiFailureOutcome(['prompt-reader-timeout-phase-first-child-start', 'prompt-expected-body-mismatch']),
@@ -423,11 +541,23 @@ test('owner and captured prompt probes are bounded, safe, and diagnostic-only', 
       assert.equal(safeUiDiagnosticLine(line), line);
     }
   }
+  const promptReasons = ['not-run-no-budget', 'identity-mismatch', 'ambiguous-native-result'];
+  for (const reason of promptReasons) {
+    const line = 'TUS_UIA_DIAG: prompt-window-wm-null-reason=' + reason;
+    assert.equal(safeUiDiagnosticLine(line), line);
+    assert.equal(
+      safeUiFailureOutcome(['window-api-ready', line]),
+      'window-api-ready-no-status',
+      'the reason diagnostic cannot change the UI action outcome',
+    );
+  }
   for (const line of [
     'TUS_UIA_DIAG: owner-window-wm-null=responsive C:\\private',
     'TUS_UIA_DIAG: owner-window-wm-null=blocked',
     'TUS_UIA_DIAG: prompt-window-wm-null=responsive C:\\private',
     'TUS_UIA_DIAG: prompt-window-wm-null=blocked',
+    'TUS_UIA_DIAG: prompt-window-wm-null-reason=other',
+    'TUS_UIA_DIAG: prompt-window-wm-null-reason=identity-mismatch C:\\private',
     'The Unfinished Shapes at C:\\private',
   ]) assert.equal(safeUiDiagnosticLine(line), null);
   for (const name of ['owner-window-wm-null', 'prompt-window-wm-null']) {
@@ -456,7 +586,9 @@ test('owner and captured prompt probes are bounded, safe, and diagnostic-only', 
   assert.match(promptSend, /uint timeout = Math\.Min\(250u, timeoutMilliseconds\)/);
   assert.match(promptSend, /SendMessageTimeoutCommand\(promptWindow, WM_NULL,[\s\S]*?SMTO_ABORTIFHUNG\s*\|\s*SMTO_BLOCK,\s*timeout,\s*out ignored\)/);
   assert.match(windowsUI, /SetLastErrorNative\(ERROR_SUCCESS\);[\s\S]*?IntPtr sent = send\(\);[\s\S]*?Marshal\.GetLastWin32Error\(\)/);
-  assert.match(windowsUI, /return error == ERROR_TIMEOUT \? "timeout" : "unknown"/);
+  assert.match(windowsUI, /if \(error == ERROR_TIMEOUT\) return "timeout"/);
+  assert.match(windowsUI, /reason = "ambiguous-native-result";/);
+  assert.match(promptSend, /out string reason/);
   assert.match(windowsUI, /GetWindowTextNative\(dialog, title, title\.Capacity\)/);
   assert.match(windowsUI, /String\.Equals\(title\.ToString\(\), "Codex activity may continue"/);
   assert.match(windowsUI, /finalThreadId != initialThreadId/);
@@ -467,7 +599,9 @@ test('owner and captured prompt probes are bounded, safe, and diagnostic-only', 
   assert.match(reader, /Math\.Min\(250, remaining\)/);
   assert.match(reader, /if \(fromHandleDone\) status = "unknown"/);
   assert.match(reader, /handle = \$WindowHandle\.ToInt64\(\)/);
-  assert.match(reader, /promptWindowProbe\(expectedProcessId, expectedOwnerHandle, promptWindowHandle, timeout\)/);
+  assert.match(reader, /promptWindowProbe\(expectedProcessId, expectedOwnerHandle, promptWindowHandle, timeout, out reason\)/);
+  assert.match(reader, /PromptWindowProbeReason/);
+  assert.match(reader, /\$Apartment -eq 'MTA'[^\n]*PromptWindowProbeStatus -eq 'unknown'[^\n]*FromHandlePending/);
   assert.match(reader, /ExpectedOwnerHandle, \$WindowHandle, \$ownerWindowProbe, \$promptWindowProbe/);
   assert.match(reader, /TUS_UIA_DIAG: owner-window-wm-null=/);
   assert.match(reader, /TUS_UIA_DIAG: prompt-window-wm-null=/);

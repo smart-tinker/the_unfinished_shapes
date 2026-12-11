@@ -4,7 +4,8 @@ public static class TusWindowLookup {
   public static string ProbeExpectedOwnerWindow(int expectedProcessId, string expectedOwnerHandle, uint timeoutMilliseconds) {
     return "unknown";
   }
-  public static string ProbeExpectedPromptWindow(int expectedProcessId, string expectedOwnerHandle, System.IntPtr promptWindowHandle, uint timeoutMilliseconds) {
+  public static string ProbeExpectedPromptWindow(int expectedProcessId, string expectedOwnerHandle, System.IntPtr promptWindowHandle, uint timeoutMilliseconds, out string reason) {
+    reason = "not-run-no-budget";
     return "unknown";
   }
 }
@@ -23,6 +24,8 @@ $testChildScript = @'
 [Console]::Out.WriteLine('TUS_UIA_CHILD: phase-child-start')
 [Console]::Out.Flush()
 [Console]::Out.WriteLine('TUS_UIA_CHILD: phase-fromhandle-start')
+[Console]::Out.Flush()
+[Console]::Out.WriteLine('TUS_UIA_CHILD: phase-next-sibling-done-63')
 [Console]::Out.Flush()
 [Console]::Out.WriteLine('UNAPPROVED_PROMPT_TEST_PAYLOAD')
 [Console]::Out.Flush()

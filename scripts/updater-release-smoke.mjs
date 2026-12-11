@@ -1301,8 +1301,10 @@ async function updateOnce(distribution, setDiagnostic = () => {}) {
     assert.equal(objects[0].type, 'bridge');
     assert.equal(objects[0].position.x, 7);
   } else {
+    if (process.platform === 'win32' && distribution === 'portable') updaterMarker('SOURCE_STEP', 'world-fixture', 'starting');
     await addWorldFixture(current.page);
   }
+  if (process.platform === 'win32' && distribution === 'portable') updaterMarker('SOURCE_STEP', 'settings', 'starting');
   await focusByKeyboard(current.page, '#settings-open');
   await current.page.keyboard.press('Enter');
   await current.page.locator('#settings').waitFor({ state: 'visible', timeout: 5000 });
@@ -1315,6 +1317,7 @@ async function updateOnce(distribution, setDiagnostic = () => {}) {
   await focusByKeyboard(current.page, '#settings-close');
   await current.page.keyboard.press('Enter');
   await current.page.locator('#settings').waitFor({ state: 'hidden', timeout: 5000 });
+  if (process.platform === 'win32' && distribution === 'portable') updaterMarker('SOURCE_STEP', 'before-first-exit', 'starting');
   await logUpdaterReleaseFetchObservation(current, 'before-first-exit');
   const firstProcess = current.instance.process();
   const firstExit = waitForExit(firstProcess);

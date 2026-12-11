@@ -108,32 +108,51 @@ public static class TusWindowLookup {
     threadId = GetWindowThreadProcessId(dialog, out actualProcessId);
     return threadId != 0 && actualProcessId == expectedProcessId;
   }
-  private static string ProbeExpectedPromptWindowCore(int expectedProcessId, string expectedOwnerHandle, IntPtr promptWindow, uint timeoutMilliseconds, Func<IntPtr> send) {
+  private static string ProbeExpectedPromptWindowCore(int expectedProcessId, string expectedOwnerHandle, IntPtr promptWindow, uint timeoutMilliseconds, Func<IntPtr> send, out string reason) {
+    reason = "not-run-no-budget";
     IntPtr expectedOwner = ParseWindowHandle(expectedOwnerHandle);
     uint timeout = Math.Min(250u, timeoutMilliseconds);
-    if (timeout == 0 || expectedProcessId <= 0 || expectedOwner == IntPtr.Zero || promptWindow == IntPtr.Zero || send == null) return "unknown";
+    if (timeout == 0) return "unknown";
+    if (expectedProcessId <= 0 || expectedOwner == IntPtr.Zero || promptWindow == IntPtr.Zero) {
+      reason = "identity-mismatch";
+      return "unknown";
+    }
+    if (send == null) return "unknown";
+    bool sendStarted = false;
     try
     {
       uint initialThreadId;
-      if (!IsExpectedPromptProbeWindow(promptWindow, expectedProcessId, expectedOwner, out initialThreadId)) return "unknown";
+      if (!IsExpectedPromptProbeWindow(promptWindow, expectedProcessId, expectedOwner, out initialThreadId)) {
+        reason = "identity-mismatch";
+        return "unknown";
+      }
       SetLastErrorNative(ERROR_SUCCESS);
+      sendStarted = true;
       IntPtr sent = send();
       int error = Marshal.GetLastWin32Error();
       uint finalThreadId;
       if (!IsExpectedPromptProbeWindow(promptWindow, expectedProcessId, expectedOwner, out finalThreadId) ||
-          finalThreadId != initialThreadId) return "unknown";
+          finalThreadId != initialThreadId) {
+        reason = "identity-mismatch";
+        return "unknown";
+      }
       if (sent != IntPtr.Zero) return "responsive";
-      return error == ERROR_TIMEOUT ? "timeout" : "unknown";
+      if (error == ERROR_TIMEOUT) return "timeout";
+      reason = "ambiguous-native-result";
+      return "unknown";
     }
-    catch { return "unknown"; }
+    catch {
+      if (sendStarted) reason = "ambiguous-native-result";
+      return "unknown";
+    }
   }
-  public static string ProbeExpectedPromptWindow(int expectedProcessId, string expectedOwnerHandle, IntPtr promptWindow, uint timeoutMilliseconds) {
+  public static string ProbeExpectedPromptWindow(int expectedProcessId, string expectedOwnerHandle, IntPtr promptWindow, uint timeoutMilliseconds, out string reason) {
     uint timeout = Math.Min(250u, timeoutMilliseconds);
     return ProbeExpectedPromptWindowCore(expectedProcessId, expectedOwnerHandle, promptWindow, timeout, () => {
       IntPtr ignored;
       return SendMessageTimeoutCommand(promptWindow, WM_NULL, IntPtr.Zero, IntPtr.Zero,
         SMTO_ABORTIFHUNG | SMTO_BLOCK, timeout, out ignored);
-    });
+    }, out reason);
   }
   public static string GetWindowTitle(IntPtr window) {
     var text = new StringBuilder(256);
