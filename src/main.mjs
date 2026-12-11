@@ -148,19 +148,18 @@ app.whenReady().then(async()=>{
   handle('updates:check', async distribution => {
     if (updateDownloadController) throw new Error('Wait for the current update download to finish or cancel it.');
     if (typeof distribution !== 'string' || !['installer', 'portable'].includes(distribution)) throw new Error('Invalid update package choice.');
-    const channel = (await settings()).updateChannel || 'stable';
     const releases = await listPublishedReleasesForSmoke('manual');
-    const release = releases[channel];
+    const release = releases.stable;
     availableUpdate = null; downloadedUpdate = null; extractedUpdate = null;
-    if (!release) return { status: 'none', channel, currentVersion: app.getVersion() };
+    if (!release) return { status: 'none', currentVersion: app.getVersion() };
     const relation = releaseRelation(release.tag_name, app.getVersion());
-    if (relation !== 'update') return { status: relation, channel, currentVersion: app.getVersion(), version: release.tag_name };
+    if (relation !== 'update') return { status: relation, currentVersion: app.getVersion(), version: release.tag_name };
     const selectedDistribution = process.platform === 'win32' ? distribution : 'archive';
     const asset = selectReleaseAsset(release, { platform: process.platform, architecture: process.arch, distribution: selectedDistribution });
-    if (!asset) return { status: 'unsupported', channel, currentVersion: app.getVersion(), version: release.tag_name };
+    if (!asset) return { status: 'unsupported', currentVersion: app.getVersion(), version: release.tag_name };
     availableUpdate = { release, asset, distribution: selectedDistribution };
     return {
-      status: 'available', channel, currentVersion: app.getVersion(), version: release.tag_name, distribution: selectedDistribution,
+      status: 'available', currentVersion: app.getVersion(), version: release.tag_name, distribution: selectedDistribution,
       name: typeof release.name === 'string' ? release.name.slice(0, 256) : release.tag_name,
       notes: typeof release.body === 'string' ? release.body.slice(0, 5000) : '',
       publishedAt: typeof release.published_at === 'string' ? release.published_at : '',

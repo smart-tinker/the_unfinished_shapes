@@ -1306,35 +1306,15 @@ async function updateOnce(distribution, setDiagnostic = () => {}) {
   await focusByKeyboard(current.page, '#settings-open');
   await current.page.keyboard.press('Enter');
   await current.page.locator('#settings').waitFor({ state: 'visible', timeout: 5000 });
-  await focusByKeyboard(current.page, '#update-channel');
-  await current.page.keyboard.press('p');
-  assert.equal(await current.page.locator('#update-channel').inputValue(), 'prerelease', 'keyboard selection changes the channel');
+  assert.equal(await current.page.locator('#update-channel').count(), 0, 'the channel selector is removed');
+  assert.equal(
+    await current.page.evaluate(async () => Object.hasOwn(await window.tus.loadSettings(), 'updateChannel')),
+    false,
+    'legacy channel settings are ignored',
+  );
   await focusByKeyboard(current.page, '#settings-close');
   await current.page.keyboard.press('Enter');
   await current.page.locator('#settings').waitFor({ state: 'hidden', timeout: 5000 });
-  await current.page.waitForFunction(() => document.querySelector('#update-channel')?.value === 'stable', null, { timeout: 5000 });
-  assert.equal(
-    await current.page.evaluate(async () => (await window.tus.loadSettings()).updateChannel),
-    'stable',
-    'keyboard cancel discards the unsaved channel selection',
-  );
-
-  await focusByKeyboard(current.page, '#settings-open');
-  await current.page.keyboard.press('Enter');
-  await current.page.locator('#settings').waitFor({ state: 'visible', timeout: 5000 });
-  assert.equal(await current.page.locator('#update-channel').inputValue(), 'stable', 'reopening restores the saved channel');
-  await focusByKeyboard(current.page, '#update-channel');
-  await current.page.keyboard.press('p');
-  assert.equal(await current.page.locator('#update-channel').inputValue(), 'prerelease', 'keyboard can select the prerelease channel again');
-  if (process.platform === 'win32') await current.page.locator('#update-distribution').selectOption(distribution);
-  await focusByKeyboard(current.page, '#updates-save');
-  await current.page.keyboard.press('Enter');
-  await current.page.waitForFunction(() => document.querySelector('#updates-status')?.textContent === 'Update preference saved.');
-  assert.equal(
-    await current.page.evaluate(async () => (await window.tus.loadSettings()).updateChannel),
-    'prerelease',
-    'keyboard activation saves the selected channel',
-  );
   await logUpdaterReleaseFetchObservation(current, 'before-first-exit');
   const firstProcess = current.instance.process();
   const firstExit = waitForExit(firstProcess);
@@ -1345,29 +1325,22 @@ async function updateOnce(distribution, setDiagnostic = () => {}) {
   current = await start(sourceExecutable, 'updater preference restart ' + distribution, dataDir, true, sourceEnv);
   await assertInstalledSourceIdentity(current, handoffProfile);
   setDiagnostic('check-download');
-  await focusByKeyboard(current.page, '#settings-open');
-  await current.page.keyboard.press('Enter');
-  await current.page.locator('#settings').waitFor({ state: 'visible', timeout: 5000 });
-  assert.equal(await current.page.locator('#update-channel').inputValue(), 'prerelease', 'the keyboard-selected channel survives restart and reopening');
-  if (process.platform === 'win32') await current.page.locator('#update-distribution').selectOption(distribution);
   let restartStartupFetches;
   try {
-    await current.page.waitForFunction(() => !document.querySelector('#updates-notice')?.hidden, null, { timeout: 30000 });
+    await current.page.waitForFunction(() => {
+      const state = document.querySelector('#updates-notice')?.dataset.startupCheckState;
+      return state === 'checked' || state === 'unavailable' || state === 'unknown';
+    }, null, { timeout: 30000 });
   } finally {
     restartStartupFetches = await logUpdaterReleaseFetchObservation(current, 'restart-startup');
   }
-  const startupNotice = await current.page.locator('#updates-notice').getAttribute('title');
+  const startupState = await current.page.locator('#updates-notice').getAttribute('data-startup-check-state');
+  const startupNotice = await current.page.locator('#updates-notice').getAttribute('title') || '';
+  const startupNoticeText = await current.page.locator('#updates-notice').innerText();
   const startupErrorCode = (await current.page.locator('#updates-notice').getAttribute('data-error-code')) || null;
-  if (startupErrorCode) {
-    const allowedStartupErrorCodes = new Set(['rate_limited', 'http_error', 'invalid_response', 'timeout', 'check_failed']);
-    const errorCode = allowedStartupErrorCodes.has(startupErrorCode) ? startupErrorCode : 'check_failed';
-    setDiagnostic('check-download', errorCode);
-    console.log('Updater startup release diagnostic ' + JSON.stringify({ status: 'error', errorCode }));
-  }
-  const startupAvailable = !startupErrorCode && /available\./.test(startupNotice || '');
   const manualRequestsBeforeDispatch = restartStartupFetches?.available
     ? restartStartupFetches.requests.filter(item => item.phase === 'manual').length : null;
-  if (!startupAvailable) {
+  if (startupState !== 'checked' || startupErrorCode) {
     console.log('TUS_UPDATER_MANUAL_CHECK ' + JSON.stringify({
       startup: 'unavailable',
       uiAction: 'not-dispatched',
@@ -1375,44 +1348,106 @@ async function updateOnce(distribution, setDiagnostic = () => {}) {
         : manualRequestsBeforeDispatch === null ? 'unknown' : 'observed',
       manualGetCount: manualRequestsBeforeDispatch,
     }));
+    console.log('TUS_PUBLIC_STABLE_INSTALL status=not-run reason=startup-unavailable distribution=' + distribution);
   }
   assert.equal(restartStartupFetches?.available, true, 'the packaged main release-fetch observer is available');
-  assert.ok(restartStartupFetches.requests.some(item => item.phase === 'startup'), 'startup selection uses an observed release GET');
-  if (startupAvailable) {
-    assert.ok(restartStartupFetches.requests.filter(item => item.phase === 'startup')
-      .every(item => item.status !== null && item.safeFailure === 'none'), 'available startup check completed its observed HTTP pages');
-  }
-  if (!startupAvailable) assert.equal(manualRequestsBeforeDispatch, 0, 'failed startup is not followed by a manual release GET');
-  assert.equal(startupErrorCode, null, 'manual update check is not dispatched after startup failure');
-  assert.match(startupNotice || '', /available\./, 'startup checks expose a published update without installing it');
-  const startupTag = startupNotice?.match(/Prerelease (v\d+\.\d+\.\d+-rc\.?\d+) is available\./)?.[1];
-  assert.ok(startupTag, 'startup check identifies the published prerelease');
-  assert.ok(compareReleaseVersions(startupTag, baselineVersion) > 0, 'startup check identifies a newer prerelease');
+  const startupRequests = restartStartupFetches.requests.filter(item => item.phase === 'startup');
+  assert.ok(startupRequests.length > 0, 'startup selection uses an observed release GET');
+  assert.ok(startupRequests.every(item => item.status !== null && item.safeFailure === 'none'),
+    'startup release GET pages returned successful HTTP responses');
+  assert.equal(manualRequestsBeforeDispatch, 0, 'startup does not trigger a manual release GET');
+  assert.equal(startupState, 'checked', 'startup release discovery completed successfully before manual input');
+  assert.equal(startupErrorCode, null, 'startup release discovery has no error');
+  const startupAvailableTag = startupNotice.match(/^Stable ((?:v)?\d+\.\d+\.\d+) is available\./)?.[1] || null;
+  const startupRelation = startupAvailableTag ? 'update'
+    : startupNotice.startsWith('No stable release') ? 'none'
+    : /^Stable .* is older than this version/.test(startupNotice) ? 'downgrade'
+    : (await current.page.locator('#updates-notice').isHidden()) ? 'current' : 'unknown';
+
+  await focusByKeyboard(current.page, '#settings-open');
+  await current.page.keyboard.press('Enter');
+  await current.page.locator('#settings').waitFor({ state: 'visible', timeout: 5000 });
+  assert.equal(await current.page.locator('#update-channel').count(), 0, 'the channel selector is removed');
+  const settingsBeforeCheck = await current.page.evaluate(async () => window.tus.loadSettings());
+  assert.equal(Object.hasOwn(settingsBeforeCheck, 'updateChannel'), false, 'legacy channel settings remain absent');
+  const objectsBeforeCheck = await worldObjects(current.page);
+  if (process.platform === 'win32') await current.page.locator('#update-distribution').selectOption(distribution);
 
   await observeUpdaterKeyboardActions(current.page);
   await activateUpdaterButtonByKeyboard(current.page, 'updates-check');
   let manualFetches;
   try {
-    await current.page.waitForFunction(() => document.querySelector('#updates-status')?.textContent.includes(' is available.'), null, { timeout: 30000 });
+    await current.page.waitForFunction(() => {
+      const state = document.querySelector('#updates-status')?.dataset.updateCheckState;
+      return Boolean(state) && state !== 'pending';
+    }, null, { timeout: 30000 });
   } finally {
     const manualSnapshot = await logUpdaterReleaseFetchObservation(current, 'restart-manual');
     manualFetches = manualSnapshot.available ? manualSnapshot.requests.filter(item => item.phase === 'manual') : null;
     console.log('TUS_UPDATER_MANUAL_CHECK ' + JSON.stringify({
-      startup: 'available',
+      startup: 'checked',
       uiAction: 'dispatched',
       manualGetObservation: manualFetches === null ? 'unknown' : manualFetches.length ? 'observed' : 'not-observed',
       manualGetCount: manualFetches?.length ?? null,
     }));
   }
   assert.ok(manualFetches?.length > 0, 'keyboard manual check performs a real release GET');
-  assert.ok(manualFetches.every(item => item.status !== null && item.safeFailure === 'none'), 'manual release GET pages returned successful HTTP responses');
+  assert.ok(manualFetches.every(item => item.status !== null && item.safeFailure === 'none'),
+    'manual release GET pages returned successful HTTP responses');
+  const manualStatus = await current.page.locator('#updates-status').getAttribute('data-update-check-state');
   const availability = await current.page.locator('#updates-status').innerText();
-  assert.match(availability, /^Prerelease · may be unstable: /, 'manual check uses the saved prerelease channel');
-  const tag = availability.match(/(v\d+\.\d+\.\d+-rc\.?\d+)/)?.[1];
-  assert.ok(tag, 'the published candidate tag is shown in the update status');
-  assert.ok(compareReleaseVersions(tag, baselineVersion) > 0, 'the published prerelease is newer than the isolated test version');
-  assert.equal(tag, startupTag, 'startup and manual checks identify the same latest prerelease');
+  assert.ok(['available', 'current', 'downgrade', 'unsupported', 'none'].includes(manualStatus),
+    'manual check returns a fixed Stable-only result');
+  const manualTag = manualStatus === 'available'
+    ? availability.match(/^Stable: ((?:v)?\d+\.\d+\.\d+) is available\./)?.[1] || null : null;
+  let notRunReason = null;
+  if (startupRelation === 'none') {
+    assert.equal(manualStatus, 'none', 'RC-only catalogs produce no Stable offer in the manual check');
+    assert.equal(startupNoticeText, 'No stable release');
+    assert.match(startupNotice, /^No stable release has been published/);
+    assert.match(availability, /^No stable release has been published yet\./);
+    notRunReason = 'no-eligible-stable';
+  } else if (startupRelation === 'current') {
+    assert.equal(manualStatus, 'current', 'startup and manual checks agree the Stable release is current');
+    notRunReason = 'stable-current';
+  } else if (startupRelation === 'downgrade') {
+    assert.equal(manualStatus, 'downgrade', 'startup and manual checks agree the Stable release is a downgrade');
+    notRunReason = 'stable-downgrade';
+  } else if (startupRelation === 'update' && manualStatus === 'unsupported') {
+    notRunReason = 'unsupported-package';
+  } else {
+    assert.equal(startupRelation, 'update', 'startup did not offer an unknown release state');
+    assert.equal(manualStatus, 'available', 'startup and manual checks agree a newer Stable is available');
+    assert.ok(startupAvailableTag, 'startup identifies the selected Stable tag');
+    assert.ok(manualTag, 'manual check identifies the selected Stable tag');
+    assert.equal(manualTag, startupAvailableTag, 'startup and manual checks identify the same Stable release');
+    assert.ok(compareReleaseVersions(manualTag, baselineVersion) > 0, 'the published Stable release is newer than the isolated test version');
+  }
 
+  const relaunchMarker = path.join(workDir, 'relaunch.json');
+  const dialogMarker = path.join(workDir, 'update-dialog.json');
+  if (notRunReason) {
+    assert.equal(await current.instance.evaluate(({ app }) => app.getVersion()), baselineVersion,
+      'catalog checks do not change the installed version');
+    assert.deepEqual(await current.page.evaluate(async () => window.tus.loadSettings()), settingsBeforeCheck,
+      'catalog checks preserve the isolated settings fixture');
+    assert.deepEqual(await worldObjects(current.page), objectsBeforeCheck,
+      'catalog checks preserve the isolated world fixture');
+    assert.deepEqual(await readdir(downloadsDir), [], 'no package is downloaded without an eligible Stable package');
+    assert.deepEqual(await readdir(extractDir), [], 'no archive is extracted without an eligible Stable package');
+    const relaunchExists = await lstat(relaunchMarker).then(() => true, error => {
+      if (error?.code === 'ENOENT') return false;
+      throw error;
+    });
+    assert.equal(relaunchExists, false, 'no installer or extracted package is relaunched without an eligible Stable package');
+    assert.equal(await current.page.locator('#updates-download').isDisabled(), true);
+    assert.equal(await current.page.locator('#updates-extract').isDisabled(), true);
+    assert.equal(await current.page.locator('#updates-launch').isDisabled(), true);
+    console.log('TUS_PUBLIC_STABLE_INSTALL status=not-run reason=' + notRunReason + ' distribution=' + distribution);
+    await closeActive('stable-only live catalog check');
+    return { workDir, publicInstall: 'not-run', reason: notRunReason };
+  }
+  const tag = manualTag;
   const manifest = await getManifest(tag);
   const assetName = expectedAssetName(manifest.version, distribution);
   const manifestFile = manifest.files.find(file => file.name === assetName);
@@ -1830,8 +1865,9 @@ async function updateOnce(distribution, setDiagnostic = () => {}) {
     await closeActive('updated package close');
   }
 
+  console.log('TUS_PUBLIC_STABLE_INSTALL status=passed distribution=' + distribution);
   console.log('Updater E2E passed: ' + platform + ' ' + distribution + ' -> ' + tag + ' (' + assetName + '), exact published digest and provenance, explicit cancel/launch, isolated world persistence.');
-  return { workDir, downloadedPath, assetName, tag, manifest, targetExecutable };
+  return { workDir, downloadedPath, assetName, tag, manifest, targetExecutable, publicInstall: 'passed' };
 }
 
 const resultStage = process.platform === 'win32' ? 'windows-scenarios' : 'archive-update';
@@ -1847,6 +1883,7 @@ await withSmokeCleanup(async () => {
         console.log('TUS_WINDOWS_UPDATER_RESULT ' + JSON.stringify({
           scenario,
           status: outcome.status === 'fulfilled' ? 'passed' : 'failed',
+          publicInstall: outcome.status === 'fulfilled' ? outcome.value.publicInstall : 'not-run',
           stage: outcome.diagnostic.stage,
           category: outcome.diagnostic.category,
         }));
@@ -1855,7 +1892,14 @@ await withSmokeCleanup(async () => {
       const failure = outcomes.portable.status === 'rejected' ? outcomes.portable.error
         : outcomes.installer.status === 'rejected' ? outcomes.installer.error : null;
       if (failure) throw new Error('A required Windows updater scenario failed.');
-      console.log('Windows updater acceptance passed for independent portable and installed-source NSIS outcomes from the same published release.');
+      const publicInstallOutcomes = [outcomes.portable, outcomes.installer].map(outcome => outcome.value?.publicInstall);
+      if (publicInstallOutcomes.every(outcome => outcome === 'passed')) {
+        console.log('Windows updater acceptance passed for independent portable and installed-source NSIS outcomes from the same published Stable release.');
+      } else if (publicInstallOutcomes.every(outcome => outcome === 'not-run')) {
+        console.log('Windows Stable-only release policy checks passed; public Stable installation NOT RUN for portable and installer.');
+      } else {
+        console.log('Windows updater scenarios completed with separate Stable install outcomes: ' + publicInstallOutcomes.join(','));
+      }
     } else {
       await updateOnce('archive');
     }

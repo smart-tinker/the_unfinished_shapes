@@ -6,7 +6,7 @@ import { placementPosition, positionUpdateCommand } from './placement.mjs';
 const $ = id => document.getElementById(id);
 const bridge = window.tus;
 let isFullscreen = false;
-let settings = { serverUrl: 'http://127.0.0.1:4317', token: '', updateChannel: 'stable' };
+let settings = { serverUrl: 'http://127.0.0.1:4317', token: '' };
 let selectedKind = 'block', selectedPreset = 'block', buildPreview = null, agentBuildPreview = null, selectedId = null, worldRevision = -1, connected = false, busy = false;
 let settingsGeneration = 0, ordinaryTurn = false;
 let agentControlState = null, agentControlRead = 0, agentControlLoading = false, agentControlBusy = false, goalMessageContextId = null;
@@ -1180,13 +1180,12 @@ function restoreSettingsForm() {
   $('server-url').value = settings.serverUrl || 'http://127.0.0.1:4317';
   $('token').value = settings.token || '';
   $('lighting-quality').value = settings.lightingQuality || 'full';
-  $('update-channel').value = settings.updateChannel || 'stable';
   $('update-distribution').value = 'installer';
   $('new-game-thread').checked = false;
 }
 $('settings').addEventListener('close', restoreSettingsForm);
 $('updates-notice').addEventListener('click', openSettings); $('settings-open').addEventListener('click', openSettings); $('settings-close').addEventListener('click', () => $('settings').close());
-function readSettings() { return { ...settings, workspacePath: $('workspace').value.trim(), codexPath: $('codex').value.trim(), serverUrl: $('server-url').value.trim(), token: $('token').value, lightingQuality:$('lighting-quality').value, updateChannel:$('update-channel').value }; }
+function readSettings() { return { ...settings, workspacePath: $('workspace').value.trim(), codexPath: $('codex').value.trim(), serverUrl: $('server-url').value.trim(), token: $('token').value, lightingQuality:$('lighting-quality').value }; }
 async function saveSettings({ reconnecting = false } = {}) {
   if (editing) throw new Error('Finish the current world update before changing connection settings.');
   const next = readSettings();
@@ -1239,6 +1238,7 @@ function showStartupUpdateNotice(result) {
   const button = $('updates-notice');
   button.dataset.errorCode = '';
   if (result?.status === 'unavailable') {
+    button.dataset.startupCheckState = 'unavailable';
     const errorCode = ['rate_limited', 'http_error', 'invalid_response', 'timeout', 'check_failed'].includes(result.errorCode)
       ? result.errorCode : 'check_failed';
     button.dataset.errorCode = errorCode;
@@ -1249,59 +1249,55 @@ function showStartupUpdateNotice(result) {
     updateStatus(button.title); return;
   }
   const options = result?.status === 'checked' ? result.options : null;
-  if (!options) return;
-  const stable = options.stable, prerelease = options.prerelease;
-  const messages = [];
-  if (!stable) messages.push('No stable release has been published yet.');
-  else if (stable.relation === 'update') messages.push('Stable ' + stable.release.tag_name + ' is available.');
-  else if (stable.relation === 'downgrade') messages.push('Stable ' + stable.release.tag_name + ' is older than this version; installing it would be a downgrade.');
-  if (prerelease?.relation === 'update') messages.push('Prerelease ' + prerelease.release.tag_name + ' is available.');
-  const hasUpdate = stable?.relation === 'update' || prerelease?.relation === 'update';
-  if (!hasUpdate && stable && stable.relation !== 'downgrade') return;
-  button.hidden = false;
-  button.textContent = hasUpdate ? 'Update available' : stable ? 'Stable is older' : 'No stable release';
-  button.title = messages.join(' ') + ' Open Settings to choose a channel and review; nothing is installed automatically.';
-  updateStatus(button.title);
+  if (!options) { button.dataset.startupCheckState = 'unknown'; return; }
+  button.dataset.startupCheckState = 'checked';
+  const stable = options.stable;
+  if (!stable) {
+    button.hidden = false; button.textContent = 'No stable release';
+    button.title = 'No stable release has been published yet. Open Settings to check; nothing is installed automatically.';
+    updateStatus(button.title); return;
+  }
+  if (stable.relation === 'update') {
+    button.hidden = false; button.textContent = 'Update available';
+    button.title = 'Stable ' + stable.release.tag_name + ' is available. Open Settings to review; nothing is installed automatically.';
+    updateStatus(button.title); return;
+  }
+  if (stable.relation === 'downgrade') {
+    button.hidden = false; button.textContent = 'Stable is older';
+    button.title = 'Stable ' + stable.release.tag_name + ' is older than this version; installing it would be a downgrade.';
+    updateStatus(button.title); return;
+  }
+  button.hidden = true; button.textContent = ''; button.title = '';
 }
 let checkedUpdate = null, updateDownloaded = false, updateExtracted = false, updateBusy = false, updateDownloading = false;
 function updateButtons() {
   const available = checkedUpdate?.status === 'available';
-  $('updates-save').disabled = updateBusy;
   $('updates-check').disabled = updateBusy;
   $('updates-download').disabled = updateBusy || !available || updateDownloaded;
   $('updates-cancel').disabled = !updateDownloading;
   $('updates-extract').disabled = updateBusy || !updateDownloaded || checkedUpdate?.distribution === 'installer' || updateExtracted;
   $('updates-launch').disabled = updateBusy || !updateDownloaded || (checkedUpdate?.distribution !== 'installer' && !updateExtracted);
-  $('update-channel').disabled = updateBusy;
   $('update-distribution').disabled = updateBusy;
 }
-async function saveUpdatePreference() {
-  const updateChannel = $('update-channel').value;
-  if (!['stable', 'prerelease'].includes(updateChannel)) throw new Error('Choose a valid update channel.');
-  const next = { ...settings, updateChannel };
-  const { token, ...persisted } = next;
-  await bridge.saveSettings(persisted);
-  settings = next;
-}
-$('updates-save').addEventListener('click', async () => {
-  try { await saveUpdatePreference(); updateStatus('Update preference saved.'); }
-  catch (error) { updateStatus(String(error?.message || error).slice(0, 300)); }
-});
 $('updates-check').addEventListener('click', async () => {
   updateBusy = true; checkedUpdate = null; updateDownloaded = false; updateExtracted = false; updateButtons();
+  const status = $('updates-status');
+  if (window.__tusUpdaterSmokeDiagnostic === true) status.dataset.updateCheckState = 'pending';
   updateStatus('Checking GitHub releases…');
   try {
-    await saveUpdatePreference();
     checkedUpdate = await bridge.checkUpdates($('update-distribution').value);
-    if (checkedUpdate.status === 'available') updateStatus((checkedUpdate.channel === 'prerelease' ? 'Prerelease · may be unstable: ' : 'Stable: ') + checkedUpdate.version + ' is available. Review and download it when ready.\n\nRelease notes:\n' + String(checkedUpdate.notes || 'No release notes were provided.').trim().slice(0, 1200));
-    else if (checkedUpdate.status === 'current') updateStatus('No newer release is available on this channel.');
-    else if (checkedUpdate.status === 'downgrade') updateStatus('This release is older than the installed version. It will not be downloaded or installed.');
-    else if (checkedUpdate.status === 'unsupported') updateStatus('This release has no package for this device.');
-    else updateStatus(checkedUpdate.channel === 'stable' ? 'No stable release has been published yet.' : 'No published prerelease is available on this channel.');
-  } catch (error) { updateStatus(String(error?.message || error).slice(0, 300)); }
+    if (window.__tusUpdaterSmokeDiagnostic === true) {
+      status.dataset.updateCheckState = ['available', 'current', 'downgrade', 'unsupported', 'none'].includes(checkedUpdate.status)
+        ? checkedUpdate.status : 'unknown';
+    }
+    if (checkedUpdate.status === 'available') updateStatus('Stable: ' + checkedUpdate.version + ' is available. Review and download it when ready.\n\nRelease notes:\n' + String(checkedUpdate.notes || 'No release notes were provided.').trim().slice(0, 1200));
+    else if (checkedUpdate.status === 'current') updateStatus('No newer stable release is available.');
+    else if (checkedUpdate.status === 'downgrade') updateStatus('This stable release is older than the installed version. It will not be downloaded or installed.');
+    else if (checkedUpdate.status === 'unsupported') updateStatus('This stable release has no package for this device.');
+    else updateStatus('No stable release has been published yet.');
+  } catch (error) { if (window.__tusUpdaterSmokeDiagnostic === true) status.dataset.updateCheckState = 'unavailable'; updateStatus(String(error?.message || error).slice(0, 300)); }
   finally { updateBusy = false; updateButtons(); }
 });
-$('update-channel').addEventListener('change', () => { checkedUpdate = null; updateDownloaded = false; updateExtracted = false; updateStatus('Save the channel preference, then check for updates.'); updateButtons(); });
 $('update-distribution').addEventListener('change', () => { checkedUpdate = null; updateDownloaded = false; updateExtracted = false; updateStatus('Check again for the selected Windows package.'); updateButtons(); });
 $('updates-download').addEventListener('click', async () => {
   const status = $('updates-status');
@@ -1616,7 +1612,7 @@ try { initScene(); } catch (error) { $('scene-error').hidden = false; $('scene-e
 if (!bridge) { feedback('Open this app through its desktop launcher.', true); $('settings-open').disabled = true; }
 else {
   $('update-distribution-setting').hidden = bridge.platform !== 'win32';
-  try { const saved = await bridge.loadSettings(); settings = { ...settings, ...saved }; $('lighting-quality').value=settings.lightingQuality||'full'; $('update-channel').value=settings.updateChannel||'stable'; $('workspace').value = settings.workspacePath || ''; $('codex').value = settings.codexPath || ''; $('server-url').value = settings.serverUrl; if (!/^http:\/\/(127\.0\.0\.1|localhost)(:|\/|$)/.test(settings.serverUrl)) settings.token = ''; $('token').value = settings.token; } catch (error) { feedback(error.message, true); }
+  try { const saved = await bridge.loadSettings(); settings = { ...settings, ...saved }; $('lighting-quality').value=settings.lightingQuality||'full'; $('workspace').value = settings.workspacePath || ''; $('codex').value = settings.codexPath || ''; $('server-url').value = settings.serverUrl; if (!/^http:\/\/(127\.0\.0\.1|localhost)(:|\/|$)/.test(settings.serverUrl)) settings.token = ''; $('token').value = settings.token; } catch (error) { feedback(error.message, true); }
   void bridge.checkStartupUpdates().then(showStartupUpdateNotice).catch(() => showStartupUpdateNotice({ status: 'unavailable' }));
   bridge.onCodexEvent(codexEvent); await poll(); setInterval(poll, 1000); setInterval(syncPosition, 250);
 }

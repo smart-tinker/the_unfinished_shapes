@@ -5,7 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import {cleanSettings,loadSettings,saveSettings} from '../src/settings.mjs';
 
-test('legacy update channel values are ignored and removed on save',async()=>{
+test('legacy updateChannel values are ignored and removed on save',async()=>{
  const dir=await mkdtemp(path.join(os.tmpdir(),'tus-legacy-update-channel-'));
  try{
   await writeFile(path.join(dir,'settings.json'),JSON.stringify({schemaVersion:1,updateChannel:{legacy:'prerelease'},workspacePath:'/saved-workspace'}));

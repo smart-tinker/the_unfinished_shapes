@@ -20,6 +20,11 @@ test('startup labels stable downgrade and ignores prerelease candidates',()=>{
  assert.deepEqual(result,{stable:{release:{tag_name:'v0.9.0'},relation:'downgrade'}});
 });
 
+test('startup rejects prerelease SemVer even when legacy release data marks it stable',()=>{
+ const result=startupUpdateOptions({stable:release('v1.0.1-rc.2',false)},'1.0.0');
+ assert.deepEqual(result,{stable:null});
+});
+
 test('startup reports no stable and does not offer prereleases',()=>{
  const result=startupUpdateOptions({
   stable:null,
@@ -45,15 +50,25 @@ test('startup update discovery is non-blocking and has an accessible entry point
  assert.match(html,/id="updates-notice"[^>]*hidden/);
 });
 
-test('selected-channel update status includes bounded release notes',()=>{
+test('stable-only update status includes bounded release notes',()=>{
+ const main=readFileSync(new URL('../src/main.mjs',import.meta.url),'utf8');
  const renderer=readFileSync(new URL('../src/renderer.mjs',import.meta.url),'utf8');
+ const html=readFileSync(new URL('../src/index.html',import.meta.url),'utf8');
+ const smoke=readFileSync(new URL('../scripts/updater-release-smoke.mjs',import.meta.url),'utf8');
  const start=renderer.indexOf("$('updates-check').addEventListener('click'");
- const end=renderer.indexOf("$('update-channel').addEventListener('change'",start);
+ const end=renderer.indexOf("$('update-distribution').addEventListener('change'",start);
  assert.ok(start>=0 && end>start,'update check handler boundaries are present');
  const check=renderer.slice(start,end);
  assert.match(check,/checkedUpdate\.notes/);
  assert.match(check,/Release notes/);
  assert.match(check,/slice\(0, 1200\)/);
+ assert.doesNotMatch(check,/channel|prerelease/i);
+ assert.doesNotMatch(main,/updateChannel/);
+ assert.doesNotMatch(renderer,/update-channel|updateChannel|prerelease/i);
+ assert.doesNotMatch(html,/update-channel|Release channel|Prerelease/);
+ assert.match(smoke,/TUS_PUBLIC_STABLE_INSTALL status=not-run reason=/);
+ assert.match(smoke,/TUS_PUBLIC_STABLE_INSTALL status=passed distribution=/);
+ assert.doesNotMatch(smoke,/prerelease|Prerelease/);
 });
 
 test('verified updater download receives the selected release tag',()=>{
