@@ -140,6 +140,11 @@ jobs:
             throw 'Installed tar package manifest is missing before packaging'
           }
           $sourceTarManifest = Get-Content -Raw -LiteralPath $sourceTarManifestPath | ConvertFrom-Json
+          $sourceTarLock = Get-Content -Raw -LiteralPath 'package-lock.json' | ConvertFrom-Json -AsHashtable
+          $sourceTarLockVersion = $sourceTarLock['packages']['node_modules/tar']['version']
+          if (($sourceTarLockVersion -ne '8.1.7') -or ($sourceTarManifest.version -ne $sourceTarLockVersion)) {
+            throw 'Installed tar runtime version does not match the lockfile'
+          }
           $sourceTarEntry = $sourceTarManifest.exports.PSObject.Properties['.'].Value.import.default
           if (($sourceTarEntry -isnot [string]) -or (-not $sourceTarEntry.StartsWith('./'))) {
             throw 'Installed tar package has no declared ESM root entry'
@@ -148,7 +153,7 @@ jobs:
           if (-not (Test-Path -LiteralPath $sourceTarEntryPath -PathType Leaf)) {
             throw 'Installed tar ESM entry is missing before packaging'
           }
-          Write-Output 'TUS_TAR_PACKAGE stage=before packageJson=present esmEntry=present'
+          Write-Output 'TUS_TAR_PACKAGE stage=before runtimeTar=match packageJson=present esmEntry=present'
 
           $env:DEBUG = 'electron-packager'
           npm run package:win
@@ -157,46 +162,112 @@ jobs:
           if ($packageExit -ne 0) { exit $packageExit }
 
           $tarReadback = @'
-          import { existsSync } from 'node:fs';
+          import { existsSync, readFileSync } from 'node:fs';
           import path from 'node:path';
-          import { extractFile } from '@electron/asar';
+          import { extractFile, listPackage } from '@electron/asar';
 
           const archive = path.resolve('dist/TheUnfinishedShapes-win32-x64/resources/app.asar');
           const container = existsSync(archive) ? 'present' : 'missing';
           const packageJsonPath = path.join('node_modules', 'tar', 'package.json');
           let packageJson = 'unknown';
           let esmEntry = 'unknown';
+          let runtimeTar = 'unknown';
+          let tar7Entries = 'unknown';
+          const lockedRuntimeVersion = JSON.parse(readFileSync('package-lock.json', 'utf8')).packages?.['node_modules/tar']?.version;
           if (container === 'present') {
-            try {
-              const manifest = JSON.parse(extractFile(archive, packageJsonPath).toString('utf8'));
-              packageJson = 'present';
-              const entry = manifest?.exports?.['.']?.import?.default;
-              if (typeof entry === 'string' && entry.startsWith('./')) {
-                const entryPath = path.join('node_modules', 'tar', entry.slice(2));
-                try {
-                  extractFile(archive, entryPath);
-                  esmEntry = 'present';
-                } catch (error) {
-                  esmEntry = error?.message === '"' + entryPath + '" was not found in this archive' ? 'missing' : 'unknown';
+              try {
+                const manifest = JSON.parse(extractFile(archive, packageJsonPath).toString('utf8'));
+                packageJson = 'present';
+                runtimeTar = lockedRuntimeVersion === '8.1.7' && manifest?.version === lockedRuntimeVersion ? 'match' : 'mismatch';
+                const entry = manifest?.exports?.['.']?.import?.default;
+                if (typeof entry === 'string' && entry.startsWith('./')) {
+                  const entryPath = path.join('node_modules', 'tar', entry.slice(2));
+                  try {
+                    extractFile(archive, entryPath);
+                    esmEntry = 'present';
+                  } catch (error) {
+                    esmEntry = error?.message === '"' + entryPath + '" was not found in this archive' ? 'missing' : 'unknown';
+                  }
+                } else {
+                  esmEntry = 'missing';
                 }
-              } else {
-                esmEntry = 'missing';
+              } catch (error) {
+                packageJson = error?.message === '"' + packageJsonPath + '" was not found in this archive' ? 'missing' : 'unknown';
               }
-            } catch (error) {
-              packageJson = error?.message === '"' + packageJsonPath + '" was not found in this archive' ? 'missing' : 'unknown';
-            }
-          } else {
-            packageJson = 'missing';
+
+              try {
+                const tarManifestPaths = listPackage(archive, { isPack: false })
+                  .map((entry) => String(entry).split(path.sep).join('/').split('/').filter(Boolean).join('/'))
+                  .filter((entry) => entry === 'node_modules/tar/package.json' || entry.endsWith('/node_modules/tar/package.json'));
+                let tar7Count = 0;
+                let rootManifestSeen = false;
+                let tarScanComplete = true;
+                for (const entry of tarManifestPaths) {
+                  try {
+                    const tarManifest = JSON.parse(extractFile(archive, path.join(...entry.split('/'))).toString('utf8'));
+                    if (typeof tarManifest?.version !== 'string') {
+                      tarScanComplete = false;
+                      break;
+                    }
+                    if (entry === 'node_modules/tar/package.json') rootManifestSeen = true;
+                    if (tarManifest.version.startsWith('7.')) tar7Count += 1;
+                  } catch {
+                    tarScanComplete = false;
+                    break;
+                  }
+                }
+                if (tarScanComplete && rootManifestSeen) {
+                  tar7Entries = tar7Count === 0 ? 'zero' : 'nonzero';
+                }
+              } catch {
+                tar7Entries = 'unknown';
+              }
           }
-          console.log(`TUS_TAR_PACKAGE stage=after container=${container} packageJson=${packageJson} esmEntry=${esmEntry}`);
+          console.log(`TUS_TAR_PACKAGE stage=after container=${container} packageJson=${packageJson} esmEntry=${esmEntry} runtimeTar=${runtimeTar} tar7Entries=${tar7Entries}`);
+          if (container !== 'present' || packageJson !== 'present' || esmEntry !== 'present' || runtimeTar !== 'match' || tar7Entries !== 'zero') process.exitCode = 1;
           '@
-          node --input-type=module -e $tarReadback 2>$null
-          if ($LASTEXITCODE -ne 0) {
-            Write-Output 'TUS_TAR_PACKAGE stage=after container=unknown packageJson=unknown esmEntry=unknown'
+          $tarReadbackOutput = node --input-type=module -e $tarReadback 2>$null
+          $tarReadbackExit = $LASTEXITCODE
+          if ($tarReadbackOutput) {
+            Write-Output $tarReadbackOutput
+          } else {
+            Write-Output 'TUS_TAR_PACKAGE stage=after container=unknown packageJson=unknown esmEntry=unknown runtimeTar=unknown tar7Entries=unknown'
           }
+          if ($tarReadbackExit -ne 0) { exit 1 }
       - id: installer
         if: ${{ !cancelled() && steps.package.conclusion == 'success' }}
         run: npm run installer:win
+      - name: Verify packaged minimatch 11.0.12 in app.asar
+        if: ${{ !cancelled() && steps.package.conclusion == 'success' }}
+        run: |
+          $minimatchReadback = @'
+          import { readFileSync } from 'node:fs';
+          import path from 'node:path';
+
+          let result = 'unavailable';
+          try {
+            const { extractFile } = await import('@electron/asar');
+            const lockedVersion = JSON.parse(readFileSync('package-lock.json', 'utf8'))
+              ?.packages?.['node_modules/minimatch']?.version;
+            const manifest = JSON.parse(extractFile(
+              path.resolve('dist/TheUnfinishedShapes-win32-x64/resources/app.asar'),
+              path.join('node_modules', 'minimatch', 'package.json'),
+            ).toString('utf8'));
+            if (typeof lockedVersion === 'string'
+                && typeof manifest?.name === 'string'
+                && typeof manifest?.version === 'string') {
+              result = lockedVersion === '11.0.12'
+                && manifest.name === 'minimatch'
+                && manifest.version === '11.0.12'
+                ? 'match'
+                : 'mismatch';
+            }
+          } catch {}
+          console.log(`TUS_MINIMATCH_ASAR status=${result}`);
+          if (result !== 'match') process.exitCode = 1;
+          '@
+          node --input-type=module -e $minimatchReadback 2>$null
+          if ($LASTEXITCODE -ne 0) { exit 1 }
       - name: Verify clean install, current-candidate lifecycle and retained data
         if: ${{ !cancelled() && steps.package.conclusion == 'success' && steps.installer.conclusion == 'success' }}
         env:
