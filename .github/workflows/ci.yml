@@ -140,8 +140,8 @@ jobs:
             throw 'Installed tar package manifest is missing before packaging'
           }
           $sourceTarManifest = Get-Content -Raw -LiteralPath $sourceTarManifestPath | ConvertFrom-Json
-          $sourceTarLock = Get-Content -Raw -LiteralPath 'package-lock.json' | ConvertFrom-Json
-          $sourceTarLockVersion = $sourceTarLock.packages.PSObject.Properties['node_modules/tar'].Value.version
+          $sourceTarLock = Get-Content -Raw -LiteralPath 'package-lock.json' | ConvertFrom-Json -AsHashtable
+          $sourceTarLockVersion = $sourceTarLock['packages']['node_modules/tar']['version']
           if (($sourceTarLockVersion -ne '8.1.7') -or ($sourceTarManifest.version -ne $sourceTarLockVersion)) {
             throw 'Installed tar runtime version does not match the lockfile'
           }

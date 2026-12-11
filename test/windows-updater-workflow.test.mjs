@@ -56,6 +56,8 @@ test('Windows updater workflow runs after native smoke failure only when both pa
     assert.ok(packageStep.includes("path.join('node_modules', 'tar', entry.slice(2))"), 'the ASAR readback uses platform-native separators for the ESM entry');
     assert.match(packageStep, /exports[\s\S]*import\.default/, 'the check follows tar exports[\".\"].import.default');
     assert.ok(packageStep.includes("Write-Output 'TUS_TAR_PACKAGE stage=before runtimeTar=match packageJson=present esmEntry=present'"), 'the pre-package marker reports only checked safe enums');
+    assert.ok(packageStep.includes('ConvertFrom-Json -AsHashtable'), 'the Windows lockfile reader accepts its empty-name metadata property');
+    assert.ok(packageStep.includes("$sourceTarLock['packages']['node_modules/tar']['version']"), 'the installed runtime tar version comes from the root lock entry');
     assert.ok(packageStep.includes("$sourceTarLockVersion -ne '8.1.7'"), 'the installed runtime tar must match the exact lockfile release');
     assert.ok(packageStep.includes('$sourceTarManifest.version -ne $sourceTarLockVersion'), 'the installed tar manifest must match the lock entry');
     assert.ok(packageStep.includes("lockedRuntimeVersion === '8.1.7' && manifest?.version === lockedRuntimeVersion"), 'the ASAR root tar version is compared with the locked runtime version');
