@@ -4,34 +4,28 @@ import {startupUpdateOptions} from '../src/update-release.mjs';
 
 const release=(tag_name,prerelease)=>({tag_name,prerelease,draft:false});
 
-test('startup offers stable and a newer prerelease as separate choices',()=>{
+test('startup exposes only a newer stable candidate when legacy data includes prereleases',()=>{
  const result=startupUpdateOptions({
   stable:release('v1.0.0',false),
   prerelease:release('v1.1.0-rc.2',true),
  },'0.9.0');
- assert.equal(result.stable.release.tag_name,'v1.0.0');
- assert.equal(result.stable.relation,'update');
- assert.equal(result.prerelease.release.tag_name,'v1.1.0-rc.2');
- assert.equal(result.prerelease.relation,'update');
+ assert.deepEqual(result,{stable:{release:{tag_name:'v1.0.0'},relation:'update'}});
 });
 
-test('startup does not offer a prerelease older than stable, and labels a stable downgrade',()=>{
+test('startup labels stable downgrade and ignores prerelease candidates',()=>{
  const result=startupUpdateOptions({
   stable:release('v0.9.0',false),
-  prerelease:release('v0.8.0-rc.10',true),
+  prerelease:release('v1.8.0-rc.10',true),
  },'1.0.0');
- assert.equal(result.stable.relation,'downgrade');
- assert.equal(result.prerelease,null);
+ assert.deepEqual(result,{stable:{release:{tag_name:'v0.9.0'},relation:'downgrade'}});
 });
 
-test('startup reports no stable honestly while still offering a newer prerelease',()=>{
+test('startup reports no stable and does not offer prereleases',()=>{
  const result=startupUpdateOptions({
   stable:null,
   prerelease:release('v0.1.0-rc.11',true),
  },'0.1.0-rc.10');
- assert.equal(result.stable,null);
- assert.equal(result.prerelease.release.tag_name,'v0.1.0-rc.11');
- assert.equal(result.prerelease.relation,'update');
+ assert.deepEqual(result,{stable:null});
 });
 
 import {readFileSync} from 'node:fs';

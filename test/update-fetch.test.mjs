@@ -5,20 +5,20 @@ import {listPublishedReleases,selectReleaseAsset} from '../src/update-release.mj
 const response=(status,body,headers={})=>({ok:status>=200&&status<300,status,headers:{get:key=>headers[key.toLowerCase()]??null},json:async()=>body});
 const release=(tag_name,assets=[])=>({tag_name,prerelease:tag_name.includes('-rc'),draft:false,assets});
 
-test('release discovery paginates the official API and returns independent channels',async()=>{
+test('release discovery paginates and returns only the latest eligible stable release',async()=>{
  const calls=[];
  const result=await listPublishedReleases(async(url,options)=>{
   const parsed=new URL(url),page=Number(parsed.searchParams.get('page'));
   calls.push({url,options});
   if(parsed.origin!=='https://api.github.com'||parsed.pathname!=='/repos/smart-tinker/the_unfinished_shapes/releases')throw new Error('unexpected release endpoint');
   if(page===1)return response(200,Array.from({length:100},(_,i)=>({...release('v9.0.'+i),draft:true})));
-  return response(200,[release('v0.1.0'),release('v0.1.0-rc11')]);
+  return response(200,[release('v0.1.0'),release('v0.1.0-rc11'),release('v0.2.0-beta.1'),{...release('v9.0.1'),draft:true}]);
  });
  assert.equal(calls.length,2);
  assert.equal(calls[0].options.redirect,'error');
  assert.ok(calls[0].options.signal instanceof AbortSignal);
  assert.equal(result.stable.tag_name,'v0.1.0');
- assert.equal(result.prerelease.tag_name,'v0.1.0-rc11');
+ assert.equal(Object.hasOwn(result,'prerelease'),false);
 });
 
 test('rate limits, malformed responses, and excessive pages fail closed',async()=>{
