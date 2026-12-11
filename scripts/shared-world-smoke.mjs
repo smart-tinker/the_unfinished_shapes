@@ -201,9 +201,20 @@ async function hudSnapshot(client) {
     };
   });
 }
-async function connect(client) {
+async function connect(client, returningProfile = false) {
   const page = client.page;
+  await page.waitForFunction(() => {
+    const status = document.querySelector('#connection')?.textContent || '';
+    return status.includes('World connected') || status.includes('World offline');
+  });
   await page.locator('#settings-open').click();
+  const settingsDialogVisible = await page.locator('#settings[open]').isVisible();
+  if (returningProfile) {
+    const serverUrlRestored = await page.locator('#server-url').inputValue() === url;
+    console.log('TUS_RETURNING_PROFILE_SETTINGS ' + JSON.stringify({ settingsDialogVisible, serverUrlRestored }));
+    assert.equal(serverUrlRestored, true, 'returning profile restores the saved world URL');
+  }
+  assert.equal(settingsDialogVisible, true, 'Settings dialog is open before editing world settings');
   await page.locator('#server-url').fill(url);
   await page.locator('#token').fill(tokens[client.id]);
   await page.locator('#save-world').click();
@@ -212,13 +223,13 @@ async function connect(client) {
   await page.waitForFunction(() => document.querySelector('#connection').textContent.includes('World connected'));
   assert.equal(await page.locator('#role').textContent(), 'Role: builder');
 }
-async function launch(id) {
+async function launch(id, returningProfile = false) {
   const executable = process.env.TUS_SMOKE_EXECUTABLE;
   const app = await electron.launch({ ...(executable ? { executablePath: path.resolve(executable) } : {}), args: [...(executable ? [] : ['.']), '--no-sandbox', '--use-gl=angle', '--use-angle=swiftshader'], env: { ...process.env, TUS_DATA_DIR: path.join(dir, id) }, timeout: 30000 });
   const client = { id, app }; clients.push(client);
   client.page = await app.firstWindow();
   client.graphics = await observeGraphics(client.page, { label: id });
-  await connect(client);
+  await connect(client, returningProfile);
   return client;
 }
 async function select(client, object) { await selectObject(client.page, object); }
@@ -325,7 +336,7 @@ await withSmokeCleanup(async () => {
   assert.equal(restored.objects[0].id, built.id); assert.equal(restored.objects[0].size.x, 5);
   assert.deepEqual(restored.players.map(p => p.id).sort(), ['alice', 'bob']);
   await close(bob);
-  const returning = await launch('bob');
+  const returning = await launch('bob', true);
   await returning.page.waitForFunction(revision => Number(document.querySelector('#revision').textContent.split(' ')[1]) >= revision, restored.revision);
   await select(returning, restored.objects[0]);
   assert.equal(await returning.page.locator('#edit-size-x').inputValue(), '5');
