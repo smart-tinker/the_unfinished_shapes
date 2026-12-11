@@ -1,4 +1,6 @@
 $ErrorActionPreference = 'Stop'
+$fixtureWatch = [Diagnostics.Stopwatch]::StartNew()
+$setupWatch = [Diagnostics.Stopwatch]::StartNew()
 function Write-ControlMarker {
   param([Parameter(Mandatory=$true)][string]$Marker)
   try {
@@ -21,6 +23,9 @@ $startInfo.RedirectStandardOutput = $true
 $startInfo.RedirectStandardError = $true
 $process = New-Object System.Diagnostics.Process
 $process.StartInfo = $startInfo
+$setupWatch.Stop()
+$setupMilliseconds = $setupWatch.ElapsedMilliseconds
+$addTypeWatch = [Diagnostics.Stopwatch]::StartNew()
 Add-Type -TypeDefinition @'
 using System;
 using System.Diagnostics;
@@ -44,6 +49,8 @@ public sealed class TusUiaWaitControlOutputCapture
     }
 }
 '@
+$addTypeWatch.Stop()
+$addTypeMilliseconds = $addTypeWatch.ElapsedMilliseconds
 $outputCapture = New-Object TusUiaWaitControlOutputCapture
 $process.add_OutputDataReceived($outputCapture.Handler)
 $processStarted = $false
@@ -55,6 +62,8 @@ $reapCompleted = $false
 $processExited = $false
 $drainObserved = $false
 $drainComplete = $false
+$waitMilliseconds = $null
+$controlWatch = [Diagnostics.Stopwatch]::StartNew()
 try {
   Write-ControlMarker 'control-start'
   if ($process.Start()) {
@@ -68,6 +77,7 @@ try {
     try {
       $childExited = $process.WaitForExit(1000)
       $waitWatch.Stop()
+      $waitMilliseconds = $waitWatch.ElapsedMilliseconds
       $waitCallReturned = $true
       Write-ControlMarker 'wait-returned'
       if ($waitWatch.ElapsedMilliseconds -lt 2500) {
@@ -83,7 +93,7 @@ try {
         Write-ControlMarker 'wait-timed-out'
       }
     } catch {
-      try { $waitWatch.Stop() } catch {}
+      try { $waitWatch.Stop(); $waitMilliseconds = $waitWatch.ElapsedMilliseconds } catch {}
       Write-ControlMarker 'wait-threw'
       throw
     }
@@ -135,6 +145,32 @@ try {
   try { $process.remove_OutputDataReceived($outputCapture.Handler) } catch {}
   try { if ($drainComplete) { $outputCapture.OutputReadComplete.Dispose() } } catch {}
   try { $process.Dispose() } catch {}
+}
+$controlWatch.Stop()
+$fixtureWatch.Stop()
+$controlMilliseconds = $controlWatch.ElapsedMilliseconds
+$totalMilliseconds = $fixtureWatch.ElapsedMilliseconds
+$timingValues = @(
+  [long]$setupMilliseconds,
+  [long]$addTypeMilliseconds,
+  [long]$waitMilliseconds,
+  [long]$controlMilliseconds,
+  [long]$totalMilliseconds
+)
+$timingBounded = ($null -ne $waitMilliseconds)
+foreach ($timingValue in $timingValues) {
+  if (($timingValue -lt 0) -or ($timingValue -gt 15000)) { $timingBounded = $false }
+}
+if ($timingBounded) {
+  try {
+    $timingLine = [string]::Format(
+      [Globalization.CultureInfo]::InvariantCulture,
+      'TUS_UIA_CONTROL_TIMING: setup-ms={0};add-type-ms={1};wait-for-exit-ms={2};control-ms={3};total-ms={4}',
+      [object[]]$timingValues
+    )
+    [Console]::Out.WriteLine($timingLine)
+    [Console]::Out.Flush()
+  } catch {}
 }
 if ($waitCallReturned -and $waitTimedOut -and $waitWithinBound -and
     $killReturned -and $reapCompleted -and $processExited -and $drainObserved) {

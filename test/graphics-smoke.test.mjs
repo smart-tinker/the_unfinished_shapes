@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
 import vm from 'node:vm';
-import { isGraphicsFailure, observeGraphics, closeSmokeApp, waitForExit, withSmokeCleanup } from '../scripts/graphics-smoke.mjs';
+import { isGraphicsFailure, observeGraphics, closeSmokeApp, waitForExit, withSmokeCleanup, bestEffortPageEvaluate } from '../scripts/graphics-smoke.mjs';
 
 function fakePage({ messages = [], errors = [] } = {}) {
   const page = new EventEmitter();
@@ -197,6 +197,11 @@ test('initial GL snapshot is captured while healthy before later loss', async ()
   assert.equal(initial.state.available, true);
 });
 
+
+test('best-effort page evaluation is bounded when the renderer never settles', async () => {
+  const page = { evaluate: () => new Promise(() => {}) };
+  assert.equal(await bestEffortPageEvaluate(page, () => {}), null);
+});
 
 test('bounded child exit timeout uses ETIMEDOUT and releases its listener', async () => {
   const child = new EventEmitter();
