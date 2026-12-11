@@ -349,7 +349,6 @@ test('a delayed fallback ACK cannot overwrite a newer RAF or reset its clock', a
   h.run('runRafFrame()');
   assert.equal(h.context.movementFrameEpoch, 5);
   assert.equal(h.context.playerPosition.x, 15.93, 'the real RAF advances locally while the ACK is pending');
-  clock.getDelta();
   resolveMove({ revision: 11, position: { x: 15.93, y: 2.425, z: 0 }, velocityY: .5 });
   await pending;
   assert.equal(h.context.playerPosition.x, 15.93, 'the newer RAF state wins over the delayed ACK');
@@ -466,6 +465,17 @@ test('held D reaches the platform when two server syncs precede the next rendere
   assert.equal(calls[1].request.position.x, calls[2].request.position.x, 'lost-ACK retry repeats the same absolute target');
   assert.equal(calls[1].body.position.x, calls[2].body.position.x, 'the repeated target does not double-step server X');
   assert.equal(clockReads, 2, 'only the applied fallback ACK consumes the idle RAF interval');
+  now = jumpStartedAt + 529;
+  h.run('runRafFrame()');
+  const secondFrame = trace.rafFrames[1];
+  assert.equal(secondFrame.focused, true);
+  assert.equal(secondFrame.dHeld, true);
+  assert.equal(secondFrame.inputX, 1);
+  assert.ok(Math.abs(secondFrame.dt - .029) < 1e-9, 'the RAF uses only time after the applied fallback ACK');
+  assert.ok(Math.abs(secondFrame.desired.x - secondFrame.before.x - WALK_SPEED * .029) < 1e-9,
+    'the held-D step is limited to the remaining .029 seconds');
+  assert.ok(Math.abs(secondFrame.resolved.x - secondFrame.desired.x) < 1e-9);
+  assert.equal(secondFrame.resolved.y, 2);
   const [gateXPart, gateYPart] = h.element('coordinates').textContent.split(' · ');
   const gateX = Number(gateXPart.slice(2)), gateY = Number(gateYPart.slice(2));
   assert.ok(gateX >= 15 && gateX < 17 && gateY > 0, 'the accepted server response reaches the unchanged HUD gate');
@@ -474,16 +484,6 @@ test('held D reaches the platform when two server syncs precede the next rendere
   assert.equal(calls.length, 3);
   assert.deepEqual(calls.map(call => call.at - jumpStartedAt), [0, 250, 500]);
   assert.ok(calls.slice(1).every(call => call.at < jumpStartedAt + 529 && call.status === 200));
-  now = jumpStartedAt + 529;
-  h.run('runRafFrame()');
-  const secondFrame = trace.rafFrames[1];
-  assert.equal(secondFrame.focused, true);
-  assert.equal(secondFrame.dHeld, false);
-  assert.equal(secondFrame.inputX, 0);
-  assert.ok(Math.abs(secondFrame.dt - .029) < 1e-9, 'the RAF uses only time after the applied fallback ACK');
-  assert.ok(Math.abs(secondFrame.desired.x - secondFrame.before.x) < 1e-9);
-  assert.ok(Math.abs(secondFrame.resolved.x - secondFrame.before.x) < 1e-9);
-  assert.equal(secondFrame.resolved.y, 2);
   assert.equal(clockReads, 3);
   assert.equal(secondFrame.at - jumpStartedAt, 529);
 
@@ -492,8 +492,11 @@ test('held D reaches the platform when two server syncs precede the next rendere
   now = jumpStartedAt + 1000;
   await h.run('syncPosition()');
   assert.ok(now - jumpStartedAt < 5000, 'the controlled schedule stays within the packaged smoke budget');
-  assert.equal(calls.length, 3, 'grounded stationary syncs after landing do not send extra movement');
-  assert.deepEqual(calls.map(call => call.at - jumpStartedAt), [0, 250, 500]);
+  assert.equal(calls.length, 4, 'the held-D frame is persisted once and the next stationary sync is skipped');
+  assert.deepEqual(calls.map(call => call.at - jumpStartedAt), [0, 250, 500, 750]);
+  assert.equal(calls[3].status, 200);
+  assert.equal(calls[3].body.position.x, secondFrame.resolved.x);
+  assert.equal(calls[3].body.position.y, 2);
   assert.ok(calls.every(call => call.route === '/command' && call.method === 'POST' &&
     call.status === 200 && !call.body.error && Number.isSafeInteger(call.body.revision)));
   assert.equal(trace.droppedRafFrames, 0);
