@@ -197,6 +197,37 @@ jobs:
       - id: installer
         if: ${{ !cancelled() && steps.package.conclusion == 'success' }}
         run: npm run installer:win
+      - name: Verify packaged minimatch 11.0.12 in app.asar
+        if: ${{ !cancelled() && steps.package.conclusion == 'success' }}
+        run: |
+          $minimatchReadback = @'
+          import { readFileSync } from 'node:fs';
+          import path from 'node:path';
+
+          let result = 'unavailable';
+          try {
+            const { extractFile } = await import('@electron/asar');
+            const lockedVersion = JSON.parse(readFileSync('package-lock.json', 'utf8'))
+              ?.packages?.['node_modules/minimatch']?.version;
+            const manifest = JSON.parse(extractFile(
+              path.resolve('dist/TheUnfinishedShapes-win32-x64/resources/app.asar'),
+              path.join('node_modules', 'minimatch', 'package.json'),
+            ).toString('utf8'));
+            if (typeof lockedVersion === 'string'
+                && typeof manifest?.name === 'string'
+                && typeof manifest?.version === 'string') {
+              result = lockedVersion === '11.0.12'
+                && manifest.name === 'minimatch'
+                && manifest.version === '11.0.12'
+                ? 'match'
+                : 'mismatch';
+            }
+          } catch {}
+          console.log(`TUS_MINIMATCH_ASAR status=${result}`);
+          if (result !== 'match') process.exitCode = 1;
+          '@
+          node --input-type=module -e $minimatchReadback 2>$null
+          if ($LASTEXITCODE -ne 0) { exit 1 }
       - name: Verify clean install, current-candidate lifecycle and retained data
         if: ${{ !cancelled() && steps.package.conclusion == 'success' && steps.installer.conclusion == 'success' }}
         env:
