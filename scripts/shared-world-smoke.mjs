@@ -55,7 +55,7 @@ async function waitForState(predicate, description) {
   throw new Error('Timed out waiting for ' + description);
 }
 async function worldTrace(client, mode, phase, startedAt) {
-  const result = await client.app.evaluate(async ({ mode, phase, startedAt }) => {
+  const result = await client.app.evaluate(async (_electron, { mode, phase, startedAt }) => {
     const name = '__tusSmokeWorldTrace';
     if (phase === 'start') {
       if (Object.hasOwn(globalThis, name)) return { available: false, reason: 'already-installed' };
