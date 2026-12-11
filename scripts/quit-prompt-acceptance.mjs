@@ -24,18 +24,18 @@ const safeUiPromptStatuses = new Set([
   'expected-body-mismatch', 'expected-body-timeout', 'expected-body-unavailable',
   'owner-window-unavailable', 'window-not-found', 'window-title-mismatch', 'window-owner-mismatch', 'window-process-mismatch', 'window-ambiguous', 'foreground-activation-rejected',
 ]);
-const safeUiTimeoutPhase = /^prompt-reader-timeout-phase-(?:child-start|payload-read-(?:start|done)|payload-parse-(?:start|done)|payload-decode-(?:start|done)|payload-json-(?:start|done)|addtype-(?:types|client)-(?:start|done)|fromhandle-(?:start|done)|first-child-(?:start|done)|child-name-(?:start|done)|next-sibling-(?:start|done))$/;
+const safeUiTimeoutPhase = /^prompt-reader-timeout-phase-(?:child-start|payload-read-(?:start|done)|payload-parse-(?:start|done)|payload-decode-(?:start|done)|payload-json-(?:start|done)|addtype-(?:types|client)-(?:start|done)|fromhandle-(?:start|done)|first-child-(?:start|done)|child-name-(?:start|done)(?:-(?:[0-9]|[1-5][0-9]|6[0-3]))?|next-sibling-(?:start|done)(?:-(?:[0-9]|[1-5][0-9]|6[0-3]))?)$/;
 const safeUiActions = new Set([
   'keep-open', 'quit-anyway', 'assert-body-mismatch-rejected',
   'assert-exact-body-recognized', 'dismiss-test-prompt', 'file-menu-open', 'file-menu-exit',
 ]);
-const safeUiTimingPattern = /^TUS_UIA_TIMING: (?:(?:window-api-init|reader-setup|process-start|fromhandle|payload-encode|payload-write|reader-wait|child-kill|child-reap|output-drain|child-finally-kill|child-finally-reap|taskkill|graphics-health|graphics-errors)-ms=\d{1,6}|app-close-ms=\d{1,8}|ui-(?:keep-open|quit-anyway|assert-body-mismatch-rejected|assert-exact-body-recognized|dismiss-test-prompt|file-menu-open|file-menu-exit)-ms=\d{1,6})$/;
+const safeUiTimingPattern = /^TUS_UIA_TIMING: (?:(?:window-api-init|reader-setup|process-start|fromhandle|payload-encode|payload-write|reader-wait|child-kill|child-reap|output-drain|child-finally-kill|child-finally-reap|taskkill|graphics-health|graphics-errors)-ms=\d{1,6}|payload-split-json-ms=\d{1,6},utf16-base64-ms=\d{1,6}|app-close-ms=\d{1,8}|ui-(?:keep-open|quit-anyway|assert-body-mismatch-rejected|assert-exact-body-recognized|dismiss-test-prompt|file-menu-open|file-menu-exit)-ms=\d{1,6})$/;
 
 export function safeUiTimingLine(line) {
   return typeof line === 'string' && safeUiTimingPattern.test(line) ? line : null;
 }
 
-const safeUiDiagnosticPattern = /^TUS_UIA_DIAG: (?:owner-window-wm-null|prompt-window-wm-null)=(?:responsive|timeout|unknown)$/;
+const safeUiDiagnosticPattern = /^TUS_UIA_DIAG: (?:(?:owner-window-wm-null|prompt-window-wm-null)=(?:responsive|timeout|unknown)|prompt-window-wm-null-reason=(?:not-run-no-budget|identity-mismatch|ambiguous-native-result))$/;
 export function safeUiDiagnosticLine(line) {
   return typeof line === 'string' && safeUiDiagnosticPattern.test(line) ? line : null;
 }
