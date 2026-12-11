@@ -54,9 +54,167 @@ async function waitForState(predicate, description) {
   }
   throw new Error('Timed out waiting for ' + description);
 }
-async function connect(client) {
+async function worldTrace(client, mode, phase, startedAt) {
+  const result = await client.app.evaluate(async (_electron, { mode, phase, startedAt }) => {
+    const name = '__tusSmokeWorldTrace';
+    if (phase === 'start') {
+      if (Object.hasOwn(globalThis, name)) return { available: false, reason: 'already-installed' };
+      const originalFetch = globalThis.fetch;
+      if (typeof originalFetch !== 'function') return { available: false, reason: 'fetch-unavailable' };
+      if (!Object.getOwnPropertyDescriptor(globalThis, 'fetch')?.writable) return { available: false, reason: 'fetch-not-writable' };
+      const trace = { mode, startedAt, originalFetch, enabled: true, sequence: 0, dropped: 0, events: [] };
+      globalThis[name] = trace;
+      globalThis.fetch = async (...args) => {
+        const [input, init] = args;
+        let event = null;
+        if (trace.enabled) {
+          try {
+            const rawUrl = typeof input === 'string' ? input : input?.url;
+            const route = new URL(rawUrl).pathname;
+            const method = String(init?.method || input?.method || 'GET').toUpperCase();
+            if (mode === 'alice-move' && route === '/command' && method === 'POST') {
+              const body = typeof init?.body === 'string' ? JSON.parse(init.body) : null;
+              const position = body?.type === 'move' ? body.position : null;
+              if (position && ['x', 'y', 'z'].every(axis => Number.isFinite(position[axis]))) {
+                event = { sequence: ++trace.sequence, requestMs: Date.now() - startedAt, position: { x: position.x, y: position.y, z: position.z } };
+              }
+            } else if (mode === 'bob-state' && route === '/state' && method === 'GET') {
+              event = { sequence: ++trace.sequence, requestMs: Date.now() - startedAt, request: 'state' };
+            }
+            if (event) {
+              trace.events.push(event);
+              if (trace.events.length > 64) { trace.events.shift(); trace.dropped++; }
+            }
+          } catch {}
+        }
+        let response;
+        try { response = await Reflect.apply(originalFetch, globalThis, args); }
+        catch (error) {
+          if (event) { event.responseMs = Date.now() - startedAt; event.transport = error?.name === 'AbortError' ? 'timeout' : 'fetch-error'; event.complete = true; }
+          throw error;
+        }
+        if (event) {
+          event.responseMs = Date.now() - startedAt;
+          event.status = response.status;
+          event.complete = false;
+          try {
+            event.pending = response.clone().json().then(result => {
+              if (Number.isSafeInteger(result?.revision) && result.revision >= 0) event.revision = result.revision;
+              if (mode === 'bob-state') {
+                const position = result?.players?.find(player => player.id === 'alice')?.position;
+                if (position && ['x', 'y', 'z'].every(axis => Number.isFinite(position[axis]))) event.alicePosition = { x: position.x, y: position.y, z: position.z };
+              }
+            }).catch(() => { event.responseJson = 'unavailable'; }).finally(() => { event.complete = true; });
+          } catch { event.responseJson = 'unavailable'; event.complete = true; }
+        }
+        return response;
+      };
+      return globalThis.fetch === originalFetch ? { available: false, reason: 'install-failed' } : { available: true };
+    }
+    const trace = globalThis[name];
+    if (!trace) return { available: false, reason: 'not-installed', events: [], dropped: 0 };
+    if (trace.mode !== mode) return { available: false, reason: 'mode-mismatch', events: [], dropped: 0 };
+    trace.enabled = false;
+    const pending = trace.events.map(event => event.pending).filter(Boolean);
+    let timer;
+    await Promise.race([Promise.allSettled(pending), new Promise(resolve => { timer = setTimeout(resolve, 100); })]);
+    clearTimeout(timer);
+    globalThis.fetch = trace.originalFetch;
+    delete globalThis[name];
+    return { available: true, dropped: trace.dropped, events: trace.events.map(({ pending, ...event }) => event) };
+  }, { mode, phase, startedAt });
+  return result;
+}
+async function keyTrace(page, phase, startedAt) {
+  return page.evaluate(({ phase, startedAt }) => {
+    const name = '__tusSmokeManualKeyTrace';
+    if (phase === 'start') {
+      if (Object.hasOwn(window, name)) return { available: false, reason: 'already-installed' };
+      const coordinates = () => {
+        const match = (document.querySelector('#coordinates')?.textContent || '').match(/X ([0-9.-]+) · Z ([0-9.-]+)/);
+        return match ? { x: Number(match[1]), z: Number(match[2]) } : null;
+      };
+      const sample = () => ({
+        atMs: Date.now() - startedAt,
+        focused: document.hasFocus(),
+        visible: document.visibilityState === 'visible',
+        typing: ['INPUT', 'TEXTAREA'].includes(document.activeElement?.tagName) || Boolean(document.querySelector('#settings')?.open),
+        hud: coordinates(),
+      });
+      const hud = document.querySelector('#coordinates');
+      if (!hud) return { available: false, reason: 'hud-unavailable' };
+      const trace = { initial: sample(), events: [], dropped: 0, dHeld: false, hudMutationsDuringD: { count: 0, firstOffsets: [] } };
+      const observer = new MutationObserver(() => {
+        if (!trace.dHeld) return;
+        trace.hudMutationsDuringD.count++;
+        if (trace.hudMutationsDuringD.firstOffsets.length < 8) trace.hudMutationsDuringD.firstOffsets.push(Date.now() - startedAt);
+      });
+      observer.observe(hud, { childList: true, characterData: true, subtree: true });
+      const record = (type, event) => {
+        if (trace.events.length >= 24) { trace.dropped++; return; }
+        trace.events.push({ type, ...sample(), ...(event ? { code: 'KeyD', dKey: event.key.toLowerCase() === 'd', trusted: event.isTrusted, repeat: Boolean(event.repeat) } : {}) });
+      };
+      const handlers = {
+        keydown: event => { if (event.key.toLowerCase() === 'd') trace.dHeld = true; if (event.code === 'KeyD' && !event.repeat) record('keydown', event); },
+        keyup: event => { if (event.key.toLowerCase() === 'd') trace.dHeld = false; if (event.code === 'KeyD') record('keyup', event); },
+        focus: () => record('focus', null),
+        blur: () => { trace.dHeld = false; record('blur', null); },
+        visibility: () => { if (document.visibilityState !== 'visible') trace.dHeld = false; record('visibility', null); },
+      };
+      window.addEventListener('keydown', handlers.keydown, true);
+      window.addEventListener('keyup', handlers.keyup, true);
+      window.addEventListener('focus', handlers.focus, true);
+      window.addEventListener('blur', handlers.blur, true);
+      document.addEventListener('visibilitychange', handlers.visibility, true);
+      trace.remove = () => {
+        observer.disconnect();
+        window.removeEventListener('keydown', handlers.keydown, true);
+        window.removeEventListener('keyup', handlers.keyup, true);
+        window.removeEventListener('focus', handlers.focus, true);
+        window.removeEventListener('blur', handlers.blur, true);
+        document.removeEventListener('visibilitychange', handlers.visibility, true);
+      };
+      window[name] = trace;
+      return { available: true };
+    }
+    const trace = window[name];
+    if (!trace) return { available: false, reason: 'not-installed' };
+    trace.remove();
+    const result = { available: true, initial: trace.initial, events: trace.events, dropped: trace.dropped, hudMutationsDuringD: trace.hudMutationsDuringD };
+    delete window[name];
+    return result;
+  }, { phase, startedAt });
+}
+function movementStateSummary(snapshot) {
+  const position = snapshot?.players?.find(player => player.id === 'alice')?.position;
+  const cleanPosition = value => value && ['x', 'y', 'z'].every(axis => Number.isFinite(value[axis])) ? { x: value.x, y: value.y, z: value.z } : null;
+  return { revision: Number.isSafeInteger(snapshot?.revision) ? snapshot.revision : null, alice: cleanPosition(position) };
+}
+async function hudSnapshot(client) {
+  return client.page.evaluate(() => {
+    const match = (document.querySelector('#coordinates')?.textContent || '').match(/X ([0-9.-]+) · Z ([0-9.-]+)/);
+    const revision = Number((document.querySelector('#revision')?.textContent || '').split(' ')[1]);
+    const position = match ? { x: Number(match[1]), z: Number(match[2]) } : null;
+    return {
+      revision: Number.isSafeInteger(revision) ? revision : null,
+      position: position && Number.isFinite(position.x) && Number.isFinite(position.z) ? position : null,
+    };
+  });
+}
+async function connect(client, returningProfile = false) {
   const page = client.page;
+  await page.waitForFunction(() => {
+    const status = document.querySelector('#connection')?.textContent || '';
+    return status.includes('World connected') || status.includes('World offline');
+  });
   await page.locator('#settings-open').click();
+  const settingsDialogVisible = await page.locator('#settings[open]').isVisible();
+  if (returningProfile) {
+    const serverUrlRestored = await page.locator('#server-url').inputValue() === url;
+    console.log('TUS_RETURNING_PROFILE_SETTINGS ' + JSON.stringify({ settingsDialogVisible, serverUrlRestored }));
+    assert.equal(serverUrlRestored, true, 'returning profile restores the saved world URL');
+  }
+  assert.equal(settingsDialogVisible, true, 'Settings dialog is open before editing world settings');
   await page.locator('#server-url').fill(url);
   await page.locator('#token').fill(tokens[client.id]);
   await page.locator('#save-world').click();
@@ -65,13 +223,13 @@ async function connect(client) {
   await page.waitForFunction(() => document.querySelector('#connection').textContent.includes('World connected'));
   assert.equal(await page.locator('#role').textContent(), 'Role: builder');
 }
-async function launch(id) {
+async function launch(id, returningProfile = false) {
   const executable = process.env.TUS_SMOKE_EXECUTABLE;
   const app = await electron.launch({ ...(executable ? { executablePath: path.resolve(executable) } : {}), args: [...(executable ? [] : ['.']), '--no-sandbox', '--use-gl=angle', '--use-angle=swiftshader'], env: { ...process.env, TUS_DATA_DIR: path.join(dir, id) }, timeout: 30000 });
   const client = { id, app }; clients.push(client);
   client.page = await app.firstWindow();
   client.graphics = await observeGraphics(client.page, { label: id });
-  await connect(client);
+  await connect(client, returningProfile);
   return client;
 }
 async function select(client, object) { await selectObject(client.page, object); }
@@ -92,14 +250,62 @@ await withSmokeCleanup(async () => {
   await bob.page.waitForFunction(revision => Number(document.querySelector('#revision').textContent.split(' ')[1]) >= revision, agentMove.revision);
   const acceptedAgentPosition = await waitForState(snapshot => snapshot.players.find(player => player.id === 'alice')?.position.x === 12, 'the agent move to be visible in the shared state');
 
-  await alice.page.keyboard.down('d');
-  await alice.page.waitForTimeout(400);
-  await alice.page.keyboard.up('d');
-  const manualMove = await waitForState(snapshot => snapshot.players.find(player => player.id === 'alice')?.position.x > acceptedAgentPosition.players.find(player => player.id === 'alice').position.x, 'manual movement to continue from the agent position');
-  await bob.page.waitForFunction(revision => Number(document.querySelector('#revision').textContent.split(' ')[1]) >= revision, manualMove.revision);
-  const observedMove = (await state('bob')).players.find(player => player.id === 'alice');
+  const traceStartedAt = Date.now();
+  const traceSetupResults = await Promise.allSettled([
+    worldTrace(alice, 'alice-move', 'start', traceStartedAt),
+    worldTrace(bob, 'bob-state', 'start', traceStartedAt),
+    keyTrace(alice.page, 'start', traceStartedAt),
+  ]);
+  const traceValue = result => result.status === 'fulfilled' ? result.value : { available: false, reason: 'evaluation-error' };
+  const [aliceTraceSetup, bobTraceSetup, keyTraceSetup] = traceSetupResults.map(traceValue);
+  let manualMove, manualFailure, manualStage = 'server-position-wait', firstObservedServerMoveMsFromDDown = null;
+  try {
+    await alice.page.keyboard.down('d');
+    const dDownAt = Date.now();
+    try {
+      manualMove = await waitForState(snapshot => {
+        const observedX = snapshot.players.find(player => player.id === 'alice')?.position.x;
+        const baselineX = acceptedAgentPosition.players.find(player => player.id === 'alice').position.x;
+        if (observedX > baselineX) {
+          firstObservedServerMoveMsFromDDown = Math.max(0, Date.now() - dDownAt);
+          return true;
+        }
+        return false;
+      }, 'manual movement to continue from the agent position');
+    } finally {
+      await alice.page.keyboard.up('d');
+    }
+    manualStage = 'bob-revision-wait';
+    await bob.page.waitForFunction(revision => Number(document.querySelector('#revision').textContent.split(' ')[1]) >= revision, manualMove.revision);
+    manualStage = 'complete';
+  } catch (error) { manualFailure = error; }
+  let bobState, stateFailure;
+  try { bobState = await state('bob'); } catch (error) { stateFailure = error; }
+  const hudResults = await Promise.allSettled([hudSnapshot(alice), hudSnapshot(bob)]);
+  const [aliceTraceResult, bobTraceResult, keyTraceResult] = await Promise.allSettled([
+    worldTrace(alice, 'alice-move', 'stop', traceStartedAt),
+    worldTrace(bob, 'bob-state', 'stop', traceStartedAt),
+    keyTrace(alice.page, 'stop', traceStartedAt),
+  ]);
+  const hudValue = result => result.status === 'fulfilled' ? result.value : null;
+  const aliceTrace = traceValue(aliceTraceResult);
+  const bobTrace = traceValue(bobTraceResult);
+  const keys = traceValue(keyTraceResult);
+  console.log('TUS_SHARED_MANUAL_MOVE_TRACE ' + JSON.stringify({
+    baseline: { revision: agentMove.revision, alice: movementStateSummary(acceptedAgentPosition).alice },
+    traceSetup: { alice: aliceTraceSetup, bob: bobTraceSetup, key: keyTraceSetup },
+    key: keys,
+    aliceMovement: aliceTrace,
+    bobStatePolls: bobTrace,
+    hud: { alice: hudValue(hudResults[0]), bob: hudValue(hudResults[1]) },
+    server: { movementWait: movementStateSummary(manualMove), observedByBob: movementStateSummary(bobState) },
+    outcome: { stage: manualStage, movementObserved: Boolean(manualMove), firstObservedServerMoveMsFromDDown, bobStateObserved: Boolean(bobState) },
+  }));
+  if (manualFailure) throw manualFailure;
+  if (stateFailure) throw stateFailure;
+  const observedMove = bobState.players.find(player => player.id === 'alice');
   assert.ok(observedMove.position.x > 12, 'the second client sees Alice beyond the agent destination');
-  assert.ok(Number((await alice.page.locator('#coordinates').textContent()).match(/X ([\d.-]+)/)?.[1]) > 12, 'the local GUI displays movement continuing from the agent destination');
+  assert.ok(Number((await alice.page.locator('#coordinates').textContent()).match(/X ([0-9.-]+)/)?.[1]) > 12, 'the local GUI displays movement continuing from the agent destination');
   alice.graphics.phase('manual shared construction');
   await alice.page.locator('#build-x').fill('3');
   await alice.page.locator('#build-z').fill('4');
@@ -130,7 +336,7 @@ await withSmokeCleanup(async () => {
   assert.equal(restored.objects[0].id, built.id); assert.equal(restored.objects[0].size.x, 5);
   assert.deepEqual(restored.players.map(p => p.id).sort(), ['alice', 'bob']);
   await close(bob);
-  const returning = await launch('bob');
+  const returning = await launch('bob', true);
   await returning.page.waitForFunction(revision => Number(document.querySelector('#revision').textContent.split(' ')[1]) >= revision, restored.revision);
   await select(returning, restored.objects[0]);
   assert.equal(await returning.page.locator('#edit-size-x').inputValue(), '5');
