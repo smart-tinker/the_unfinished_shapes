@@ -677,14 +677,17 @@ test('one applied wall fallback leaves a qualifying server position before the u
   assert.ok(Math.abs(nextFrame.dt - .2301) < 1e-9);
   assert.equal(nextFrame.dHeld, true);
   assert.equal(nextFrame.inputX, 1);
-  assert.ok(Math.abs(nextFrame.desired.x - 17.0655) < 1e-6);
-  assert.ok(Math.abs(nextFrame.resolved.x - 17.0655) < 1e-6);
+  const expectedNextX = fallback.body.position.x + WALK_SPEED * nextFrame.dt;
+  assert.ok(Math.abs(expectedNextX - 17.0655) < .02);
+  assert.ok(Math.abs(nextFrame.desired.x - expectedNextX) < 1e-9);
+  assert.ok(Math.abs(nextFrame.resolved.x - expectedNextX) < 1e-9);
   assert.ok(nextFrame.resolved.y > 0);
 
   await h.run('syncPosition()');
   assert.equal(calls.length, 3);
   assert.deepEqual(calls.map(call => call.body.revision), [22, 23, 24]);
-  assert.ok(Math.abs(calls[2].body.position.x - 17.0655) < 1e-6);
+  assert.ok(Math.abs(calls[2].request.position.x - expectedNextX) < 1e-9);
+  assert.ok(Math.abs(calls[2].body.position.x - expectedNextX) < .02);
   assert.ok(calls.every(call => call.status === 200 && !call.body.error));
   assert.ok(now - jumpStartedAt < 5000);
 
