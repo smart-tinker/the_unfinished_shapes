@@ -42,7 +42,7 @@ function gateFunctions(window, attempt) {
     ),
     recordServerGate: sourceFunction(
       'function recordServerGate(response, outcome, clientApplied) {',
-      '\n    const observeHudGate',
+      '\n    const coordinates = document.querySelector(\'#coordinates\');',
       window,
       { ...globals, resolveJumpGateIfReady },
     ),
