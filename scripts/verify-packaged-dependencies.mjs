@@ -1,0 +1,119 @@
+import { existsSync, readFileSync } from 'node:fs';
+import path from 'node:path';
+import { extractFile, listPackage } from '@electron/asar';
+
+const pinned = { tar: '8.1.7', minimatch: '11.0.12' };
+const status = {
+  container: 'missing',
+  lock: 'unknown',
+  scan: 'unknown',
+  tar: 'unknown',
+  minimatch: 'unknown',
+  tar7: 'unknown',
+  esm: 'unknown',
+};
+const archivePath = process.argv[2] ? path.resolve(process.argv[2]) : '';
+const rootTarPath = 'node_modules/tar/package.json';
+let rootTarManifest;
+let tarRootSeen = false;
+let tar7Count = 0;
+
+const normalizeArchivePath = (entry) => path.posix.normalize(
+  String(entry).replace(/\\/g, '/').replace(/^\.\/+/, ''),
+);
+const readManifest = (archive, entry) => JSON.parse(
+  extractFile(archive, path.join(...entry.split('/'))).toString('utf8'),
+);
+
+if (archivePath && existsSync(archivePath)) {
+  status.container = 'present';
+  try {
+    const packageLock = JSON.parse(readFileSync(path.resolve('package-lock.json'), 'utf8'));
+    const lockedPackages = packageLock?.packages;
+    if (!lockedPackages || typeof lockedPackages !== 'object' || Array.isArray(lockedPackages)) {
+      status.lock = 'invalid';
+      throw new Error();
+    }
+    status.lock = 'valid';
+
+    const listed = listPackage(archivePath, { isPack: false });
+    if (!Array.isArray(listed) || listed.some((entry) => typeof entry !== 'string')) {
+      throw new Error();
+    }
+    const archiveFiles = new Set(listed.map(normalizeArchivePath));
+    status.scan = 'complete';
+
+    for (const name of ['tar', 'minimatch']) {
+      const rootPath = 'node_modules/' + name + '/package.json';
+      const manifestPaths = [...archiveFiles].filter((entry) =>
+        entry === rootPath || entry.endsWith('/node_modules/' + name + '/package.json'),
+      );
+      const rootSeen = manifestPaths.includes(rootPath);
+      status[name] = rootSeen ? 'match' : 'missing';
+
+      for (const entry of manifestPaths) {
+        const packagePath = entry.slice(0, -'/package.json'.length);
+        const lockedVersion = lockedPackages[packagePath]?.version;
+        const manifest = readManifest(archivePath, entry);
+        const actualVersion = manifest?.version;
+        const matchesLock = typeof lockedVersion === 'string' && actualVersion === lockedVersion;
+        const matchesPin = name === 'minimatch'
+          ? actualVersion === pinned.minimatch
+          : entry !== rootPath || actualVersion === pinned.tar;
+
+        if (manifest?.name !== name || typeof actualVersion !== 'string' || !matchesLock || !matchesPin) {
+          status[name] = 'mismatch';
+        }
+        if (name === 'tar') {
+          if (entry === rootTarPath) {
+            rootTarManifest = manifest;
+            tarRootSeen = true;
+          }
+          if (typeof actualVersion === 'string' && actualVersion.startsWith('7.')) tar7Count++;
+        }
+      }
+    }
+
+    status.tar7 = tarRootSeen ? (tar7Count === 0 ? 'zero' : 'nonzero') : 'unknown';
+
+    const esmEntry = rootTarManifest?.exports?.['.']?.import?.default;
+    if (typeof esmEntry === 'string' && esmEntry.startsWith('./') && !esmEntry.includes('\\')) {
+      const relativeEntry = path.posix.normalize(esmEntry.slice(2));
+      if (relativeEntry !== '.' && relativeEntry !== '..'
+          && !relativeEntry.startsWith('../') && !path.posix.isAbsolute(relativeEntry)) {
+        try {
+          extractFile(archivePath, path.join(...('node_modules/tar/' + relativeEntry).split('/')));
+          status.esm = 'present';
+        } catch {
+          status.esm = 'missing';
+        }
+      } else {
+        status.esm = 'missing';
+      }
+    } else {
+      status.esm = 'missing';
+    }
+  } catch {
+    if (status.lock === 'unknown') status.lock = 'invalid';
+    status.scan = 'unknown';
+  }
+}
+
+const passed = status.container === 'present'
+  && status.lock === 'valid'
+  && status.scan === 'complete'
+  && status.tar === 'match'
+  && status.minimatch === 'match'
+  && status.tar7 === 'zero'
+  && status.esm === 'present';
+console.log([
+  'TUS_PACKAGED_DEPENDENCIES',
+  'container=' + status.container,
+  'lock=' + status.lock,
+  'scan=' + status.scan,
+  'tar=' + status.tar,
+  'minimatch=' + status.minimatch,
+  'tar7=' + status.tar7,
+  'esm=' + status.esm,
+].join(' '));
+if (!passed) process.exitCode = 1;
