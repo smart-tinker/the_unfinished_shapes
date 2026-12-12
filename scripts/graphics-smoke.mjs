@@ -1,5 +1,19 @@
 import assert from 'node:assert/strict';
 
+const bestEffortPageEvaluateTimeoutMs = 250;
+
+export async function bestEffortPageEvaluate(page, pageFunction, arg) {
+  let timer;
+  try {
+    return await Promise.race([
+      Promise.resolve().then(() => page.evaluate(pageFunction, arg)).catch(() => null),
+      new Promise(resolve => { timer = setTimeout(() => resolve(null), bestEffortPageEvaluateTimeoutMs); }),
+    ]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 export function waitForExit(child, timeoutMs = 30000) {
   return new Promise((resolve, reject) => {
     if (child.exitCode !== null || child.signalCode) return resolve();
