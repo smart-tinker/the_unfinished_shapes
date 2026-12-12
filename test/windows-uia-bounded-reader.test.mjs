@@ -9,6 +9,7 @@ import { safeUiTimingLine } from '../scripts/quit-prompt-acceptance.mjs';
 const run = promisify(execFile);
 const readerTest = fileURLToPath(new URL('./windows-uia-bounded-reader.ps1', import.meta.url));
 const productionPayloadReaderTest = fileURLToPath(new URL('./windows-uia-production-payload.ps1', import.meta.url));
+const phaseReceiptTest = fileURLToPath(new URL('./windows-uia-phase-receipts.ps1', import.meta.url));
 
 function filterAllowlistedOutput(output, allowedLines) {
   return output.split(/\r?\n/).filter((line) => allowedLines.has(line)).join('\n');
@@ -109,6 +110,19 @@ test('safe UI timing output retains only bounded phase labels and durations', ()
     'TUS_UIA_TIMING: payload-split-json-ms=7400,utf16-base64-ms=300');
   assert.equal(safeUiTimingLine('TUS_UIA_TIMING: payload-split-json-ms=999999,utf16-base64-ms=0'),
     'TUS_UIA_TIMING: payload-split-json-ms=999999,utf16-base64-ms=0');
+  const phaseReceipts = 'TUS_UIA_TIMING: child-phase-receipts-ms=json=0,addtype=6500,fromhandle=unknown,scan=1';
+  const unknownReceipts = 'TUS_UIA_TIMING: child-phase-receipts-ms=json=unknown,addtype=unknown,fromhandle=unknown,scan=6500';
+  assert.equal(safeUiTimingLine(phaseReceipts), phaseReceipts);
+  assert.equal(safeUiTimingLine(unknownReceipts), unknownReceipts);
+  for (const line of [
+    'TUS_UIA_TIMING: child-phase-receipts-ms=json=6501,addtype=0,fromhandle=0,scan=0',
+    'TUS_UIA_TIMING: child-phase-receipts-ms=json=65000,addtype=0,fromhandle=0,scan=0',
+    'TUS_UIA_TIMING: child-phase-receipts-ms=json=-1,addtype=0,fromhandle=0,scan=0',
+    'TUS_UIA_TIMING: child-phase-receipts-ms=json=00,addtype=0,fromhandle=0,scan=0',
+    'TUS_UIA_TIMING: child-phase-receipts-ms=json=1,addtype=0,fromhandle=0,scan=0 C:\\private',
+  ]) assert.equal(safeUiTimingLine(line), null);
+  assert.equal(safeDiagnosticOutput(phaseReceipts + '\n' + phaseReceipts + ' C:\\private'), phaseReceipts,
+    'the phase receipt sanitizer drops a raw path suffix');
   for (const line of [
     'TUS_UIA_TIMING: payload-split-json-ms=1000000,utf16-base64-ms=0',
     'TUS_UIA_TIMING: payload-split-json-ms=12',
@@ -197,6 +211,8 @@ test('bounded UIA child preserves only a complete safe phase after kill and reap
     'the production reader retains a bounded indexed phase token from the reaped child');
   assert.doesNotMatch(safeOutput, /^TUS_UIA_TIMING: fromhandle-ms=/m,
     'an unfinished FromHandle call has no measured duration');
+  assert.match(safeOutput, /^TUS_UIA_TIMING: child-phase-receipts-ms=json=unknown,addtype=unknown,fromhandle=unknown,scan=unknown$/m,
+    'missing or unfinished phase pairs normalize to unknown');
   assert.match(safeOutput, /^TUS_UIA_DIAG: diagnostic-enabled$/m,
     'test override enables safe diagnostic markers');
   assert.match(safeOutput, /^TUS_UIA_DIAG: owner-window-wm-null=unknown$/m,
@@ -294,6 +310,32 @@ test('the captured prompt HWND probe observes blocked and recovered windows with
     'the owner remains responsive during both prompt samples');
   assert.equal(/Codex activity may continue|0x[0-9a-f]{5,}|[A-Z]:\\/i.test(stdout), false,
     'the test never prints the prompt title, HWND, or path');
+});
+
+test('UIA reader capture reports bounded receipts for existing child phases', { skip: process.platform !== 'win32' }, async () => {
+  let stdout = '';
+  let stderr = '';
+  let processFailed = false;
+  try {
+    ({ stdout, stderr } = await run('powershell.exe', [
+      '-NoLogo', '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass',
+      '-File', phaseReceiptTest,
+    ], { timeout: 15000, windowsHide: true }));
+  } catch (error) {
+    processFailed = true;
+    stdout = String(error?.stdout ?? '');
+    stderr = String(error?.stderr ?? '');
+  }
+  const safeOutput = safeDiagnosticOutput(stdout);
+  console.log(safeOutput || 'TUS_UIA_TEST: phase-receipts=unknown');
+  assert.equal(processFailed, false, 'the controlled marker sequence keeps the reader outcome');
+  const timingLines = safeOutput.split(/\r?\n/).filter(line => line.startsWith('TUS_UIA_TIMING: child-phase-receipts-ms='));
+  assert.equal(timingLines.length, 1, 'one bounded phase receipt line is captured');
+  const number = '(?:0|[1-9]\\d{0,2}|[1-5]\\d{3}|6[0-4]\\d{2}|6500)';
+  const numericLine = new RegExp(`^TUS_UIA_TIMING: child-phase-receipts-ms=json=${number},addtype=${number},fromhandle=${number},scan=${number}$`);
+  assert.match(timingLines[0], numericLine, 'all completed marker pairs have bounded numeric receipt intervals');
+  assert.equal(/UNAPPROVED|[A-Z]:\\\\/i.test(stdout + stderr), false,
+    'the controlled capture contains no private data');
 });
 
 test('UIA phase matcher rejects unapproved child phases', () => {

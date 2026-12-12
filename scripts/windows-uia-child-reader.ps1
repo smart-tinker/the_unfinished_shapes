@@ -164,6 +164,7 @@ try {
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
+using System.Globalization;
 using System.Text.RegularExpressions;
 using System.Threading;
 public delegate string TusExpectedWindowProbe(int expectedProcessId, string expectedOwnerHandle, uint timeoutMilliseconds);
@@ -173,6 +174,12 @@ public sealed class TusUiaOutputCapture
     private static readonly Regex TokenMatcher = new Regex(@"^TUS_UIA_CHILD: (phase-(?:child-start|payload-read-(?:start|done)|payload-parse-(?:start|done)|payload-decode-(?:start|done)|payload-json-(?:start|done)|addtype-(?:types|client)-(?:start|done)|fromhandle-(?:start|done)|first-child-(?:start|done)|scan-complete|child-name-(?:start|done)(?:-(?:[0-9]|[1-5][0-9]|6[0-3]))?|next-sibling-(?:start|done)(?:-(?:[0-9]|[1-5][0-9]|6[0-3]))?)|matched-[01]|mismatch)$", RegexOptions.CultureInvariant);
     public readonly List<string> Tokens = new List<string>();
     private Stopwatch fromHandleWatch;
+    private readonly Stopwatch phaseReceiptWatch = Stopwatch.StartNew();
+    private readonly object phaseReceiptLock = new object();
+    private long jsonReceiptStart = -1, jsonReceiptMilliseconds = -1;
+    private long addTypeReceiptStart = -1, addTypeReceiptMilliseconds = -1;
+    private long fromHandleReceiptStart = -1, fromHandleReceiptMilliseconds = -1;
+    private long scanReceiptStart = -1, scanReceiptMilliseconds = -1;
     private readonly int expectedProcessId;
     private readonly string expectedOwnerHandle;
     private readonly TusExpectedWindowProbe ownerWindowProbe;
@@ -211,6 +218,55 @@ public sealed class TusUiaOutputCapture
     public long FromHandleMilliseconds
     {
         get { return fromHandleWatch == null || fromHandleWatch.IsRunning ? -1 : fromHandleWatch.ElapsedMilliseconds; }
+    }
+    public string PhaseReceiptTimings
+    {
+        get
+        {
+            lock (phaseReceiptLock)
+            {
+                return "json=" + FormatPhaseReceipt(jsonReceiptMilliseconds) +
+                    ",addtype=" + FormatPhaseReceipt(addTypeReceiptMilliseconds) +
+                    ",fromhandle=" + FormatPhaseReceipt(fromHandleReceiptMilliseconds) +
+                    ",scan=" + FormatPhaseReceipt(scanReceiptMilliseconds);
+            }
+        }
+    }
+    private static string FormatPhaseReceipt(long value)
+    {
+        return value >= 0 && value <= 6500 ? value.ToString(CultureInfo.InvariantCulture) : "unknown";
+    }
+    private static void RecordPhaseReceipt(ref long start, ref long duration, bool isStart, long received)
+    {
+        if (isStart)
+        {
+            if (start != -1 || duration != -1) { start = -2; duration = -2; }
+            else start = received;
+            return;
+        }
+        if (start < 0 || duration != -1) { start = -2; duration = -2; return; }
+        long elapsed = received - start;
+        start = -2;
+        duration = elapsed >= 0 && elapsed <= 6500 ? elapsed : -2;
+    }
+    private void ObservePhaseReceipt(string value)
+    {
+        if (value != "phase-payload-json-start" && value != "phase-payload-json-done" &&
+            value != "phase-addtype-types-start" && value != "phase-addtype-client-done" &&
+            value != "phase-fromhandle-start" && value != "phase-fromhandle-done" &&
+            value != "phase-first-child-start" && value != "phase-scan-complete") return;
+        long received = phaseReceiptWatch.ElapsedMilliseconds;
+        lock (phaseReceiptLock)
+        {
+            if (value == "phase-payload-json-start") RecordPhaseReceipt(ref jsonReceiptStart, ref jsonReceiptMilliseconds, true, received);
+            else if (value == "phase-payload-json-done") RecordPhaseReceipt(ref jsonReceiptStart, ref jsonReceiptMilliseconds, false, received);
+            else if (value == "phase-addtype-types-start") RecordPhaseReceipt(ref addTypeReceiptStart, ref addTypeReceiptMilliseconds, true, received);
+            else if (value == "phase-addtype-client-done") RecordPhaseReceipt(ref addTypeReceiptStart, ref addTypeReceiptMilliseconds, false, received);
+            else if (value == "phase-fromhandle-start") RecordPhaseReceipt(ref fromHandleReceiptStart, ref fromHandleReceiptMilliseconds, true, received);
+            else if (value == "phase-fromhandle-done") RecordPhaseReceipt(ref fromHandleReceiptStart, ref fromHandleReceiptMilliseconds, false, received);
+            else if (value == "phase-first-child-start") RecordPhaseReceipt(ref scanReceiptStart, ref scanReceiptMilliseconds, true, received);
+            else if (value == "phase-scan-complete") RecordPhaseReceipt(ref scanReceiptStart, ref scanReceiptMilliseconds, false, received);
+        }
     }
     public readonly ManualResetEvent OutputReadComplete = new ManualResetEvent(false);
     public readonly DataReceivedEventHandler Handler;
@@ -279,6 +335,7 @@ public sealed class TusUiaOutputCapture
         {
             string value = token.Groups[1].Value;
             Tokens.Add(value);
+            ObservePhaseReceipt(value);
             if (value == "phase-fromhandle-start")
             {
                 fromHandleWatch = Stopwatch.StartNew();
@@ -541,5 +598,9 @@ public sealed class TusUiaOutputCapture
       if ($outputCapture.OutputReadComplete.WaitOne(0)) { $outputCapture.OutputReadComplete.Dispose() }
     } catch {}
     $process.Dispose()
+    try {
+      [Console]::Out.WriteLine('TUS_UIA_TIMING: child-phase-receipts-ms=' + $outputCapture.PhaseReceiptTimings)
+      [Console]::Out.Flush()
+    } catch {}
   }
 }
