@@ -48,6 +48,17 @@ test('a newer server position for the same player is adopted and the next manual
   assert.deepEqual(sent[0][2], { type: 'move', position: { x: 12.25, y: 0, z: 0 }, jump: false });
 });
 
+
+test('a structured move refusal does not apply a server position', async () => {
+  const h = syncHarness();
+  Object.assign(h.context, { meId: 'alice', playerPosition: { x: 1, y: 0, z: 0 }, latestStateRevision: 1 });
+  h.context.request = async () => ({ commandRefused: true, error: 'version_conflict', message: 'The position changed.' });
+  await h.run('syncPosition()');
+  assert.deepEqual(JSON.parse(h.run('JSON.stringify(playerPosition)')), { x: 1, y: 0, z: 0 });
+  assert.equal(h.run('latestStateRevision'), 1);
+  assert.equal(h.run('moveRunning'), false);
+});
+
 test('a delayed older world snapshot cannot undo a newer accepted position', () => {
   const h = syncHarness();
   h.context.initial = state(1, 0);
@@ -63,9 +74,14 @@ test('a poll that began before new local input does not overwrite that input', a
   const h = syncHarness();
   h.context.initial = state(1, 0);
   h.run('renderWorld(initial)');
-  let resolveState;
-  h.context.request = () => new Promise(resolve => { resolveState = resolve; });
+  let resolveState, signalRequestStart;
+  const requestStarted = new Promise(resolve => { signalRequestStart = resolve; });
+  h.context.request = () => {
+    signalRequestStart();
+    return new Promise(resolve => { resolveState = resolve; });
+  };
   const pending = h.run('poll()');
+  await requestStarted;
   h.run('playerPosition.x = 2; localMovementVersion++');
   resolveState(state(2, 1));
   await pending;

@@ -445,7 +445,15 @@ app.whenReady().then(async()=>{
   handle('world:request', async({serverUrl:url,token,method='GET',path:route,body})=>{
     if(!['/state','/command'].includes(route)|| !['GET','POST'].includes(method)) throw new Error('Unsupported world request');
     const response=await fetch(serverUrl(url)+route,{method,headers:{Authorization:`Bearer ${token}`,'Content-Type':'application/json'},body:method==='POST'?JSON.stringify(body):undefined,signal:AbortSignal.timeout(5000),redirect:'error'});
-    const result=await response.json(); if(!response.ok) throw new Error(result.message||result.error||`HTTP ${response.status}`); return result;
+    const result=await response.json();
+    if (!response.ok) {
+      if (route === '/command' && typeof result?.error === 'string') return {
+        commandRefused: true, error: result.error,
+        message: typeof result.message === 'string' ? result.message : result.error,
+      };
+      throw new Error(result.message||result.error||('HTTP '+response.status));
+    }
+    return result;
   });
   handle('codex:disconnect',async()=>{
     gameToolSession?.clear();gameToolSession=null;

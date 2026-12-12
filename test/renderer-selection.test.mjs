@@ -71,7 +71,7 @@ function removalHarness() {
  const oldState=makeState(40,oldObjects),latestState=makeState(41,oldObjects.slice(1));
  const timeline=[],confirmations=[],connectionClasses=new Set();
  Object.assign(h.context,{
-  bridge:{},pollRunning:false,pollPromise:null,pendingWorldCommand:null,settingsGeneration:0,localMovementVersion:0,latestStateRevision:0,
+  bridge:{},pollRunning:false,pollPromise:null,pendingWorldCommand:null,pollRequestSequence:0,settingsGeneration:0,localMovementVersion:0,latestStateRevision:0,
   renderedWorld:{generation:-1,revision:-1},meId:null,role:null,worldState:null,worldRevision:0,objectSnapshot:null,
   playerPosition:{x:0,y:1,z:0},playerVelocityY:0,lastPosition:'',moveRunning:false,
   objectData:new Map(),meshes:new Map(),beaconLabels:new Map(),lampLights:new Map(),otherPlayers:new Map(),
@@ -139,33 +139,88 @@ test('remove confirms only after a serialized poll renders the POST revision',as
  assert.equal(h.element('edit-interaction-fields').disabled,true);assert.equal(h.element('remove').disabled,true);
 });
 
-test('accepted remove stays pending after failed readback and blocks duplicate POST',async()=>{
- const {h,confirmations}=removalHarness();let reads=0,posts=0;
+test('accepted remove stays pending after one failed readback until a regular poll confirms it',async()=>{
+ const f=removalHarness(),{h,confirmations}=f;let reads=0,posts=0;
  h.context.request=async(path,method='GET')=>{
-  if(path==='/state'){reads++;throw new Error('offline');}
+  if(path==='/state'){reads++;if(reads===1)throw new Error('offline');return f.latestState;}
   assert.equal(path,'/command');assert.equal(method,'POST');posts++;return {revision:41};
  };
  await h.element('remove').listeners.click();
- assert.equal(reads,2);assert.equal(posts,1);
+ assert.equal(reads,1,'a failed own readback does not trigger another immediate GET');
+ assert.equal(posts,1);
  assert.equal(h.context.pendingWorldCommand?.revision,41);
  assert.ok(confirmations.some(event=>!event.isError&&event.message==='The server accepted removal, but the displayed world has not confirmed it. No retry was sent.'));
- assert.equal(confirmations.some(event=>event.message==='Shape removed.'),false);
+ await h.run('poll()');
+ assert.equal(reads,2);
+ assert.equal(h.context.pendingWorldCommand,null);
+ assert.equal(h.run('selectedId'),null);
  await h.element('remove').listeners.click();
- assert.equal(posts,1,'a second user action cannot repeat the accepted POST while readback is pending');
- assert.ok(confirmations.some(event=>!event.isError&&event.message==='A previous world action is still awaiting confirmation. No new request was sent.'));
+ assert.equal(posts,1,'the fresh snapshot removes the stale selection before another POST');
 });
 
-test('lost remove POST remains unknown and is never retried automatically',async()=>{
- const {h,confirmations}=removalHarness();let reads=0,posts=0;
+test('lost remove response stays unknown until fresh state and requires another user action',async()=>{
+ const f=removalHarness(),{h,confirmations}=f;let reads=0,posts=0;
  h.context.request=async(path,method='GET')=>{
-  if(path==='/state'){reads++;throw new Error('unexpected state read');}
-  assert.equal(path,'/command');assert.equal(method,'POST');posts++;throw new Error('connection lost');
+  if(path==='/state'){reads++;return reads===1?f.oldState:f.latestState;}
+  assert.equal(path,'/command');assert.equal(method,'POST');posts++;
+  if(posts===1)throw new Error('private transport detail');
+  return {revision:41};
  };
  await h.element('remove').listeners.click();
  assert.equal(posts,1);assert.equal(reads,0);
  assert.ok(confirmations.some(event=>event.isError&&/outcome is unknown.*No retry was sent/.test(event.message)));
+ assert.doesNotMatch(confirmations.map(event=>event.message).join('\n'),/private transport detail/);
  await h.element('remove').listeners.click();
- assert.equal(posts,1,'a later click is blocked instead of retrying an unknown POST');
+ assert.equal(posts,1,'a second click before a fresh snapshot is blocked');
+ await h.run('poll()');
+ assert.equal(reads,1);assert.equal(h.context.pendingWorldCommand,null);
+ assert.equal(h.run('selectedId'),'one','the fresh state still permits a deliberate new action');
+ await h.element('remove').listeners.click();
+ assert.equal(posts,2,'the second POST follows a fresh state and new click');
+ assert.equal(reads,2);assert.equal(h.run('selectedId'),null);
+ await h.element('remove').listeners.click();
+ assert.equal(posts,2,'the removed stale selection cannot generate another POST');
+});
+
+test('structured command refusal preserves its message and recovers only after fresh state',async()=>{
+ const f=removalHarness(),{h,confirmations}=f;let reads=0,posts=0;
+ h.context.request=async(path,method='GET')=>{
+  if(path==='/state'){reads++;return reads===1?f.oldState:f.latestState;}
+  assert.equal(path,'/command');assert.equal(method,'POST');posts++;
+  if(posts===1)return {commandRefused:true,error:'version_conflict',message:'The shape version changed.'};
+  return {revision:41};
+ };
+ await h.element('remove').listeners.click();
+ assert.equal(posts,1);assert.equal(reads,0);
+ assert.equal(h.context.pendingWorldCommand?.refreshAfter,0);
+ assert.ok(confirmations.some(event=>event.isError&&event.message==='The shape version changed.'));
+ await h.element('remove').listeners.click();
+ assert.equal(posts,1,'the refusal is not automatically repeated');
+ await h.run('poll()');
+ assert.equal(reads,1);assert.equal(h.context.pendingWorldCommand,null);
+ await h.element('remove').listeners.click();
+ assert.equal(posts,2,'retry requires fresh state and a new click');
+ assert.equal(reads,2);assert.equal(h.run('selectedId'),null);
+});
+
+test('a successful response without a revision unlocks only after a regular fresh poll',async()=>{
+ const f=removalHarness(),{h,confirmations}=f;let reads=0,posts=0;
+ h.context.request=async(path,method='GET')=>{
+  if(path==='/state'){reads++;return reads===1?f.oldState:f.latestState;}
+  assert.equal(path,'/command');assert.equal(method,'POST');posts++;
+  return posts===1?{revision:null}:{revision:41};
+ };
+ await h.element('remove').listeners.click();
+ assert.equal(posts,1);assert.equal(reads,0);
+ assert.equal(h.context.pendingWorldCommand?.revision,null);
+ assert.ok(confirmations.some(event=>event.message==='The server accepted removal, but the displayed world has not confirmed it. No retry was sent.'));
+ await h.element('remove').listeners.click();
+ assert.equal(posts,1,'an unversioned response is not retried before state refresh');
+ await h.run('poll()');
+ assert.equal(reads,1);assert.equal(h.context.pendingWorldCommand,null);
+ await h.element('remove').listeners.click();
+ assert.equal(posts,2,'a new user action after fresh state can make a new request');
+ assert.equal(reads,2);assert.equal(h.run('selectedId'),null);
 });
 
 test('a command response from an old settings generation cannot confirm the new world',async()=>{
