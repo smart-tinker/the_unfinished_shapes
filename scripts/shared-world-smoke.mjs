@@ -5,7 +5,7 @@ import { spawn } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import path from 'node:path';
 import os from 'node:os';
-import { observeGraphics, closeSmokeApp, withSmokeCleanup } from './graphics-smoke.mjs';
+import { observeGraphics, closeSmokeApp, withSmokeCleanup, bestEffortPageEvaluate } from './graphics-smoke.mjs';
 
 import { stopServerProcess } from './server-smoke-process.mjs';
 import { selectObject } from './ui-acceptance.mjs';
@@ -601,7 +601,43 @@ await withSmokeCleanup(async () => {
     aliceY: Number.isFinite(bobAliceY) ? bobAliceY : null,
   }));
   assert.equal(bobAliceY, 2, 'the second client observes the accepted height');
-  await alice.page.waitForFunction(() => document.querySelector('#coordinates').textContent.includes('Y 2.0'), undefined, { timeout: 5000 });
+  const reportLateHudSnapshot = async gate => {
+    try {
+      const hud = await bestEffortPageEvaluate(alice.page, () => {
+        const coordinates = /^X (-?\d+(?:\.\d+)?) · Y (-?\d+(?:\.\d+)?) · Z (-?\d+(?:\.\d+)?)$/.exec(document.querySelector('#coordinates')?.textContent || '');
+        const revision = /^REV (\d+)$/.exec(document.querySelector('#revision')?.textContent || '');
+        return { at: Date.now(), y: coordinates ? Number(coordinates[2]) : null,
+          uiRevision: revision && Number.isSafeInteger(Number(revision[1])) ? Number(revision[1]) : null };
+      });
+      let server = null;
+      try { server = await jumpTraceState('alice'); } catch {}
+      const hudObserved = Boolean(hud && Number.isSafeInteger(hud.at) && Number.isFinite(hud.y) && Number.isSafeInteger(hud.uiRevision));
+      const serverObserved = server?.valid === true;
+      console.log('TUS_LATE_HUD_SNAPSHOT ' + JSON.stringify({
+        gate,
+        hudStatus: hudObserved ? 'observed' : 'UNKNOWN',
+        hudAt: hudObserved ? hud.at : null,
+        domY: hudObserved ? hud.y : null,
+        uiRevision: hudObserved ? hud.uiRevision : null,
+        serverStatus: serverObserved ? 'observed' : 'UNKNOWN',
+        serverAt: serverObserved ? server.at : null,
+        serverY: serverObserved ? server.position.y : null,
+        serverRevision: serverObserved ? server.revision : null,
+      }));
+    } catch {
+      try {
+        console.log('TUS_LATE_HUD_SNAPSHOT ' + JSON.stringify({ gate, hudStatus: 'UNKNOWN', hudAt: null, domY: null, uiRevision: null,
+          serverStatus: 'UNKNOWN', serverAt: null, serverY: null, serverRevision: null }));
+      } catch {}
+    }
+  };
+  try {
+    await alice.page.waitForFunction(() => document.querySelector('#coordinates').textContent.includes('Y 2.0'), undefined, { timeout: 5000 });
+  } catch (error) {
+    await reportLateHudSnapshot('failed');
+    throw error;
+  }
+  await reportLateHudSnapshot('passed');
   // Drag stays local until Apply; the second client must never see the preview.
   await focus(alice);
   await alice.page.keyboard.down('a');
