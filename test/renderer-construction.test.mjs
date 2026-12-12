@@ -124,15 +124,16 @@ test('a lost build response can still persist after local Cancel without false c
  await h.element('build-apply').listeners.click();
  assert.equal(posts.length,1,'the same attempted preview cannot be retried');
  h.element('build-cancel').listeners.click();
+ assert.equal(posts.length,1,'Cancel does not retry the held build');
  assert.equal(h.context.buildPreview,null,'Cancel clears only the local preview');
- assert.match(messages.at(-1).message,/result is unknown.*may have reached the shared world/i);
- assert.match(messages.at(-1).message,/Check the world before submitting another build/);
+ assert.equal(messages.at(-1).message,'Only the local preview was cleared. The build may have been saved. Check the shared world before trying again.');
  assert.equal(messages.at(-1).error,true);
  const beforeRelease=await readState();
  assert.equal(beforeRelease.revision,0);assert.equal(beforeRelease.objects.length,0);
  assert.equal(posts[0].body.type,'build');
  await transport.release();
  assert.equal(released,1);
+ assert.equal(posts.length,1,'releasing the held command does not create a second renderer POST');
  const afterRelease=await readState();
  assert.equal(afterRelease.revision,1);assert.equal(afterRelease.objects.length,1);
  assert.equal(afterRelease.objects[0].type,'stairs');assert.equal(afterRelease.objects[0].ownerId,'alice');

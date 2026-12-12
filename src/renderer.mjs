@@ -1135,7 +1135,7 @@ $('build-cancel').addEventListener('click', () => {
   const attempted = buildPreview?.attempted === true;
   clearBuildPreview();
   feedback(attempted
-    ? 'Apply was attempted but its result is unknown; it may have reached the shared world. Check the world before submitting another build.'
+    ? 'Only the local preview was cleared. The build may have been saved. Check the shared world before trying again.'
     : 'Build preview cancelled; the shared world was not changed.', attempted);
 });
 async function removeSelectedShape() {
