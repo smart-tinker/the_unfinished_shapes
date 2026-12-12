@@ -13,6 +13,7 @@ import { createWorldServer } from '../src/server.mjs';
 import { createGameToolSession } from '../src/game-tools.mjs';
 import { createCpuEvidence } from './cpu-evidence.mjs';
 import { createModelDiagnostics } from './model-diagnostics.mjs';
+import { snapshotModelTurn } from './model-turn-snapshot.mjs';
 
 const codexPath=process.env.TUS_TEST_CODEX;
 const model='qwen3-local-cpu';
@@ -57,7 +58,8 @@ const cpuEvidence=createCpuEvidence();
 const diagnostics=createModelDiagnostics();
 let proxy,stage='initializing';
 const events=[];const started=Date.now();let failure;
-let assistantText='',turnStatus='not_started',goalAcceptance=null,goalUpdates=[],goalCleared=false,historyEvents=[],turnStartedCount=0,goalResumeAcceptance=null;
+let turnStatus='not_started',goalUpdates=[],goalCleared=false,historyEvents=[],turnStartedCount=0;
+let firstTurnSnapshot=null,afterPauseSnapshot=null,followupTurnInterrupted=false;
 try {
  modelProcess=spawn(llamaPath,['--model',modelPath,'--alias',model,'--host','127.0.0.1','--port','11445','--n-gpu-layers','0','--ctx-size','16384','--threads','4','--parallel','1','--jinja','--reasoning-budget','0','--temp','0','--seed','42','--log-verbosity','4','--log-colors','off'],{stdio:['ignore','pipe','pipe']});
  let modelExit;
@@ -121,7 +123,7 @@ try {
   else if(event.type==='notification' && event.method==='turn/started') {turnStartedCount++;turnStatus=event.params?.turn?.status ?? 'inProgress';stage='turn_started';}
   else if(event.type==='notification' && event.method==='item/completed' && event.params?.item?.type==='agentMessage') {
    // Only synthetic test assistant output, never reasoning or arbitrary tool output.
-   assistantText=String(event.params.item.text ?? '').replaceAll(token,'[redacted]').slice(0,4000);
+   // Model response text is intentionally omitted from CI reports.
   } else if(event.type==='notification' && event.method==='turn/completed') {
    turnStatus=event.params?.turn?.status ?? 'unknown';
    if(event.params?.turn?.status==='failed') rejectDone(new Error(`Model turn failed: ${JSON.stringify(event.params.turn.error)}`));else resolveDone();
@@ -145,11 +147,16 @@ try {
  await done;
  stage='turn_completed';
  assert.equal(turnStatus,'completed');
+ firstTurnSnapshot=snapshotModelTurn({events,turnStatus,turnStartedCount});
  assert.ok(goalUpdates.some(update=>update.threadId===initialControls.threadId&&update.status==='active'),'native Goal updates must be emitted for the active thread');
  await bridge.pauseGoal();
  const followupTurnId=bridge.turnId;
- if(followupTurnId)await interruptAndWaitForTurn(bridge,followupTurnId);
+ if(followupTurnId) {
+  followupTurnInterrupted=true;
+  await interruptAndWaitForTurn(bridge,followupTurnId);
+ }
  const pausedState=await bridge.readControlState();
+ afterPauseSnapshot=snapshotModelTurn({events,turnStatus,turnStartedCount,followupTurnInterrupted});
  assert.equal(pausedState.goal.status,'paused');
  assert.equal(pausedState.thread.status.type,'idle','pause plus stopping the current turn must leave the conversation idle');
  assert.equal(bridge.turnId,null,'no native turn may remain active before clearing the Goal');
@@ -167,7 +174,6 @@ try {
  assert.equal(restoredHistory?.threadId,threadId);
  assert.equal(restoredHistory?.available,true,'saved native conversation history must be restored');
  assert.ok(restoredHistory.messages.length>0,'resumed history must contain prior conversation messages');
- goalResumeAcceptance={threadId,goalStatus:resumedState.goal.status,threadStatus:resumedState.thread.status.type,historyMessages:restoredHistory.messages.length,turnStartedCount};
  await bridge.clearGoal();
  assert.equal((await bridge.readControlState()).goal,null);
  assert.equal(bridge.turnId,null,'native Goal acceptance must not leave an active follow-up turn after pause and clear');
@@ -175,7 +181,6 @@ try {
  assert.ok(goalUpdates.some(update=>update.status==='paused'),'pausing the Goal must emit its native status update');
  assert.equal(goalCleared,true,'clearing the Goal must emit the native cleared notification');
  stage='native_goal_lifecycle_verified';
- goalAcceptance={supported:true,lifecycle:['created_active','native_turn_completed','paused',...(followupTurnId?['followup_turn_interrupted']:[]),'cleared'],modelTurnStarted:true,followupTurnInterrupted:Boolean(followupTurnId),finalTurnStatus:turnStatus,goalUpdates,runtime:initialControls.runtime};
  const previewRecord=events.find(event=>event.name==='world_preview'&&event.success);
  assert.ok(previewRecord,'The real model must produce a complete preview.');
  const beforeApply=await (await fetch(connection.url+'/state',{headers:{Authorization:'Bearer '+token},signal:AbortSignal.timeout(5000)})).json();
@@ -205,7 +210,7 @@ try {
  catch(error){if(error.code!=='ENOENT')throw error;}
  assert.ok(savedWorld,'No world state was persisted: the model did not perform a successful game action.');
  const state=JSON.parse(savedWorld);
- const acceptance=assertBuildAcceptance({events,state,design,ownerId:'cpu-test-builder'});
+ assertBuildAcceptance({events,state,design,ownerId:'cpu-test-builder'});
  const worldInspectionIndex=events.findIndex(event=>event.name==='world_state'&&event.success);const previewIndex=events.findIndex(event=>event.name==='world_preview'&&event.success);const applyIndex=events.findIndex(event=>event.name==='world_apply'&&event.success);assert.ok(worldInspectionIndex>=0,'real agent must inspect the world');assert.ok(worldInspectionIndex<previewIndex&&previewIndex<applyIndex,'agent must inspect, propose and only then apply the approved design');
  const observerResponse=await fetch(connection.url+'/state',{headers:{Authorization:'Bearer '+observerToken},signal:AbortSignal.timeout(5000)});
  assert.equal(observerResponse.status,200);
@@ -213,19 +218,47 @@ try {
  assert.equal(observerState.me.id,'other-player');
  assert.deepEqual(observerState.objects,state.objects,'independent player sees the real agent construction');
  assert.equal(cpuEvidence.result().cpuOnly,true,'Positive CPU allocation was not observed, or GPU allocation contradicts CPU-only execution.');
- const evidence={status:'passed',acceptance,nativeGoal:goalAcceptance,nativeGoalResume:goalResumeAcceptance,transport:'real Codex app-server → local llama.cpp Responses API → world dynamic tool → persisted server state',model,modelDigest,cpuOnly:cpuEvidence.result().cpuOnly,requestedGpuLayers:0,cpuEvidence:cpuEvidence.result(),elapsedMs:Date.now()-started,toolCalls:events,turnStatus,stage,diagnostics:diagnostics.result(),assistantText,worldRevision:state.revision,object:{type:state.objects[0].type,position:state.objects[0].position,ownerId:state.objects[0].ownerId}};
+ const evidence={
+  status:'passed',
+  acceptance:'passed',
+  nativeGoalStatus:'verified',
+  nativeGoalResumeStatus:'verified',
+  model,
+  modelDigest,
+  cpuOnly:cpuEvidence.result().cpuOnly,
+  requestedGpuLayers:0,
+  elapsedMs:Date.now()-started,
+  turnStatus,
+  stage,
+  goalTurnTrace:{beforePause:firstTurnSnapshot,afterPause:afterPauseSnapshot,followupTurnInterrupted},
+  diagnostics:diagnostics.result(),
+  worldRevision:state.revision,
+  objectCount:state.objects.length
+ };
  console.log(JSON.stringify(evidence,null,2));
  if(process.env.TUS_TEST_REPORT) await writeFile(path.resolve(process.env.TUS_TEST_REPORT),JSON.stringify(evidence,null,2)+'\n');
 } catch(error) {
  failure=error;
- const evidence={status:'failed',model,modelDigest,elapsedMs:Date.now()-started,error:error.message,toolCalls:events,turnStatus,stage,diagnostics:diagnostics.result(),assistantText,requestedGpuLayers:0,cpuEvidence:cpuEvidence.result()};
+ const result={
+  status:'failed',
+  model,
+  modelDigest,
+  cpuOnly:llama.result().cpuOnly,
+  requestedGpuLayers:0,
+  elapsedMs:Date.now()-started,
+  errorType:error?.name==='AssertionError'?'assertion':error?.name==='TimeoutError'?'timeout':'error',
+  turnStatus,
+  stage,
+  goalTurnTrace:{beforePause:firstTurnSnapshot,afterPause:afterPauseSnapshot,followupTurnInterrupted},
+  diagnostics:diagnostics.result()
+ };
  console.error(JSON.stringify(evidence));
  if(process.env.TUS_TEST_REPORT) await writeFile(path.resolve(process.env.TUS_TEST_REPORT),JSON.stringify(evidence,null,2)+'\n');
 }
 finally {
  clearTimeout(timer);
  // Wait for child exit before deleting its home; cleanup must not mask test failure.
- const cleanupErrors=[];
+ let cleanupErrorCount=0;
  async function stopChild(child,stop) {
   if(!child || child.exitCode!==null || child.signalCode!==null)return;
   let closed=false;const ended=new Promise(resolve=>child.once('close',()=>{closed=true;resolve();}));
@@ -236,8 +269,8 @@ finally {
   if(!closed)throw new Error('Child did not close within the cleanup budget.');
  }
  for(const action of [()=>stopChild(codexProcess,()=>bridge?.stop()),()=>stopChild(modelProcess,()=>modelProcess.kill()),()=>gameToolSession?.clear(),()=>server.shutdown(),async()=>{if(proxy){proxy.closeAllConnections();await new Promise(resolve=>proxy.close(resolve));}},()=>rm(dir,{recursive:true,force:true,maxRetries:5,retryDelay:200})]) {
-  try{await action();}catch(error){cleanupErrors.push(error.message);}
+  try{await action();}catch{cleanupErrorCount++;}
  }
- if(cleanupErrors.length){console.error(JSON.stringify({cleanupWarnings:cleanupErrors}));if(!failure)failure=new Error('Acceptance completed but cleanup failed.');}
+ if(cleanupErrorCount){console.error(JSON.stringify({cleanupErrorCount}));if(!failure)failure=new Error('cleanup-failed');}
 }
 if(failure)process.exitCode=1;
