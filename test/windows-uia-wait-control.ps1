@@ -21,6 +21,7 @@ $startInfo.RedirectStandardOutput = $true
 $startInfo.RedirectStandardError = $true
 $process = New-Object System.Diagnostics.Process
 $process.StartInfo = $startInfo
+Write-ControlMarker 'before-add-type'
 Add-Type -TypeDefinition @'
 using System;
 using System.Diagnostics;
@@ -44,6 +45,7 @@ public sealed class TusUiaWaitControlOutputCapture
     }
 }
 '@
+Write-ControlMarker 'after-add-type'
 $outputCapture = New-Object TusUiaWaitControlOutputCapture
 $process.add_OutputDataReceived($outputCapture.Handler)
 $processStarted = $false
