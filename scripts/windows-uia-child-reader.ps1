@@ -180,6 +180,11 @@ public sealed class TusUiaOutputCapture
     private long addTypeReceiptStart = -1, addTypeReceiptMilliseconds = -1;
     private long fromHandleReceiptStart = -1, fromHandleReceiptMilliseconds = -1;
     private long scanReceiptStart = -1, scanReceiptMilliseconds = -1;
+    private Stopwatch matcherResultBudgetWatch;
+    private bool matcherScanCompleteObserved;
+    private bool matcherResultWindowSealed;
+    private bool matcherResultReceivedBeforeDeadline;
+    private int matcherResultCount;
     private readonly int expectedProcessId;
     private readonly string expectedOwnerHandle;
     private readonly TusExpectedWindowProbe ownerWindowProbe;
@@ -232,6 +237,22 @@ public sealed class TusUiaOutputCapture
             }
         }
     }
+    public Stopwatch StartMatcherResultBudget()
+    {
+        lock (phaseReceiptLock)
+        {
+            matcherResultBudgetWatch = Stopwatch.StartNew();
+            return matcherResultBudgetWatch;
+        }
+    }
+    public string SealMatcherResultReceipt()
+    {
+        lock (phaseReceiptLock)
+        {
+            matcherResultWindowSealed = true;
+            return matcherResultReceivedBeforeDeadline ? "received-before-deadline" : "unknown";
+        }
+    }
     private static string FormatPhaseReceipt(long value)
     {
         return value >= 0 && value <= 6500 ? value.ToString(CultureInfo.InvariantCulture) : "unknown";
@@ -251,13 +272,23 @@ public sealed class TusUiaOutputCapture
     }
     private void ObservePhaseReceipt(string value)
     {
-        if (value != "phase-payload-json-start" && value != "phase-payload-json-done" &&
+        bool matcherResult = value == "matched-0" || value == "matched-1" || value == "mismatch";
+        if (!matcherResult && value != "phase-payload-json-start" && value != "phase-payload-json-done" &&
             value != "phase-addtype-types-start" && value != "phase-addtype-client-done" &&
             value != "phase-fromhandle-start" && value != "phase-fromhandle-done" &&
             value != "phase-first-child-start" && value != "phase-scan-complete") return;
         long received = phaseReceiptWatch.ElapsedMilliseconds;
         lock (phaseReceiptLock)
         {
+            if (value == "phase-scan-complete") matcherScanCompleteObserved = true;
+            else if (matcherResult)
+            {
+                if (matcherResultWindowSealed) return;
+                matcherResultCount++;
+                matcherResultReceivedBeforeDeadline = matcherResultCount == 1 &&
+                    matcherScanCompleteObserved && matcherResultBudgetWatch != null &&
+                    matcherResultBudgetWatch.ElapsedTicks < 6500L * Stopwatch.Frequency / 1000L;
+            }
             if (value == "phase-payload-json-start") RecordPhaseReceipt(ref jsonReceiptStart, ref jsonReceiptMilliseconds, true, received);
             else if (value == "phase-payload-json-done") RecordPhaseReceipt(ref jsonReceiptStart, ref jsonReceiptMilliseconds, false, received);
             else if (value == "phase-addtype-types-start") RecordPhaseReceipt(ref addTypeReceiptStart, ref addTypeReceiptMilliseconds, true, received);
@@ -375,9 +406,10 @@ public sealed class TusUiaOutputCapture
   $process.add_OutputDataReceived($outputCapture.Handler)
   $setupWatch.Stop()
   Write-UiaTimingMarker 'reader-setup' $setupWatch.ElapsedMilliseconds
-  $watch = [Diagnostics.Stopwatch]::StartNew()
+  $watch = $outputCapture.StartMatcherResultBudget()
   $phaseWatch = [Diagnostics.Stopwatch]::StartNew()
   $phaseWatch.Stop()
+  $matcherResultReceipt = $null
   $testDiagnostic = $null
   if (-not [string]::IsNullOrEmpty($ChildScriptOverride)) {
     $testDiagnostic = {
@@ -453,6 +485,7 @@ public sealed class TusUiaOutputCapture
       Write-UiaTimingMarker 'reader-wait' $phaseWatch.ElapsedMilliseconds
     }
     if ($waitTimedOut) {
+      try { $matcherResultReceipt = $outputCapture.SealMatcherResultReceipt() } catch {}
       Write-UiaPhaseMarker 'ui-child-killing'
       if ($null -ne $testDiagnostic) { & $testDiagnostic 'kill-started' }
       $phaseWatch.Restart()
@@ -585,6 +618,10 @@ public sealed class TusUiaOutputCapture
         if ($Apartment -eq 'MTA' -and $outputCapture.PromptWindowProbeStatus -eq 'unknown' -and $outputCapture.FromHandlePending) {
           [Console]::Out.WriteLine('TUS_UIA_DIAG: prompt-window-wm-null-reason=' + $outputCapture.PromptWindowProbeReason)
         }
+        [Console]::Out.Flush()
+      }
+      if ($null -ne $matcherResultReceipt) {
+        [Console]::Out.WriteLine('TUS_UIA_DIAG: matcher-result=' + $matcherResultReceipt)
         [Console]::Out.Flush()
       }
     } catch {}
