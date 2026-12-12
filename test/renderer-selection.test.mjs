@@ -189,19 +189,56 @@ test('a stale GET cannot clear unknown Remove; only a later same-world poll can'
  assert.equal(reads,2);assert.equal(h.context.pendingRemovals.size,0);
  assert.equal(posts,1);
 });
-function prepareCodexPathSave(h) {
+function prepareSettingsSave(h, changes = {codexPath:'/new'}, onSaved = () => {}) {
  Object.assign(h.context,{
   settings:{workspacePath:'/workspace',codexPath:'/old',serverUrl:'https://world.example',token:'test-token',threadId:'',lightingQuality:'full'},
   connected:false,editing:false,inspectorDirty:false,movePreview:null,dragCandidate:null,busy:false,
-  readSettings:()=>({...h.context.settings,codexPath:'/new'}),
-  bridge:{disconnectCodex:async()=>{},saveSettings:async()=>{}},
+  readSettings:()=>({...h.context.settings,...changes}),
+  bridge:{disconnectCodex:async()=>{},saveSettings:async()=>{onSaved();}},
   clearAgentBuildPreview(){},cancelMovePreview(){},updateChatControls(){},setAgentStatus(){},
   objectSnapshot:h.context.objectSnapshot,lightingInputVersion:-1,meId:'alice',
   lampLights:new Map(),beaconLabels:new Map(),playerPosition:{x:0,y:1,z:0},playerVelocityY:0,jumpRequested:false,
   lastPosition:'0,1,0',moveStarts:new Map(),scene:h.context.scene,
  });
- h.load('async function saveSettings(',"$('save-world').addEventListener");
+ h.load('async function saveSettings(', "$('save-world').addEventListener");
 }
+test('workspacePath-only save preserves unknown Remove through an older GET',async()=>{
+ const f=removalHarness(),{h}=f;let signalStale,releaseStale,signalSaved,removePosts=0,reads=0;
+ const staleStarted=new Promise(resolve=>{signalStale=resolve;}),staleState=new Promise(resolve=>{releaseStale=resolve;});
+ const settingsSaved=new Promise(resolve=>{signalSaved=resolve;});
+ h.context.request=async(path,method='GET',body)=>{
+  if(path==='/state'){
+   reads++;
+   if(reads===1){signalStale();return staleState;}
+   if(reads===2)return {...f.initial,revision:42};
+   assert.equal(reads,3);return {...f.removed,revision:43};
+  }
+  assert.equal(path,'/command');assert.equal(method,'POST');assert.equal(body?.type,'remove');removePosts++;
+  throw new Error('storage_error');
+ };
+ const oldPoll=h.run('poll()');await staleStarted;
+ await h.element('remove').listeners.click();
+ assert.equal(removePosts,1);assert.equal(h.context.pendingRemovals.size,1);
+ prepareSettingsSave(h,{workspacePath:'/workspace-next'},()=>signalSaved());
+ const saving=h.run('saveSettings()');await settingsSaved;
+ assert.equal(h.context.settingsGeneration,1);
+ assert.equal(h.context.worldConnectionGeneration,0);
+ assert.equal(h.context.pendingRemovals.size,1);
+ assert.equal(h.run('settings.workspacePath'),'/workspace-next');
+ assert.equal(h.run('settings.serverUrl'),'https://world.example');
+ assert.equal(h.run('settings.token'),'test-token');
+ releaseStale(f.removed);await oldPoll;await saving;
+ assert.equal(reads,2);assert.equal(h.context.worldConnectionGeneration,0);
+ assert.equal(h.context.pendingRemovals.size,1,'a stale absent-object response cannot clear an unknown Remove');
+ h.run('selectObject("one")');
+ await h.element('remove').listeners.click();
+ assert.equal(removePosts,1,'the same unresolved object ID cannot be posted twice after workspace-only save');
+ await h.run('poll()');
+ assert.equal(reads,3);assert.equal(removePosts,1);
+ assert.equal(h.context.pendingRemovals.size,0,'a later same-world state can resolve the pending Remove');
+});
+
+
 test('unknown Remove is per-ID, survives codexPath save, and does not block other commands or late commit',async()=>{
  const f=removalHarness(),{h}=f;let removePosts=0,movePosts=0,reads=0;
  const stillPresent=(revision)=>({...f.initial,revision});
@@ -219,7 +256,7 @@ test('unknown Remove is per-ID, survives codexPath save, and does not block othe
  await h.run('command({type:"move",position:{x:1,y:0,z:1}})');
  assert.equal(movePosts,1,'unrelated world commands remain available');
  assert.equal(h.context.pendingRemovals.size,1,'a newer state that still contains the shape does not clear unknown');
- prepareCodexPathSave(h);
+ prepareSettingsSave(h);
  await h.run('saveSettings()');
  assert.equal(h.context.settingsGeneration,1);assert.equal(h.context.worldConnectionGeneration,0);
  assert.equal(h.context.pendingRemovals.size,1,'a codexPath-only save does not change the world connection or clear unknown');
@@ -258,15 +295,16 @@ test('a definite Remove refusal is recoverable only after a fresh state read',as
  assert.ok(events.some(event=>event.message==='Shape removed.'&&event.revision===41));
 });
 
-test('a world connection change clears unresolved Remove state',async()=>{
- const f=removalHarness(),{h}=f;prepareCodexPathSave(h);
- const key=h.run("pendingRemovalKey('one',0)");
- h.context.pendingRemovals.set(key,{id:'one',generation:0,beforeRevision:40,afterReadSequence:0,status:'unknown',revision:null,movementVersion:0});
- h.context.request=async path=>{assert.equal(path,'/state');return f.initial;};
- h.context.readSettings=()=>({...h.context.settings,serverUrl:'https://next.example'});
- await h.run('saveSettings()');
- assert.equal(h.context.worldConnectionGeneration,1);
- assert.equal(h.context.pendingRemovals.size,0);
+test('a server URL or token change clears unresolved Remove state',async()=>{
+ for(const changes of [{serverUrl:'https://next.example'},{token:'next-token'}]){
+  const f=removalHarness(),{h}=f;prepareSettingsSave(h,changes);
+  const key=h.run("pendingRemovalKey('one',0)");
+  h.context.pendingRemovals.set(key,{id:'one',generation:0,beforeRevision:40,afterReadSequence:0,status:'unknown',revision:null,movementVersion:0});
+  h.context.request=async path=>{assert.equal(path,'/state');return f.initial;};
+  await h.run('saveSettings()');
+  assert.equal(h.context.worldConnectionGeneration,1);
+  assert.equal(h.context.pendingRemovals.size,0);
+ }
 });
 test('box selection uses projected object centers and includes occluded objects',()=>{
  const h=selectionHarness();

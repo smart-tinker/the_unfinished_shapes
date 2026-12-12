@@ -1332,6 +1332,7 @@ async function saveSettings({ reconnecting = false } = {}) {
   const next = readSettings();
   const changed = ['workspacePath', 'codexPath', 'serverUrl', 'token'].some(key => next[key] !== settings[key]);
   const worldSettingsChanged = ['workspacePath', 'serverUrl', 'token'].some(key => next[key] !== settings[key]);
+  const worldConnectionChanged = ['serverUrl', 'token'].some(key => next[key] !== settings[key]);
   if(changed&&worldLightingPreview?.attempted)throw new Error('A shared lighting Apply is unresolved; resolve it before changing connection settings.');
   if (changed && !connected && settings.threadId && worldSettingsChanged) {
     throw new Error('Reconnect Codex before changing world or workspace settings; the saved conversation is preserved.');
@@ -1366,7 +1367,7 @@ async function saveSettings({ reconnecting = false } = {}) {
     await bridge.disconnectCodex(); connected = false; busy = false; updateChatControls();
     setAgentStatus('Settings changed · reconnect Codex');
   }
-  settings = next; settingsGeneration++;if(worldSettingsChanged){worldConnectionGeneration++;pendingRemovals.clear();}$('lighting-quality').value=settings.lightingQuality||'full';updateWorldLighting(worldState);
+  settings = next; settingsGeneration++;if(worldConnectionChanged){worldConnectionGeneration++;pendingRemovals.clear();}$('lighting-quality').value=settings.lightingQuality||'full';updateWorldLighting(worldState);
   const { token, ...persisted } = settings; await bridge.saveSettings(persisted);
   worldRevision = -1; objectSnapshot = ''; worldState = { lighting:{version:0,ambientIntensity:2.6,sunIntensity:3.1}, objects: [] };worldLightingPreview=null;lightingInputVersion=-1;lampLights.clear(); meId = null; playerPosition = { x: 0, y: 0, z: 0 }; playerVelocityY = 0; jumpRequested = false; lastPosition = ''; latestStateRevision = -1; localMovementVersion++; moveStarts.clear();
   if (scene) { selectObject(null); objectData.clear(); for (const mesh of meshes.values()) { sceneRoot.remove(mesh); disposeGroup(mesh); } meshes.clear(); beaconLabels.clear();lampLights.clear(); for (const mesh of otherPlayers.values()) { scene.remove(mesh); disposeGroup(mesh); } otherPlayers.clear(); }
