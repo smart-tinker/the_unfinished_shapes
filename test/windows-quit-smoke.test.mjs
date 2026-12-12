@@ -978,9 +978,9 @@ test('second modified-body Keep Open reports only the safe attempt outcome', asy
   assert.deepEqual(outcomes, [
     ['detail', 'expected-body-mismatch'],
     ['message', 'expected-body-mismatch'],
-    ['killed-mismatch', 'timeout'],
     ['reader-timeout', 'prompt-reader-timeout-phase-fromhandle-start'],
     ['command-timeout', 'timeout'],
+    ['killed-mismatch', 'timeout'],
     ['timeout-suffix', 'timeout'],
     ['exit-suffix', 'exit'],
     ['resolved', 'unexpected-success'],
