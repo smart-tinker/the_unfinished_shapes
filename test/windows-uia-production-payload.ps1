@@ -12,7 +12,9 @@ $assignment = $readerAst.Find({
     $node.Left.VariablePath.UserPath -ieq 'childScript'
 }, $true)
 if ($null -eq $assignment) { throw 'embedded-reader-unavailable' }
-$readerLiteral = $assignment.Right
+$readerLiteral = $assignment.Right.Find({
+  param($node) $node -is [System.Management.Automation.Language.StringConstantExpressionAst]
+}, $true)
 if ($readerLiteral -isnot [System.Management.Automation.Language.StringConstantExpressionAst] -or
     $readerLiteral.StringConstantType -ne [System.Management.Automation.Language.StringConstantType]::SingleQuotedHereString -or
     $readerLiteral.Value -notmatch 'phase-payload-json-start' -or
