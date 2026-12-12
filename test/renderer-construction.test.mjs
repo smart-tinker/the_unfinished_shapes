@@ -245,7 +245,7 @@ test('interactive action does not retry when the response outcome is unknown',as
  h.context.object=door;h.context.body={type:'set_state',id:door.id,state:'open',expectedVersion:0};
  h.load('async function applyInteractiveAction(object, body)',"$('edit-open').addEventListener");
  await h.run('applyInteractiveAction(object, body)');
- assert.equal(sent.length,1);assert.match(messages[0],/Refresh world state before retrying/);
+ assert.equal(sent.length,1);assert.match(messages[0],/No retry was sent.*Review the world before choosing another action/);
 });
 
 test('inspector submits access and button links with exact current values',async()=>{
@@ -456,7 +456,7 @@ test('unknown lighting Apply is reconciled from fresh server state before releas
  assert.deepEqual(JSON.parse(JSON.stringify(h.context.requests)),[['/command','POST'],['/state','GET']]);
  assert.equal(h.context.worldLightingPreview,null);
  assert.deepEqual(JSON.parse(JSON.stringify(h.context.worldState.lighting)),{version:2,ambientIntensity:1,sunIntensity:2});
- assert.match(h.element('world-light-message').textContent,/refreshed/i);
+ assert.match(h.element('world-light-message').textContent,/World state confirmed after Apply outcome became unknown/i);
  assert.doesNotMatch(h.element('world-light-message').textContent,/shared lighting was not changed/i);
 });
 
