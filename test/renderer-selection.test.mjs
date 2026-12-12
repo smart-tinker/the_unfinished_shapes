@@ -88,6 +88,8 @@ test('remove confirms only after a rendered poll reaches the POST revision',asyn
    confirmations.push({message,isError,revision:Number.isFinite(value)?value:null});
   },
  });
+ const connectionClasses=new Set();
+ h.element('connection').classList={add(name){connectionClasses.add(name);},remove(name){connectionClasses.delete(name);}};
  h.context.request=(path,method='GET',body)=>{
   requests.push({path,method,body});
   if(path==='/state'){
@@ -121,6 +123,12 @@ test('remove confirms only after a rendered poll reaches the POST revision',asyn
   releaseOldState(oldState);
  }
  await Promise.all([oldPoll,remove]);
+ assert.equal(h.context.worldRevision,oldState.revision,'the released stale GET must render revision r');
+ assert.equal(h.element('revision').textContent,'REV '+oldState.revision);
+ assert.equal(h.element('connection').textContent,'● World connected');
+ assert.equal(connectionClasses.has('offline'),false);
+ assert.deepEqual(confirmations.filter(event=>event.isError).map(event=>event.message),[],
+  'poll and render must complete without a hidden fixture error');
  if(h.context.worldRevision<latestState.revision) await h.run('poll()');
  assert.equal(removePosts,1,'only one mutation POST is sent');
  assert.equal(requests.filter(request=>request.method==='POST').length,1);
