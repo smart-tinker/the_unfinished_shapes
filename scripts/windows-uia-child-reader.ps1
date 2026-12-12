@@ -345,10 +345,12 @@ public sealed class TusUiaOutputCapture
     $process.BeginOutputReadLine()
     Write-UiaPhaseMarker 'ui-payload-preparing'
     $phaseWatch.Restart()
-    $payload = ConvertTo-Json -InputObject @{
-      handle = $WindowHandle.ToInt64(); expectedMessages = $ExpectedMessages
-      expectedDetails = $ExpectedDetails; goalStatusPrefix = $GoalStatusPrefix
-    } -Compress
+    Add-Type -AssemblyName System.Web.Extensions
+    $serializer = [System.Web.Script.Serialization.JavaScriptSerializer]::new()
+    $payload = $serializer.Serialize(@{
+      handle = [long]$WindowHandle.ToInt64(); expectedMessages = [string[]]$ExpectedMessages
+      expectedDetails = [string[]]$ExpectedDetails; goalStatusPrefix = [string]$GoalStatusPrefix
+    })
     $payloadJsonMilliseconds = $phaseWatch.ElapsedMilliseconds
     $payloadLine = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($payload))
     $phaseWatch.Stop()
