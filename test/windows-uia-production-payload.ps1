@@ -99,7 +99,26 @@ function Write-PayloadTestMarker {
   [Console]::Out.Flush()
 }
 
-. $readerPath
+Add-Type -TypeDefinition @'
+public static class TusWindowLookup {
+  public static string ProbeExpectedOwnerWindow(int expectedProcessId, string expectedOwnerHandle, uint timeoutMilliseconds) {
+    return "unknown";
+  }
+  public static string ProbeExpectedPromptWindow(int expectedProcessId, string expectedOwnerHandle, System.IntPtr promptWindowHandle, uint timeoutMilliseconds, out string reason) {
+    reason = "not-run-no-budget";
+    return "unknown";
+  }
+}
+'@
+function Write-UiaPhaseMarker {
+  param([Parameter(Mandatory=$true)][string]$Phase)
+  [Console]::Out.WriteLine('TUS_UIA: ' + $Phase)
+  [Console]::Out.Flush()
+  if ($Phase -eq 'ui-child-killing') {
+    [Console]::Out.WriteLine('TUS_UIA_DIAG: bounded-wait-returned')
+    [Console]::Out.Flush()
+  }
+}. $readerPath
 $trials = @(
   [pscustomobject]@{ Name = 'a1'; Script = $childConvert },
   [pscustomobject]@{ Name = 'b1'; Script = $childJavaScript },
