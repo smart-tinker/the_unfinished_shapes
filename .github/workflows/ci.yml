@@ -20,6 +20,94 @@ jobs:
         with:
           node-version: '24'
       - run: npm ci --ignore-scripts
+      - name: Summarize npm audit safely
+        run: |
+          node --input-type=module <<'NODE'
+          import { spawnSync } from 'node:child_process';
+          import { readFileSync } from 'node:fs';
+
+          const severities = ['info', 'low', 'moderate', 'high', 'critical'];
+          const packageName = /^(?:@[a-z0-9][a-z0-9._-]*\/)?[a-z0-9][a-z0-9._-]*$/;
+          const version = /^[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$/;
+          const ghsa = /GHSA-[A-Z0-9]{4}-[A-Z0-9]{4}-[A-Z0-9]{4}/gi;
+          const fail = reason => console.log('TUS_NPM_AUDIT status=error reason=' + reason);
+
+          function summarize(report, lock) {
+            const values = report?.metadata?.vulnerabilities;
+            if (!values || !report.vulnerabilities || !lock?.packages) throw Error();
+            const totals = Object.fromEntries(['total', ...severities].map(key => {
+              if (!Number.isSafeInteger(values[key]) || values[key] < 0) throw Error();
+              return [key, values[key]];
+            }));
+            const rows = [];
+            for (const [name, vuln] of Object.entries(report.vulnerabilities)) {
+              if (name.length > 214 || !packageName.test(name) || vuln?.name !== name || !severities.includes(vuln.severity)) throw Error();
+              const ids = [...new Set((Array.isArray(vuln.via) ? vuln.via : []).flatMap(item =>
+                item && typeof item.url === 'string' ? (item.url.match(ghsa) || []).map(id => id.toUpperCase()) : []))];
+              const places = [...new Set((Array.isArray(vuln.nodes) ? vuln.nodes : []).map(node => {
+                const entry = typeof node === 'string' && Object.hasOwn(lock.packages, node) ? lock.packages[node] : null;
+                const locked = typeof entry?.version === 'string' && version.test(entry.version) ? entry.version : 'unknown';
+                const scope = typeof entry?.dev === 'boolean' ? (entry.dev ? 'dev' : 'runtime') : 'unknown';
+                return locked + '/' + scope;
+              }))];
+              for (const id of (ids.length ? ids : ['unknown'])) for (const place of (places.length ? places : ['unknown/unknown'])) {
+                const [locked, scope] = place.split('/');
+                rows.push('TUS_NPM_AUDIT package=' + name + ' ghsa=' + id + ' severity=' + vuln.severity +
+                  ' version=' + locked + ' scope=' + scope);
+              }
+            }
+            rows.sort();
+            return {total: totals.total, text: ['TUS_NPM_AUDIT status=' + (totals.total ? 'findings' : 'clean') +
+              ' total=' + totals.total + ' info=' + totals.info + ' low=' + totals.low + ' moderate=' + totals.moderate +
+              ' high=' + totals.high + ' critical=' + totals.critical, ...rows].join('\n')};
+          }
+
+          try {
+            const sample = {metadata: {vulnerabilities: {total: 1, info: 0, low: 0, moderate: 0, high: 1, critical: 0}},
+              vulnerabilities: {'safe-fixture': {name: 'safe-fixture', severity: 'high',
+                nodes: ['node_modules/safe-fixture', 'node_modules/parent/node_modules/safe-fixture'],
+                via: [{url: 'https://github.com/advisories/GHSA-abcd-1234-efgh', title: 'PRIVATE_TITLE_SENTINEL'}]}}};
+            const checked = summarize(sample, {packages: {
+              'node_modules/safe-fixture': {version: '1.2.3', dev: true},
+              'node_modules/parent/node_modules/safe-fixture': {version: '1.2.3', dev: false}
+            }}).text;
+            const expected = 'TUS_NPM_AUDIT status=findings total=1 info=0 low=0 moderate=0 high=1 critical=0\n' +
+              'TUS_NPM_AUDIT package=safe-fixture ghsa=GHSA-ABCD-1234-EFGH severity=high version=1.2.3 scope=dev\n' +
+              'TUS_NPM_AUDIT package=safe-fixture ghsa=GHSA-ABCD-1234-EFGH severity=high version=1.2.3 scope=runtime';
+            if (checked !== expected || checked.includes('PRIVATE_TITLE_SENTINEL') || checked.includes('node_modules/')) throw Error();
+            let rejected = false;
+            try { summarize({}, {packages: {}}); } catch { rejected = true; }
+            if (!rejected) throw Error();
+          } catch {
+            fail('self-check');
+            process.exitCode = 1;
+          }
+
+          if (!process.exitCode) {
+            let lock;
+            try { lock = JSON.parse(readFileSync('package-lock.json', 'utf8')); }
+            catch { fail('lock'); }
+            if (!lock || typeof lock !== 'object' || !lock.packages || typeof lock.packages !== 'object') fail('lock');
+            else {
+              const audit = spawnSync('npm', ['audit', '--json'], {encoding: 'utf8', maxBuffer: 4 * 1024 * 1024});
+              if (audit.error || audit.signal || audit.status === null) fail('process');
+              else {
+                let report;
+                try { report = JSON.parse(audit.stdout); }
+                catch { fail('json'); }
+                if (!report || typeof report !== 'object') fail('shape');
+                else if (report.error) fail('audit');
+                else {
+                  try {
+                    const result = summarize(report, lock);
+                    if (audit.status !== 0 && result.total === 0) fail('audit');
+                    else console.log(result.text);
+                  } catch { fail('shape'); }
+                }
+              }
+            }
+          }
+          NODE
       - run: npm run check
   linux-client:
     needs: test
