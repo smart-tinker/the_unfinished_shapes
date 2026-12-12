@@ -45,6 +45,9 @@ export function rendererHarness() {
   }
   const context = vm.createContext({ console, structuredClone, JSON, Number, Object, Map, String, Boolean, PLAYER_BOUNDARY, SHAPE_DEFAULT_SIZES,
     selectedId: null, selectedIds: new Set(), selectionBoxes: new Map(), MAX_GROUP_SELECTION: 32,
+    settingsGeneration: 0, worldConnectionGeneration: 0, worldStateRequestSequence: 0,
+    renderedWorld: { generation: -1, revision: -1 }, pendingRemovals: new Map(), activeWorldPoll: null,
+    pollRunning: false, bridge: null, localMovementVersion: 0, latestStateRevision: -1,
     boxSelectMode: false, boxCandidate: null, movePreview: null, dragCandidate: null,
     worldLightingPreview: null, lampLights: new Map(), previewLampLights: new Map(), updateWorldLighting: () => {}, updateLightingControls: () => {},
     agentBuildPreview: null, clearAgentBuildPreview: () => {}, updateAgentBuildPreviewControls: () => {}, poll: async () => {},

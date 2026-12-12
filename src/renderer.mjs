@@ -11,6 +11,7 @@ let selectedKind = 'block', selectedPreset = 'block', buildPreview = null, agent
 let settingsGeneration = 0, ordinaryTurn = false;
 let worldConnectionGeneration=0, worldStateRequestSequence=0, renderedWorld={generation:-1,revision:-1};
 const pendingRemovals=new Map();
+let activeWorldPoll=null;
 let agentControlState = null, agentControlRead = 0, agentControlLoading = false, agentControlBusy = false, goalMessageContextId = null;
 let pollRunning = false, moveRunning = false, playerPosition = { x: 0, y: 0, z: 0 }, playerVelocityY = 0, jumpRequested = false, meId = null, localMovementVersion = 0, latestStateRevision = -1;
 const MAX_SMOKE_RAF_FRAMES = 512;
@@ -314,10 +315,9 @@ async function applyWorldLightingPreview() {
     if(generation!==settingsGeneration)return;
     $('world-light-message').textContent='Apply outcome is unknown or conflicted. No retry was sent; refreshing the server state before another attempt. '+error.message;
     try{
-      const state=await request('/state');
+      const state=await poll({afterSequence:worldStateRequestSequence});
       if(generation!==settingsGeneration)return;
-      if(state?.error||!Number.isSafeInteger(state?.revision)||state.revision<latestStateRevision||!state.lighting)throw new Error(state?.message||'The server state could not be confirmed.');
-      renderWorld(state);
+      if(!state||!Number.isSafeInteger(state?.revision)||state.revision<latestStateRevision||!state.lighting)throw new Error(state?.message||'The server state could not be confirmed.');
       if(worldLightingPreview===preview){
         worldLightingPreview=null;updateWorldLighting(worldState);updateLightingControls(true);
         $('world-light-message').textContent='World state refreshed after Apply. Review current lighting before making another preview.';
@@ -790,9 +790,14 @@ function updateRemoveButton(){
 function confirmPendingRemovals(state,generation,sequence){
   if(generation!==worldConnectionGeneration||!Number.isSafeInteger(sequence)||!Number.isSafeInteger(state?.revision)||!Array.isArray(state.objects))return;
   for(const [key,pending] of pendingRemovals){
-    if(pending.generation!==generation||sequence<=pending.afterReadSequence||state.revision<pending.beforeRevision)continue;
+    if(pending.generation!==generation||sequence<=pending.afterReadSequence||state.revision<pending.beforeRevision||pending.status==='posting')continue;
+    pending.movementVersion=null;
     const absent=!state.objects.some(object=>object.id===pending.id);
-    if(pending.status==='refused'||(absent&&((pending.status==='accepted'&&state.revision>=pending.revision)||(pending.status==='unknown'&&state.revision>pending.beforeRevision))))pendingRemovals.delete(key);
+    if(pending.status==='refused')pendingRemovals.delete(key);
+    else if(absent&&pending.status==='accepted'&&state.revision>=pending.revision){
+      pendingRemovals.delete(key);
+      feedback('Shape removed.');
+    }else if(absent&&pending.status==='unknown'&&state.revision>pending.beforeRevision)pendingRemovals.delete(key);
   }
   updateRemoveButton();
 }
@@ -900,25 +905,53 @@ function renderWorld(state, movementVersion = localMovementVersion, readSequence
     otherPlayers.get(remote.id).position.set(remote.position.x, remote.position.y, remote.position.z);
   }
   for (const [id, mesh] of otherPlayers) if (!live.has(id)) { scene.remove(mesh); disposeGroup(mesh); otherPlayers.delete(id); }
-  renderedWorld={generation:worldConnectionGeneration,revision:state.revision};
+  renderedWorld={generation:connectionGeneration,revision:state.revision};
   if(readSequence!==null)confirmPendingRemovals(state,connectionGeneration,readSequence);
 }
-async function poll() {
-  if (pollRunning || !bridge) return;
+async function poll({afterSequence=null,movementVersion=null}={}) {
+  const generation=settingsGeneration,connectionGeneration=worldConnectionGeneration;
+  if(!bridge)return null;
+  if(activeWorldPoll){
+    const active=activeWorldPoll;
+    if(Number.isSafeInteger(movementVersion))active.movementVersion=Math.min(active.movementVersion,movementVersion);
+    const state=await active.promise;
+    if(generation!==settingsGeneration||connectionGeneration!==worldConnectionGeneration)return null;
+    if(active.generation!==generation||active.connectionGeneration!==connectionGeneration||
+       (Number.isSafeInteger(afterSequence)&&active.sequence<=afterSequence))return poll({afterSequence,movementVersion});
+    return state;
+  }
   const reconciliationPreview=worldLightingPreview?.needsReconcile?worldLightingPreview:null;
-  pollRunning = true;
-  const generation=settingsGeneration,connectionGeneration=worldConnectionGeneration,movementVersion=localMovementVersion,sequence=++worldStateRequestSequence;
-  try {
-    const state=await request('/state');
-    if(generation!==settingsGeneration||connectionGeneration!==worldConnectionGeneration)return;
-    if(state.error)throw new Error(state.message||state.error);
-    if(scene)renderWorld(state,movementVersion,sequence,connectionGeneration);
-    if(reconciliationPreview&&worldLightingPreview===reconciliationPreview&&worldState===state){worldLightingPreview=null;$('world-light-message').textContent='World state confirmed after the Apply outcome became unknown. Review the world before making changes.';updateLightingControls(true);}
-    $('connection').textContent='● World connected';$('connection').classList.remove('offline');
-  } catch(error) {
-    if(generation!==settingsGeneration||connectionGeneration!==worldConnectionGeneration)return;
-    $('connection').textContent='○ World offline';$('connection').classList.add('offline');feedback(error.message,true);
-  } finally { pollRunning=false; }
+  let readMovementVersion=localMovementVersion;
+  for(const pending of pendingRemovals.values()){
+    if(pending.generation===connectionGeneration&&Number.isSafeInteger(pending.movementVersion))readMovementVersion=Math.min(readMovementVersion,pending.movementVersion);
+  }
+  if(Number.isSafeInteger(movementVersion))readMovementVersion=Math.min(readMovementVersion,movementVersion);
+  const active={generation,connectionGeneration,movementVersion:readMovementVersion,sequence:++worldStateRequestSequence,promise:null};
+  activeWorldPoll=active;pollRunning=true;
+  active.promise=Promise.resolve().then(async()=>{
+    try{
+      const state=await request('/state');
+      if(generation!==settingsGeneration||connectionGeneration!==worldConnectionGeneration)return null;
+      if(state?.error)throw new Error(state.message||state.error);
+      if(scene)renderWorld(state,active.movementVersion,active.sequence,connectionGeneration);
+      if(reconciliationPreview&&worldLightingPreview===reconciliationPreview&&worldState===state){
+        worldLightingPreview=null;
+        $('world-light-message').textContent='World state confirmed after the Apply outcome became unknown. Review current lighting before changing connections.';
+        updateLightingControls(true);
+      }
+      $('connection').textContent='● World connected';$('connection').classList.remove('offline');
+      return state;
+    }catch(error){
+      if(generation!==settingsGeneration||connectionGeneration!==worldConnectionGeneration)return null;
+      $('connection').textContent='○ World offline';$('connection').classList.add('offline');feedback(error.message,true);
+      return null;
+    }finally{
+      if(activeWorldPoll===active){activeWorldPoll=null;pollRunning=false;}
+    }
+  });
+  const state=await active.promise;
+  if(Number.isSafeInteger(afterSequence)&&active.sequence<=afterSequence)return poll({afterSequence,movementVersion});
+  return state;
 }
 const positionKeyCoordinate = value => value === PLAYER_BOUNDARY ? 'edge+' : value === -PLAYER_BOUNDARY ? 'edge-' : value.toFixed(2);
 function positionKey(position) { return `${positionKeyCoordinate(position.x)},${position.y.toFixed(8)},${positionKeyCoordinate(position.z)}`; }
@@ -1083,12 +1116,12 @@ $('build-apply').addEventListener('click', applyBuildPreview);
 $('build-cancel').addEventListener('click', () => { if (!editing) { clearBuildPreview(); feedback('Build preview cancelled; the shared world was not changed.'); } });
 async function removeSelectedShape() {
   if(!selectedId||selectedIds.size!==1)return;
-  const id=selectedId,generation=worldConnectionGeneration,key=pendingRemovalKey(id,generation);
+  const id=selectedId,generation=worldConnectionGeneration,key=pendingRemovalKey(id,generation),movementVersion=localMovementVersion;
   if(pendingRemovals.has(key))return;
   const beforeRevision=Number.isSafeInteger(worldState?.revision)?worldState.revision:latestStateRevision;
-  const pending={id,generation,beforeRevision,afterReadSequence:worldStateRequestSequence,status:'posting',revision:null};
+  const pending={id,generation,beforeRevision,afterReadSequence:worldStateRequestSequence,status:'posting',revision:null,movementVersion};
   pendingRemovals.set(key,pending);updateRemoveButton();
-  try {
+  try{
     const result=await request('/command','POST',{type:'remove',id});
     if(generation!==worldConnectionGeneration)return;
     if(result?.commandRefused===true&&typeof result.error==='string'){
@@ -1103,20 +1136,16 @@ async function removeSelectedShape() {
       return;
     }
     pending.status='accepted';pending.revision=result.revision;pending.afterReadSequence=worldStateRequestSequence;
-    const sequence=++worldStateRequestSequence,state=await request('/state');
+    await poll({afterSequence:pending.afterReadSequence,movementVersion});
     if(generation!==worldConnectionGeneration)return;
-    if(state?.error||!Number.isSafeInteger(state?.revision))throw new Error('unconfirmed');
-    if(scene)renderWorld(state,localMovementVersion,sequence,generation);
-    if(renderedWorld.generation===generation&&renderedWorld.revision>=result.revision&&!objectData.has(id)){
-      pendingRemovals.delete(key);updateRemoveButton();feedback('Shape removed.');
-    }else feedback('The server accepted removal, but the displayed world has not confirmed it. No retry was sent.');
-  } catch {
+    if(pendingRemovals.has(key))feedback('The server accepted removal, but the displayed world has not confirmed it. No retry was sent.');
+  }catch{
     if(generation!==worldConnectionGeneration)return;
     if(pending.status==='posting'){pending.status='unknown';pending.afterReadSequence=worldStateRequestSequence;}
     feedback(pending.status==='accepted'
       ?'The server accepted removal, but the displayed world has not confirmed it. No retry was sent.'
       :'The remove outcome is unknown. No retry was sent; wait for a fresh world state before trying again.',pending.status!=='accepted');
-  } finally {
+  }finally{
     if(generation===worldConnectionGeneration)updateRemoveButton();
   }
 }
@@ -1145,10 +1174,9 @@ async function applyGroupMove() {
     if (generation !== settingsGeneration) return;
     let confirmed = false, stateRead = false;
     try {
-      const snapshot = await request('/state');
+      const snapshot = await poll({afterSequence:worldStateRequestSequence});
       if (generation !== settingsGeneration) return;
-      if (snapshot.error) throw new Error(snapshot.message || snapshot.error);
-      renderWorld(snapshot); stateRead = true; confirmed = matches(snapshot.objects);
+      if (snapshot) { stateRead = true; confirmed = matches(snapshot.objects); }
     } catch { /* Do not retry an operation whose outcome is unknown. */ }
     clearMovePreview();
     $('group-move-status').textContent = confirmed
@@ -1208,12 +1236,10 @@ $('edit-form').addEventListener('submit', async event => {
     if (generation !== settingsGeneration) return;
     let confirmed = false;
     try {
-      const snapshot = await request('/state');
+      const snapshot = await poll({afterSequence:worldStateRequestSequence});
       if (generation !== settingsGeneration) return;
-      if (snapshot.error) throw new Error(snapshot.message || snapshot.error);
-      renderWorld(snapshot);
       const latest = objectData.get(id);
-      confirmed = Boolean(latest && fields.every(field => JSON.stringify(latest[field]) === JSON.stringify(body[field])));
+      confirmed = Boolean(snapshot && latest && fields.every(field => JSON.stringify(latest[field]) === JSON.stringify(body[field])));
     } catch { /* Preserve the draft when the server outcome cannot be confirmed. */ }
     if (generation !== settingsGeneration) return;
     if (confirmed) {

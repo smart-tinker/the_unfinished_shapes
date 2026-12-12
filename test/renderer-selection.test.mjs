@@ -122,6 +122,51 @@ test('Remove succeeds only after the same world renders the POST revision withou
  assert.equal(h.element('edit-form').hidden,true);assert.equal(h.element('edit-fields').disabled,true);
  assert.equal(h.element('edit-interaction-fields').disabled,true);assert.equal(h.element('remove').disabled,true);
 });
+test('accepted Remove joins an older poll and confirms only after one serialized fresh read',async()=>{
+ const f=removalHarness(),{h,events}=f;
+ let signalOldStarted,releaseOld,signalPost,signalFresh,releaseFresh;
+ const oldStarted=new Promise(resolve=>{signalOldStarted=resolve;}),oldState=new Promise(resolve=>{releaseOld=resolve;});
+ const postReturned=new Promise(resolve=>{signalPost=resolve;}),freshStarted=new Promise(resolve=>{signalFresh=resolve;});
+ const freshState=new Promise(resolve=>{releaseFresh=resolve;});
+ let stateReads=0,activeReads=0,maxReads=0,posts=0,removeSettled=false;
+ h.context.request=async(path,method='GET',body)=>{
+  if(path==='/state'){
+   stateReads++;activeReads++;maxReads=Math.max(maxReads,activeReads);
+   try{if(stateReads===1){signalOldStarted();return await oldState;}signalFresh();return await freshState;}
+   finally{activeReads--;}
+  }
+  assert.equal(path,'/command');assert.equal(method,'POST');assert.equal(body?.type,'remove');posts++;signalPost();return {revision:41};
+ };
+ const oldPoll=h.run('poll()');await oldStarted;
+ const removal=h.element('remove').listeners.click().then(()=>{removeSettled=true;});
+ await postReturned;await Promise.resolve();await Promise.resolve();
+ assert.equal(stateReads,1);assert.equal(maxReads,1);assert.equal(removeSettled,false);
+ assert.equal(events.some(event=>event.message==='Shape removed.'),false);
+ releaseOld(f.initial);await oldPoll;await freshStarted;
+ assert.equal(stateReads,2);assert.equal(maxReads,1);assert.equal(removeSettled,false);
+ assert.equal(events.some(event=>event.message==='Shape removed.'),false);
+ releaseFresh(f.removed);await removal;
+ assert.equal(posts,1);assert.equal(stateReads,2);assert.equal(maxReads,1);
+ assert.deepEqual(events.filter(event=>event.message==='Shape removed.'),[{message:'Shape removed.',isError:false,revision:41}]);
+ assert.deepEqual(JSON.parse(h.run('JSON.stringify([...objectData.keys()])')),['two','outside']);
+});
+test('Remove readback preserves movement input captured before the POST await',async()=>{
+ const f=removalHarness(),{h}=f;let signalPost,releasePost,signalState,releaseState,posts=0,reads=0;
+ const postStarted=new Promise(resolve=>{signalPost=resolve;}),postResponse=new Promise(resolve=>{releasePost=resolve;});
+ const stateStarted=new Promise(resolve=>{signalState=resolve;}),stateResponse=new Promise(resolve=>{releaseState=resolve;});
+ h.context.request=async(path,method='GET',body)=>{
+  if(path==='/command'){posts++;signalPost();return postResponse;}
+  assert.equal(path,'/state');reads++;signalState();return stateResponse;
+ };
+ const removal=h.element('remove').listeners.click();
+ await postStarted;
+ h.context.playerPosition={x:2,y:1,z:0};h.context.localMovementVersion=1;h.context.lastPosition='2,1,0';
+ releasePost({revision:41});await stateStarted;
+ h.context.playerPosition={x:3,y:1,z:0};h.context.localMovementVersion=2;h.context.lastPosition='3,1,0';
+ releaseState(f.removed);await removal;
+ assert.equal(posts,1);assert.equal(reads,1);
+ assert.deepEqual(JSON.parse(h.run('JSON.stringify(playerPosition)')),{x:3,y:1,z:0});
+});
 test('a stale GET cannot clear unknown Remove; only a later same-world poll can',async()=>{
  const f=removalHarness(),{h}=f;let signalStart,releaseStale,reads=0,posts=0;
  const started=new Promise(resolve=>{signalStart=resolve;}),staleState=new Promise(resolve=>{releaseStale=resolve;});
@@ -185,7 +230,7 @@ test('unknown Remove is per-ID, survives codexPath save, and does not block othe
 test('a definite Remove refusal is recoverable only after a fresh state read',async()=>{
  const f=removalHarness(),{h,events}=f;let posts=0,reads=0;
  h.context.request=async(path,method='GET',body)=>{
-  if(path==='/state'){reads++;return f.initial;}
+  if(path==='/state'){reads++;return posts===1?f.initial:f.removed;}
   assert.equal(path,'/command');assert.equal(method,'POST');assert.equal(body?.type,'remove');posts++;
   if(posts===1)return {commandRefused:true,error:'version_conflict',message:'The shape version changed.'};
   return {revision:41};
