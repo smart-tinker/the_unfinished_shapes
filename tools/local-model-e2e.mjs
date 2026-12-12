@@ -197,7 +197,7 @@ try {
   bridge.on('event',listener);
  });
  stage='player_approved_preview';
- await bridge.send('The player explicitly clicked Apply for preview '+previewRecord.value.previewId+'. Call world_apply exactly once with only that previewId; do not alter the approved set.');
+ await bridge.send('The player explicitly approved the complete in-game build preview '+previewRecord.value.previewId+'. Call world_apply exactly once with only {previewId: '+JSON.stringify(previewRecord.value.previewId)+'}. Do not add, remove, or alter objects.');
  turnStatus=await followupDone;
  stage='approved_preview_applied';
  let savedWorld;
