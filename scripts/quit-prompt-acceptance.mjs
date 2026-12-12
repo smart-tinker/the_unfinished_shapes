@@ -30,9 +30,13 @@ const safeUiActions = new Set([
   'assert-exact-body-recognized', 'dismiss-test-prompt', 'file-menu-open', 'file-menu-exit',
 ]);
 const safeUiTimingPattern = /^TUS_UIA_TIMING: (?:(?:window-api-init|reader-setup|process-start|fromhandle|payload-encode|payload-write|reader-wait|child-kill|child-reap|output-drain|child-finally-kill|child-finally-reap|taskkill|graphics-health|graphics-errors)-ms=\d{1,6}|payload-split-json-ms=\d{1,6},utf16-base64-ms=\d{1,6}|app-close-ms=\d{1,8}|ui-(?:keep-open|quit-anyway|assert-body-mismatch-rejected|assert-exact-body-recognized|dismiss-test-prompt|file-menu-open|file-menu-exit)-ms=\d{1,6})$/;
+const safeUiPhaseReceiptMilliseconds = '(?:unknown|0|[1-9]\\d{0,2}|[1-5]\\d{3}|6[0-4]\\d{2}|6500)';
+const safeUiPhaseReceiptTimingPattern = new RegExp(
+  `^TUS_UIA_TIMING: child-phase-receipts-ms=json=${safeUiPhaseReceiptMilliseconds},addtype=${safeUiPhaseReceiptMilliseconds},fromhandle=${safeUiPhaseReceiptMilliseconds},scan=${safeUiPhaseReceiptMilliseconds}$`,
+);
 
 export function safeUiTimingLine(line) {
-  return typeof line === 'string' && safeUiTimingPattern.test(line) ? line : null;
+  return typeof line === 'string' && (safeUiTimingPattern.test(line) || safeUiPhaseReceiptTimingPattern.test(line)) ? line : null;
 }
 
 const safeUiDiagnosticPattern = /^TUS_UIA_DIAG: (?:(?:owner-window-wm-null|prompt-window-wm-null)=(?:responsive|timeout|unknown)|prompt-window-wm-null-reason=(?:not-run-no-budget|identity-mismatch|ambiguous-native-result))$/;
