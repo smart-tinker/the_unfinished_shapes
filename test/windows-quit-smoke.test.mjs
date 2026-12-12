@@ -630,7 +630,7 @@ test('owner and captured prompt probes are bounded, safe, and diagnostic-only', 
     'both probes share the original 6.5-second reader budget');
   assert.match(reader, /Math\.Min\(250, remaining\)/);
   assert.match(reader, /if \(fromHandleDone\) status = "unknown"/);
-  assert.match(reader, /handle = \$WindowHandle\.ToInt64\(\)/);
+  assert.match(reader, /handle = \[long\]\$WindowHandle\.ToInt64\(\)/);
   assert.match(reader, /promptWindowProbe\(expectedProcessId, expectedOwnerHandle, promptWindowHandle, timeout, out reason\)/);
   assert.match(reader, /PromptWindowProbeReason/);
   assert.match(reader, /\$Apartment -eq 'MTA'[^\n]*PromptWindowProbeStatus -eq 'unknown'[^\n]*FromHandlePending/);
