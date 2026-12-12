@@ -64,6 +64,29 @@ export function safeUiFailureOutcome(tokens = [], processFailure = 'probe-failed
   return marker || (/^(?:exit-[A-Za-z0-9_-]{1,32}|timeout-[A-Za-z0-9-]{1,32})$/.test(failure) ? failure : 'probe-failed');
 }
 
+export async function safeKeepOpenOutcome(attempt) {
+  try {
+    await attempt();
+    return 'unexpected-success';
+  } catch (error) {
+    let message;
+    try { message = error?.message; } catch { return 'unknown'; }
+    const match = typeof message === 'string'
+      ? /^Windows native quit UI action failed: keep-open \(([a-z0-9_-]{1,128})\)$/.exec(message)
+      : null;
+    const outcome = match?.[1];
+    if (!outcome) return 'unknown';
+    let killed;
+    try { killed = error?.killed === true; } catch { return 'unknown'; }
+    if (killed) return 'timeout';
+    if (outcome === 'expected-body-mismatch' || outcome === 'prompt-expected-body-mismatch') return 'expected-body-mismatch';
+    const safeOutcome = safeUiFailureOutcome([outcome], outcome);
+    if (/^timeout-[a-z0-9-]{1,32}$/.test(safeOutcome)) return 'timeout';
+    if (/^exit-[A-Za-z0-9_-]{1,32}$/.test(safeOutcome)) return 'exit';
+    return safeOutcome === outcome ? outcome : 'unknown';
+  }
+}
+
 async function ui(action, pid, menuKey, apartment = 'MTA', ownerWindowHandle) {
   const startedAt = Date.now();
   const args = [
@@ -88,7 +111,9 @@ async function ui(action, pid, menuKey, apartment = 'MTA', ownerWindowHandle) {
       ? 'timeout-' + String(error.signal ?? 'unknown').toLowerCase().replace(/[^a-z0-9-]/g, '')
       : 'exit-' + (String(error.code ?? 'unknown').replace(/[^A-Za-z0-9_-]/g, '').slice(0, 32) || 'unknown');
     const detail = safeUiFailureOutcome(markers.slice(-3).map(line => line.slice(9).toLowerCase()), processFailure);
-    throw new Error('Windows native quit UI action failed: ' + action + ' (' + detail + ')');
+    const failure = new Error('Windows native quit UI action failed: ' + action + ' (' + detail + ')');
+    if (action === 'keep-open' && error.killed === true) failure.killed = true;
+    throw failure;
   }
   if (stdout.trim()) console.log(stdout.trim());
   return stdout.trim();
@@ -462,14 +487,10 @@ async function assertModifiedPromptIsNotClicked(app, pid, modifiedField, ownerWi
     const matcherOutcome = apartmentOutcomes.get('MTA') || 'unavailable';
     console.log('TUS_QUIT_TEST: ' + modifiedField + '-probe-' + matcherOutcome);
 
-    let keepOpenRejected = false;
-    if (matcherRejected) {
-      try {
-        await ui('keep-open', pid, undefined, 'MTA', ownerWindow.handleHex);
-      } catch (error) {
-        keepOpenRejected = /expected-body-mismatch/.test(error?.message || '');
-      }
-    }
+    const keepOpenOutcome = matcherRejected
+      ? await safeKeepOpenOutcome(() => ui('keep-open', pid, undefined, 'MTA', ownerWindow.handleHex))
+      : 'not-run';
+    const keepOpenRejected = keepOpenOutcome === 'expected-body-mismatch';
     const beforeDismissal = await app.evaluate(({ app }, expectedPid) => {
       const state = globalThis.__tusPromptTest;
       return {
@@ -489,7 +510,7 @@ async function assertModifiedPromptIsNotClicked(app, pid, modifiedField, ownerWi
       };
     }, pid);
     assert.equal(matcherRejected, true, 'the native matcher rejects the modified field as a definite body mismatch; safe outcome: ' + matcherOutcome);
-    assert.equal(keepOpenRejected, true, 'keep-open refuses a changed body without clicking the button');
+    assert.equal(keepOpenRejected, true, modifiedField + ' keep-open refuses a changed body without clicking the button; second Keep Open safe outcome: ' + keepOpenOutcome);
     assert.deepEqual(beforeDismissal, {
       mainProcessMatches: true,
       invocationCount: 1,
