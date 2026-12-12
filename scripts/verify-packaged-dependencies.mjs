@@ -1,7 +1,23 @@
 import { existsSync, readFileSync } from 'node:fs';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { extractFile, listPackage } from '@electron/asar';
 
+export const normalizeArchivePath = (entry) => {
+  const raw = String(entry).replace(/\\/g, '/');
+  const relative = raw.startsWith('/') ? raw.slice(1) : raw;
+  const parts = relative.split('/');
+  if (!relative || relative.startsWith('/') || /^[a-z]:/i.test(relative)
+      || parts.some((part) => part === '' || part === '.' || part === '..')) {
+    throw new Error('Unsafe ASAR entry path');
+  }
+  const normalized = path.posix.normalize(relative);
+  if (normalized === '.' || normalized.startsWith('../') || path.posix.isAbsolute(normalized)) {
+    throw new Error('Unsafe ASAR entry path');
+  }
+  return normalized;
+};
+const isMain = process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
 const pinned = { tar: '8.1.7', minimatch: '11.0.12' };
 const status = {
   container: 'missing',
@@ -18,14 +34,11 @@ let rootTarManifest;
 let tarRootSeen = false;
 let tar7Count = 0;
 
-const normalizeArchivePath = (entry) => path.posix.normalize(
-  String(entry).replace(/\\/g, '/').replace(/^\.\/+/, ''),
-);
 const readManifest = (archive, entry) => JSON.parse(
   extractFile(archive, path.join(...entry.split('/'))).toString('utf8'),
 );
 
-if (archivePath && existsSync(archivePath)) {
+if (isMain && archivePath && existsSync(archivePath)) {
   status.container = 'present';
   try {
     const packageLock = JSON.parse(readFileSync(path.resolve('package-lock.json'), 'utf8'));
@@ -106,14 +119,16 @@ const passed = status.container === 'present'
   && status.minimatch === 'match'
   && status.tar7 === 'zero'
   && status.esm === 'present';
-console.log([
-  'TUS_PACKAGED_DEPENDENCIES',
-  'container=' + status.container,
-  'lock=' + status.lock,
-  'scan=' + status.scan,
-  'tar=' + status.tar,
-  'minimatch=' + status.minimatch,
-  'tar7=' + status.tar7,
-  'esm=' + status.esm,
-].join(' '));
-if (!passed) process.exitCode = 1;
+if (isMain) {
+  console.log([
+    'TUS_PACKAGED_DEPENDENCIES',
+    'container=' + status.container,
+    'lock=' + status.lock,
+    'scan=' + status.scan,
+    'tar=' + status.tar,
+    'minimatch=' + status.minimatch,
+    'tar7=' + status.tar7,
+    'esm=' + status.esm,
+  ].join(' '));
+  if (!passed) process.exitCode = 1;
+}

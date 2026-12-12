@@ -167,9 +167,17 @@ jobs:
 
           node scripts/verify-packaged-dependencies.mjs 'dist/TheUnfinishedShapes-win32-x64/resources/app.asar'
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Write-Output 'TUS_TAR_PACKAGE stage=after container=present packageJson=present esmEntry=present runtimeTar=match tar7Entries=zero'
       - id: installer
         if: ${{ !cancelled() && steps.package.conclusion == 'success' }}
         run: npm run installer:win
+      - name: Verify packaged minimatch 11.0.12 in app.asar
+        if: ${{ !cancelled() && steps.package.conclusion == 'success' }}
+        shell: pwsh
+        run: |
+          node scripts/verify-packaged-dependencies.mjs 'dist/TheUnfinishedShapes-win32-x64/resources/app.asar'
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Write-Output 'TUS_MINIMATCH_ASAR status=match'
       - name: Verify clean install, current-candidate lifecycle and retained data
         if: ${{ !cancelled() && steps.package.conclusion == 'success' && steps.installer.conclusion == 'success' }}
         env:
