@@ -28,6 +28,11 @@ const status = {
   tar7: 'unknown',
   esm: 'unknown',
 };
+const supplementalPackages = ['glob', 'cross-spawn'].map((name) => ({
+  name,
+  manifests: 'unknown',
+  lock: 'unknown',
+}));
 const archivePath = process.argv[2] ? path.resolve(process.argv[2]) : '';
 const rootTarPath = 'node_modules/tar/package.json';
 let rootTarManifest;
@@ -106,6 +111,40 @@ if (isMain && archivePath && existsSync(archivePath)) {
     } else {
       status.esm = 'missing';
     }
+
+    for (const item of supplementalPackages) {
+      try {
+        const rootPath = 'node_modules/' + item.name + '/package.json';
+        const manifestPaths = [...archiveFiles].filter((entry) =>
+          entry === rootPath || entry.endsWith('/node_modules/' + item.name + '/package.json'),
+        );
+        item.manifests = manifestPaths.length === 0 ? 'absent' : String(manifestPaths.length);
+        if (manifestPaths.length === 0) {
+          item.lock = 'not-applicable';
+          continue;
+        }
+
+        let mismatch = false;
+        let unreadable = false;
+        for (const entry of manifestPaths) {
+          try {
+            const packagePath = entry.slice(0, -'/package.json'.length);
+            const lockedVersion = lockedPackages[packagePath]?.version;
+            const manifest = readManifest(archivePath, entry);
+            if (manifest?.name !== item.name || typeof lockedVersion !== 'string'
+                || typeof manifest.version !== 'string' || manifest.version !== lockedVersion) {
+              mismatch = true;
+            }
+          } catch {
+            unreadable = true;
+          }
+        }
+        item.lock = mismatch ? 'mismatch' : unreadable ? 'unknown' : 'match';
+      } catch {
+        item.manifests = 'unknown';
+        item.lock = 'unknown';
+      }
+    }
   } catch {
     if (status.lock === 'unknown') status.lock = 'invalid';
     status.scan = 'unknown';
@@ -130,5 +169,9 @@ if (isMain) {
     'tar7=' + status.tar7,
     'esm=' + status.esm,
   ].join(' '));
+  for (const item of supplementalPackages) {
+    console.log('TUS_PACKAGED_DEPENDENCY_OBSERVATION package=' + item.name
+      + ' manifests=' + item.manifests + ' lock=' + item.lock);
+  }
   if (!passed) process.exitCode = 1;
 }
