@@ -122,7 +122,7 @@ test('scene context includes only online players', () => {
 
 test('renderer removes saved avatars as soon as the server omits them from online presence', () => {
   const h = rendererHarness();
-  h.run(`let latestStateRevision=0,worldState=null,worldRevision=0,meId='alice',settingsGeneration=0,
+  h.run(`let latestStateRevision=0,worldState=null,worldRevision=0,meId='alice',
     playerPosition={x:0,y:0,z:0},playerVelocityY=0,lastPosition='0,0,0',moveRunning=false,
     localMovementVersion=0,role='builder',selectedId=null,movePreview=null,dragCandidate=null,
     editing=false,inspectorDirty=false,inspectorBase=null,objectData=new Map(),objectSnapshot='[]',

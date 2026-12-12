@@ -9,9 +9,10 @@ let isFullscreen = false;
 let settings = { serverUrl: 'http://127.0.0.1:4317', token: '' };
 let selectedKind = 'block', selectedPreset = 'block', buildPreview = null, agentBuildPreview = null, selectedId = null, worldRevision = -1, connected = false, busy = false;
 let settingsGeneration = 0, ordinaryTurn = false;
+let worldConnectionGeneration=0, worldStateRequestSequence=0, renderedWorld={generation:-1,revision:-1};
+const pendingRemovals=new Map();
 let agentControlState = null, agentControlRead = 0, agentControlLoading = false, agentControlBusy = false, goalMessageContextId = null;
 let pollRunning = false, moveRunning = false, playerPosition = { x: 0, y: 0, z: 0 }, playerVelocityY = 0, jumpRequested = false, meId = null, localMovementVersion = 0, latestStateRevision = -1;
-let pollPromise = null, pendingWorldCommand = null, renderedWorld = { generation: -1, revision: -1 }, pollRequestSequence = 0;
 const MAX_SMOKE_RAF_FRAMES = 512;
 let movementFrameEpoch = 0, lastMovementSyncFrameEpoch = -1, lastMovementSyncAt = null;
 let smokeMovementFrameSequence = 0, smokeMoveRequestSequence = 0, latestSmokeMovementFrame = null;
@@ -300,9 +301,6 @@ async function applyWorldLightingPreview() {
   try{
     const result=await request('/command','POST',command);
     if(generation!==settingsGeneration)return;
-    if(result?.commandRefused===true&&typeof result.error==='string'){
-      const refusal=new Error(typeof result.message==='string'&&result.message?result.message:result.error);refusal.commandRefused=true;throw refusal;
-    }
     if(result?.error)throw new Error(result.message||result.error);
     const baseline=preview.baseline??worldState.lighting??{ambientIntensity:2.6,sunIntensity:3.1};
     const expectedVersion=preview.version+(preview.ambientIntensity===baseline.ambientIntensity&&preview.sunIntensity===baseline.sunIntensity?0:1);
@@ -314,7 +312,7 @@ async function applyWorldLightingPreview() {
     $('world-light-message').textContent='Shared world lighting saved.';
   }catch(error){
     if(generation!==settingsGeneration)return;
-    $('world-light-message').textContent=(error.commandRefused?'The server refused Apply.':'Apply outcome is unknown or conflicted.')+' No retry was sent; refreshing the server state before choosing another action. '+error.message;
+    $('world-light-message').textContent='Apply outcome is unknown or conflicted. No retry was sent; refreshing the server state before another attempt. '+error.message;
     try{
       const state=await request('/state');
       if(generation!==settingsGeneration)return;
@@ -322,12 +320,12 @@ async function applyWorldLightingPreview() {
       renderWorld(state);
       if(worldLightingPreview===preview){
         worldLightingPreview=null;updateWorldLighting(worldState);updateLightingControls(true);
-        $('world-light-message').textContent=error.commandRefused?'The server refused Apply. '+error.message+' Current lighting was refreshed; no retry was sent.':'World state confirmed after Apply outcome became unknown. Review current lighting before changing connections.';
+        $('world-light-message').textContent='World state refreshed after Apply. Review current lighting before making another preview.';
       }
     }catch(refreshError){
       if(generation!==settingsGeneration)return;
       if(worldLightingPreview===preview)preview.needsReconcile=true;
-      $('world-light-message').textContent=(error.commandRefused?'The server refused Apply.':'Apply outcome remains unknown.')+' No retry was sent; reconnect to refresh before choosing another action. '+error.message;
+      $('world-light-message').textContent='Apply outcome remains unknown. No retry was sent; reconnect or reload to refresh before trying again. '+error.message;
       updateLightingControls();
     }
   }
@@ -533,18 +531,12 @@ async function applyBuildPreview() {
   try {
     const result = await command(draft.command);
     if (generation !== settingsGeneration) return;
-    if (result.commandBlocked) { draft.attempted = false; feedback('A previous world action is still awaiting confirmation. No new request was sent.'); return; }
-    if (result.acceptedUnconfirmed) {
-      const message = 'The server accepted this shape, but the displayed world has not confirmed it. No retry was sent.';
-      $('build-preview-status').textContent = message; feedback(message); return;
-    }
     if (!result.object) throw new Error('The server did not confirm the new shape.');
     clearBuildPreview(); feedback('Shape added to the shared world.');
   } catch (error) {
     if (generation !== settingsGeneration) return;
-    const message = error.outcomeUnknown ? error.message : error.message + ' No retry was sent. Review the fresh world before choosing another action.';
-    $('build-preview-status').textContent = message;
-    feedback(message, true);
+    $('build-preview-status').textContent = error.message + ' No automatic retry was sent; check the shared world before submitting again.';
+    feedback(error.message, true);
   } finally {
     editing = false;
     if (buildPreview) { $('build-apply').disabled = buildPreview.attempted; $('build-cancel').disabled = false; }
@@ -790,6 +782,20 @@ function updateMovePreviewFromInspector() {
   draft.ghost.position.set(position.x, position.y, position.z);
   $('move-preview-status').textContent = 'Manual position preview. Apply changes to update the shared world.';
 }
+function pendingRemovalKey(id,generation=worldConnectionGeneration){return String(generation)+'\u0000'+String(id);}
+function updateRemoveButton(){
+  const selected=[...selectedIds].map(id=>objectData.get(id)).filter(Boolean);
+  $('remove').disabled=selected.length!==1||!canEditObject(selected[0])||pendingRemovals.has(pendingRemovalKey(selected[0].id));
+}
+function confirmPendingRemovals(state,generation,sequence){
+  if(generation!==worldConnectionGeneration||!Number.isSafeInteger(sequence)||!Number.isSafeInteger(state?.revision)||!Array.isArray(state.objects))return;
+  for(const [key,pending] of pendingRemovals){
+    if(pending.generation!==generation||sequence<=pending.afterReadSequence||state.revision<pending.beforeRevision)continue;
+    const absent=!state.objects.some(object=>object.id===pending.id);
+    if(pending.status==='refused'||(absent&&((pending.status==='accepted'&&state.revision>=pending.revision)||(pending.status==='unknown'&&state.revision>pending.beforeRevision))))pendingRemovals.delete(key);
+  }
+  updateRemoveButton();
+}
 function selectObject(id, fromPoll = false, additive = false) {
   if (fromPoll) return applySelection([...selectedIds],null,true);
   if (additive && !id) return true;
@@ -852,7 +858,7 @@ function applySelection(ids, primary = null, fromPoll = false) {
   $('move-options').hidden = !selected.length;
   $('group-controls').hidden = selected.length < 2;
   $('edit-form').hidden = selected.length !== 1;
-  $('remove').disabled = selected.length !== 1 || readOnly > 0;
+  updateRemoveButton();
   if (selected.length === 1) {
     const object = selected[0];
     if (previousPrimary !== selectedId || !inspectorDirty || !object) fillInspector(object);
@@ -866,7 +872,7 @@ function applySelection(ids, primary = null, fromPoll = false) {
   $('group-move-apply').disabled = true;
   return true;
 }
-function renderWorld(state, movementVersion = localMovementVersion) {
+function renderWorld(state, movementVersion = localMovementVersion, readSequence = null, connectionGeneration = worldConnectionGeneration) {
   if (state.revision < latestStateRevision) return;
   latestStateRevision = state.revision; worldState = state; worldRevision = state.revision;
   const firstState = meId !== state.me.id, savedPlayer = state.players.find(p => p.id === state.me.id);
@@ -894,43 +900,25 @@ function renderWorld(state, movementVersion = localMovementVersion) {
     otherPlayers.get(remote.id).position.set(remote.position.x, remote.position.y, remote.position.z);
   }
   for (const [id, mesh] of otherPlayers) if (!live.has(id)) { scene.remove(mesh); disposeGroup(mesh); otherPlayers.delete(id); }
-  renderedWorld = { generation: settingsGeneration, revision: state.revision };
-  if (pendingWorldCommand?.generation === settingsGeneration && Number.isSafeInteger(pendingWorldCommand.revision) && state.revision >= pendingWorldCommand.revision) pendingWorldCommand = null;
+  renderedWorld={generation:worldConnectionGeneration,revision:state.revision};
+  if(readSequence!==null)confirmPendingRemovals(state,connectionGeneration,readSequence);
 }
 async function poll() {
-  const generation = settingsGeneration;
-  if (pollPromise) {
-    const active = pollPromise, result = await active.promise;
-    if (generation !== settingsGeneration) return;
-    if (active.generation !== generation) return poll();
-    return result;
-  }
-  if (!bridge) return;
+  if (pollRunning || !bridge) return;
   const reconciliationPreview=worldLightingPreview?.needsReconcile?worldLightingPreview:null;
-  const movementVersion = localMovementVersion, active = { generation, sequence: ++pollRequestSequence, promise: null };
-  pollPromise = active; pollRunning = true;
-  active.promise = Promise.resolve().then(async () => {
-    try {
-      const state = await request('/state');
-      if (generation !== settingsGeneration) return;
-      if (state.error) throw new Error(state.message || state.error);
-      if (scene) {
-        renderWorld(state, movementVersion);
-        if (pendingWorldCommand?.generation === generation &&
-            Number.isSafeInteger(pendingWorldCommand.refreshAfter) && active.sequence > pendingWorldCommand.refreshAfter &&
-            renderedWorld.generation === generation && renderedWorld.revision === state.revision) pendingWorldCommand = null;
-      }
-      if(reconciliationPreview&&worldLightingPreview===reconciliationPreview&&worldState===state){worldLightingPreview=null;$('world-light-message').textContent='World state confirmed after the Apply outcome became unknown. Review current lighting before changing connections.';updateLightingControls(true);}
-      $('connection').textContent = '● World connected'; $('connection').classList.remove('offline');
-      return state;
-    } catch (error) {
-      if (generation !== settingsGeneration) return;
-      $('connection').textContent = '○ World offline'; $('connection').classList.add('offline'); feedback(error.message, true);
-    } finally {
-      if (pollPromise === active) { pollPromise = null; pollRunning = false; }
-    }
-  });
-  return active.promise;
+  pollRunning = true;
+  const generation=settingsGeneration,connectionGeneration=worldConnectionGeneration,movementVersion=localMovementVersion,sequence=++worldStateRequestSequence;
+  try {
+    const state=await request('/state');
+    if(generation!==settingsGeneration||connectionGeneration!==worldConnectionGeneration)return;
+    if(state.error)throw new Error(state.message||state.error);
+    if(scene)renderWorld(state,movementVersion,sequence,connectionGeneration);
+    if(reconciliationPreview&&worldLightingPreview===reconciliationPreview&&worldState===state){worldLightingPreview=null;$('world-light-message').textContent='World state confirmed after the Apply outcome became unknown. Review the world before making changes.';updateLightingControls(true);}
+    $('connection').textContent='● World connected';$('connection').classList.remove('offline');
+  } catch(error) {
+    if(generation!==settingsGeneration||connectionGeneration!==worldConnectionGeneration)return;
+    $('connection').textContent='○ World offline';$('connection').classList.add('offline');feedback(error.message,true);
+  } finally { pollRunning=false; }
 }
 const positionKeyCoordinate = value => value === PLAYER_BOUNDARY ? 'edge+' : value === -PLAYER_BOUNDARY ? 'edge-' : value.toFixed(2);
 function positionKey(position) { return `${positionKeyCoordinate(position.x)},${position.y.toFixed(8)},${positionKeyCoordinate(position.z)}`; }
@@ -1041,53 +1029,7 @@ async function syncPosition() {
     /* The status poll reports connectivity failures. */
   } finally { moveRunning = false; }
 }
-async function command(body) {
-  const generation = settingsGeneration;
-  if (pendingWorldCommand?.generation === generation) return { commandBlocked: true };
-  const pending = { generation, revision: null }; pendingWorldCommand = pending;
-  let result;
-  try { result = await request('/command', 'POST', body); }
-  catch {
-    if (pendingWorldCommand === pending) pending.refreshAfter = pollRequestSequence;
-    const error = new Error('The command outcome is unknown. No retry was sent. Wait for a fresh world state and review it before choosing another action.');
-    error.outcomeUnknown = true; throw error;
-  }
-  if (result?.commandRefused === true && typeof result.error === 'string') {
-    if (pendingWorldCommand === pending) pending.refreshAfter = pollRequestSequence;
-    const error = new Error(typeof result.message === 'string' && result.message ? result.message : result.error);
-    error.commandRefused = true; throw error;
-  }
-  if (result?.error) {
-    if (pendingWorldCommand === pending) pending.refreshAfter = pollRequestSequence;
-    const error = new Error('The command response did not confirm whether it was applied. No retry was sent. Wait for a fresh world state and review it before choosing another action.');
-    error.outcomeUnknown = true; throw error;
-  }
-  if (generation !== settingsGeneration) {
-    if (pendingWorldCommand === pending) pendingWorldCommand = null;
-    return { ...(result ?? {}), acceptedUnconfirmed: true, connectionChanged: true };
-  }
-  if (!Number.isSafeInteger(result?.revision) || result.revision < 0) {
-    if (pendingWorldCommand === pending) pending.refreshAfter = pollRequestSequence;
-    return { ...(result ?? {}), acceptedUnconfirmed: true };
-  }
-  pending.revision = result.revision;
-  const joinedPoll = pollPromise?.generation === generation;
-  const state = await poll();
-  if (generation !== settingsGeneration) {
-    if (pendingWorldCommand === pending) pendingWorldCommand = null;
-    return { ...result, acceptedUnconfirmed: true, connectionChanged: true };
-  }
-  if (joinedPoll && state && (renderedWorld.generation !== generation || renderedWorld.revision < pending.revision)) await poll();
-  if (generation !== settingsGeneration) {
-    if (pendingWorldCommand === pending) pendingWorldCommand = null;
-    return { ...result, acceptedUnconfirmed: true, connectionChanged: true };
-  }
-  if (renderedWorld.generation === generation && renderedWorld.revision >= pending.revision) {
-    if (pendingWorldCommand === pending) pendingWorldCommand = null;
-    return result;
-  }
-  return { ...result, acceptedUnconfirmed: true };
-}
+async function command(body) { const result = await request('/command', 'POST', body); if (result.error) throw new Error(result.message || result.error); await poll(); return result; }
 
 async function applyInteractiveAction(object, body) {
   if (editing) return;
@@ -1097,16 +1039,11 @@ async function applyInteractiveAction(object, body) {
   try {
     const result = await command(body);
     if (generation !== settingsGeneration) return;
-    if (result.commandBlocked) { feedback('A previous world action is still awaiting confirmation. No new request was sent.'); return; }
-    if (result.acceptedUnconfirmed) { feedback('The server accepted this action, but the displayed world has not confirmed it. No retry was sent.'); return; }
     if (result.object) objectData.set(result.object.id, result.object);
     if (result.button) objectData.set(result.button.id, result.button);
     feedback('Interactive action applied.');
   } catch (error) {
-    if (generation === settingsGeneration) {
-      const message = error.outcomeUnknown ? error.message : error.message + ' No retry was sent. Review the world before choosing another action.';
-      feedback(message, true);
-    }
+    if (generation === settingsGeneration) feedback(error.message + ' Refresh world state before retrying.', true);
   } finally {
     editing = false;
     if (inspectorBase?.id === object.id && generation === settingsGeneration) fillInspector(objectData.get(object.id) ?? object);
@@ -1144,7 +1081,46 @@ for (const button of document.querySelectorAll('[data-kind]')) button.addEventLi
 $('build-form').addEventListener('submit', event => { event.preventDefault(); previewSelectedBuild(); });
 $('build-apply').addEventListener('click', applyBuildPreview);
 $('build-cancel').addEventListener('click', () => { if (!editing) { clearBuildPreview(); feedback('Build preview cancelled; the shared world was not changed.'); } });
-$('remove').addEventListener('click', async () => { if (!selectedId) return; const id = selectedId, generation = settingsGeneration; $('remove').disabled = true; try { const result = await command({ type: 'remove', id }); if (generation !== settingsGeneration) return; if (result.commandBlocked) { feedback('A previous world action is still awaiting confirmation. No new request was sent.'); return; } if (result.acceptedUnconfirmed) { feedback('The server accepted removal, but the displayed world has not confirmed it. No retry was sent.'); return; } feedback('Shape removed.'); } catch (error) { if (generation === settingsGeneration) feedback(error.message, true); } finally { $('remove').disabled = !selectedId; } });
+async function removeSelectedShape() {
+  if(!selectedId||selectedIds.size!==1)return;
+  const id=selectedId,generation=worldConnectionGeneration,key=pendingRemovalKey(id,generation);
+  if(pendingRemovals.has(key))return;
+  const beforeRevision=Number.isSafeInteger(worldState?.revision)?worldState.revision:latestStateRevision;
+  const pending={id,generation,beforeRevision,afterReadSequence:worldStateRequestSequence,status:'posting',revision:null};
+  pendingRemovals.set(key,pending);updateRemoveButton();
+  try {
+    const result=await request('/command','POST',{type:'remove',id});
+    if(generation!==worldConnectionGeneration)return;
+    if(result?.commandRefused===true&&typeof result.error==='string'){
+      pending.status='refused';pending.afterReadSequence=worldStateRequestSequence;
+      feedback(typeof result.message==='string'&&result.message?result.message:result.error,true);
+      return;
+    }
+    if(result?.error)throw new Error('unconfirmed');
+    if(!Number.isSafeInteger(result?.revision)||result.revision<0){
+      pending.status='unknown';pending.afterReadSequence=worldStateRequestSequence;
+      feedback('The remove outcome is unknown. No retry was sent; wait for a fresh world state before trying again.',true);
+      return;
+    }
+    pending.status='accepted';pending.revision=result.revision;pending.afterReadSequence=worldStateRequestSequence;
+    const sequence=++worldStateRequestSequence,state=await request('/state');
+    if(generation!==worldConnectionGeneration)return;
+    if(state?.error||!Number.isSafeInteger(state?.revision))throw new Error('unconfirmed');
+    if(scene)renderWorld(state,localMovementVersion,sequence,generation);
+    if(renderedWorld.generation===generation&&renderedWorld.revision>=result.revision&&!objectData.has(id)){
+      pendingRemovals.delete(key);updateRemoveButton();feedback('Shape removed.');
+    }else feedback('The server accepted removal, but the displayed world has not confirmed it. No retry was sent.');
+  } catch {
+    if(generation!==worldConnectionGeneration)return;
+    if(pending.status==='posting'){pending.status='unknown';pending.afterReadSequence=worldStateRequestSequence;}
+    feedback(pending.status==='accepted'
+      ?'The server accepted removal, but the displayed world has not confirmed it. No retry was sent.'
+      :'The remove outcome is unknown. No retry was sent; wait for a fresh world state before trying again.',pending.status!=='accepted');
+  } finally {
+    if(generation===worldConnectionGeneration)updateRemoveButton();
+  }
+}
+$('remove').addEventListener('click',removeSelectedShape);
 $('move-grid-step').disabled = !$('move-snap-enabled').checked;
 $('move-snap-enabled').addEventListener('change', () => { $('move-grid-step').disabled = !$('move-snap-enabled').checked; refreshMovePreview(); });
 $('move-grid-step').addEventListener('input', refreshMovePreview);
@@ -1162,8 +1138,6 @@ async function applyGroupMove() {
   try {
     const result = await command({type:'move_group',changes:draft.changes});
     if (generation !== settingsGeneration) return;
-    if (result.commandBlocked) { $('group-move-status').textContent = 'A previous world action is still awaiting confirmation. No new request was sent.'; feedback($('group-move-status').textContent); return; }
-    if (result.acceptedUnconfirmed) { $('group-move-status').textContent = 'The server accepted the group move, but the displayed world has not confirmed it. No retry was sent.'; feedback($('group-move-status').textContent); return; }
     if (!Array.isArray(result.objects) || !matches(result.objects)) throw new Error('The server response did not confirm every moved shape.');
     clearMovePreview(); $('group-move-status').textContent = 'The server confirmed all ' + draft.objects.length + ' shapes moved in one update.';
     feedback('Group move saved on the server.');
@@ -1176,15 +1150,10 @@ async function applyGroupMove() {
       if (snapshot.error) throw new Error(snapshot.message || snapshot.error);
       renderWorld(snapshot); stateRead = true; confirmed = matches(snapshot.objects);
     } catch { /* Do not retry an operation whose outcome is unknown. */ }
-    if (confirmed && pendingWorldCommand?.generation === generation) pendingWorldCommand = null;
     clearMovePreview();
     $('group-move-status').textContent = confirmed
       ? 'The refreshed server state confirms every shape moved; no retry was sent.'
-      : error.commandRefused
-        ? error.message + ' No retry was sent; review the world before choosing another action.'
-        : stateRead
-          ? error.message + ' The group was not confirmed at its target. Review the world and create a new preview; no retry was sent.'
-          : error.message + ' Wait for a fresh world state before choosing another action; no retry was sent.';
+      : error.message + (stateRead ? ' The group was not confirmed at its target. Review the world and create a new preview; no retry was sent.' : ' The outcome is unknown. Refresh the world before trying again; no retry was sent.');
     feedback($('group-move-status').textContent,!confirmed);
   } finally {
     editing = false; button.disabled = !movePreview;
@@ -1231,8 +1200,6 @@ $('edit-form').addEventListener('submit', async event => {
   try {
     const result = await command(body);
     if (generation !== settingsGeneration) return;
-    if (result.commandBlocked) { $('edit-message').textContent = 'A previous world action is still awaiting confirmation. No new request was sent.'; feedback($('edit-message').textContent); return; }
-    if (result.acceptedUnconfirmed) { $('edit-message').textContent = 'The server accepted these changes, but the displayed world has not confirmed them. No retry was sent.'; feedback($('edit-message').textContent); return; }
     if (result.object) objectData.set(id, result.object);
     clearMovePreview();
     if (selectedId === id) { inspectorDirty = false; fillInspector(objectData.get(id)); $('edit-message').textContent = 'Changes saved on the server.'; }
@@ -1249,17 +1216,13 @@ $('edit-form').addEventListener('submit', async event => {
       confirmed = Boolean(latest && fields.every(field => JSON.stringify(latest[field]) === JSON.stringify(body[field])));
     } catch { /* Preserve the draft when the server outcome cannot be confirmed. */ }
     if (generation !== settingsGeneration) return;
-    if (confirmed && pendingWorldCommand?.generation === generation) pendingWorldCommand = null;
     if (confirmed) {
       clearMovePreview();
       if (selectedId === id) { inspectorDirty = false; fillInspector(objectData.get(id)); $('edit-message').textContent = 'Server state confirms the change; no retry was sent.'; }
       feedback('Shape update confirmed from server state.');
     } else {
-      if (selectedId === id) {
-        const guidance = error.commandRefused ? 'The server refused the update.' : error.outcomeUnknown ? 'The update outcome is unknown.' : 'The outcome may be unknown.';
-        $('edit-message').textContent = error.message + ' ' + guidance + ' Review the world before choosing another action; your local proposal is preserved. No retry was sent.';
-      }
-      $('move-preview-status').textContent = 'Server outcome not confirmed. Review the shared world before choosing another action.';
+      if (selectedId === id) $('edit-message').textContent = error.message + ' The outcome may be unknown. Check the server state before retrying; your local proposal is preserved.';
+      $('move-preview-status').textContent = 'Server outcome not confirmed. Check the shared world before retrying.';
       feedback(error.message, true);
     }
   }
@@ -1357,7 +1320,7 @@ async function saveSettings({ reconnecting = false } = {}) {
     await bridge.disconnectCodex(); connected = false; busy = false; updateChatControls();
     setAgentStatus('Settings changed · reconnect Codex');
   }
-  settings = next; settingsGeneration++;$('lighting-quality').value=settings.lightingQuality||'full';updateWorldLighting(worldState);
+  settings = next; settingsGeneration++;if(worldSettingsChanged)worldConnectionGeneration++;$('lighting-quality').value=settings.lightingQuality||'full';updateWorldLighting(worldState);
   const { token, ...persisted } = settings; await bridge.saveSettings(persisted);
   worldRevision = -1; objectSnapshot = ''; worldState = { lighting:{version:0,ambientIntensity:2.6,sunIntensity:3.1}, objects: [] };worldLightingPreview=null;lightingInputVersion=-1;lampLights.clear(); meId = null; playerPosition = { x: 0, y: 0, z: 0 }; playerVelocityY = 0; jumpRequested = false; lastPosition = ''; latestStateRevision = -1; localMovementVersion++; moveStarts.clear();
   if (scene) { selectObject(null); objectData.clear(); for (const mesh of meshes.values()) { sceneRoot.remove(mesh); disposeGroup(mesh); } meshes.clear(); beaconLabels.clear();lampLights.clear(); for (const mesh of otherPlayers.values()) { scene.remove(mesh); disposeGroup(mesh); } otherPlayers.clear(); }

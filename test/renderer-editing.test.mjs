@@ -255,31 +255,3 @@ test('clearing a local preview disposes its transient geometry and material', ()
   assert.equal(removed, true);
   assert.equal(h.run('movePreview'), null);
 });
-
-
-test('structured lighting refusal remains visible after its state refresh and is not retried', async () => {
-  const h = rendererHarness(), calls = [];
-  const current = { version: 1, ambientIntensity: 2.6, sunIntensity: 3.1 };
-  Object.assign(h.context, {
-    worldLightingPreview: { attempted: false, ambientIntensity: 3, sunIntensity: 4, version: 1, baseline: current },
-    worldState: { revision: 1, lighting: current }, latestStateRevision: 1,
-    role: 'admin', editing: false, settingsGeneration: 0,
-    updateLightingControls: () => {}, updateWorldLighting: () => {},
-    renderWorld: state => { h.context.worldState = state; },
-    request: async (path, method) => {
-      calls.push([path, method]);
-      if (path === '/command') return { commandRefused: true, error: 'version_conflict', message: 'Lighting version changed.' };
-      return { revision: 2, lighting: current, objects: [] };
-    },
-  });
-  h.load('async function applyWorldLightingPreview() {', "$('world-light-preview').addEventListener");
-  await h.run('applyWorldLightingPreview()');
-  assert.deepEqual(calls, [['/command', 'POST'], ['/state', undefined]]);
-  assert.equal(h.context.worldLightingPreview, null);
-  assert.match(h.element('world-light-message').textContent, /server refused Apply/i);
-  assert.match(h.element('world-light-message').textContent, /Lighting version changed/);
-  assert.match(h.element('world-light-message').textContent, /no retry was sent/i);
-  await h.run('applyWorldLightingPreview()');
-  assert.equal(calls.length, 2);
-});
-
