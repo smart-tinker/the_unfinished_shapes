@@ -129,7 +129,7 @@ test('renderer removes saved avatars as soon as the server omits them from onlin
     meshes=new Map(),otherPlayers=new Map(),scene={add(){},remove(){}},sceneRoot={remove(){}},
     disposeGroup=()=>{},avatar=()=>({position:{set(){}}}),selectObject=()=>{},positionKey=p=>String(p.x)+','+String(p.y)+','+String(p.z),
     fillInspector=()=>{};`);
-  h.load('function renderWorld(state, movementVersion = localMovementVersion, readSequence = null, connectionGeneration = worldConnectionGeneration) {', 'async function poll()');
+  h.load('function renderWorld(state, movementVersion = localMovementVersion) {', 'async function poll()');
 
   h.run(`renderWorld({revision:1,objects:[],me:{id:'alice',role:'builder'},
     players:[{id:'alice',position:{x:0,y:0,z:0}},{id:'bob',position:{x:1,y:0,z:0}},{id:'carol',position:{x:2,y:0,z:0}}],

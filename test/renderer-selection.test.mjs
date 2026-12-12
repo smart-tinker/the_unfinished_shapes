@@ -75,7 +75,7 @@ function removalHarness() {
  const events=[];
  Object.assign(h.context,{
   bridge:{},settingsGeneration:0,worldConnectionGeneration:0,worldStateRequestSequence:0,
-  renderedWorld:{generation:-1,revision:-1},pendingRemovals:new Map(),pollRunning:false,latestStateRevision:-1,
+  pendingRemovals:new Map(),latestStateRevision:-1,
   meId:null,role:null,worldState:null,worldRevision:-1,objectSnapshot:null,
   playerPosition:{x:0,y:1,z:0},playerVelocityY:0,lastPosition:'',moveRunning:false,localMovementVersion:0,
   objectData:new Map(),meshes:new Map(),beaconLabels:new Map(),lampLights:new Map(),otherPlayers:new Map(),
@@ -115,7 +115,7 @@ test('Remove succeeds only after the same world renders the POST revision withou
  assert.equal(posts,1);assert.equal(reads,2);assert.equal(h.context.pendingRemovals.size,0);
  const success=events.find(event=>event.message==='Shape removed.');
  assert.deepEqual(success,{message:'Shape removed.',isError:false,revision:41});
- assert.equal(h.context.renderedWorld.generation,0);assert.equal(h.context.renderedWorld.revision,41);
+ assert.equal(h.run('worldState.revision'),41);
  assert.deepEqual(JSON.parse(h.run('JSON.stringify([...objectData.keys()])')),['two','outside']);
  assert.equal(h.run('selectedId'),null);assert.equal(h.run('selectedIds.size'),0);
  assert.equal(h.element('selection-label').textContent,'No shape selected');
@@ -227,6 +227,17 @@ test('unknown Remove is per-ID, survives codexPath save, and does not block othe
  assert.equal(reads,3);assert.equal(removePosts,1);
  assert.equal(h.context.pendingRemovals.size,0,'the later committed state removes the per-ID guard');
 });
+test('poll starts its serialized state request synchronously',async()=>{
+ const f=removalHarness(),{h}=f;let reads=0,releaseState;
+ const stateResponse=new Promise(resolve=>{releaseState=resolve;});
+ h.context.request=path=>{assert.equal(path,'/state');reads++;return stateResponse;};
+ const pending=h.run('poll()');
+ assert.equal(reads,1,'the first GET starts before poll yields');
+ assert.equal(h.context.activeWorldPoll.sequence,1);
+ releaseState(f.initial);
+ await pending;
+ assert.equal(h.context.activeWorldPoll,null);
+});
 test('a definite Remove refusal is recoverable only after a fresh state read',async()=>{
  const f=removalHarness(),{h,events}=f;let posts=0,reads=0;
  h.context.request=async(path,method='GET',body)=>{
@@ -247,6 +258,16 @@ test('a definite Remove refusal is recoverable only after a fresh state read',as
  assert.ok(events.some(event=>event.message==='Shape removed.'&&event.revision===41));
 });
 
+test('a world connection change clears unresolved Remove state',async()=>{
+ const f=removalHarness(),{h}=f;prepareCodexPathSave(h);
+ const key=h.run("pendingRemovalKey('one',0)");
+ h.context.pendingRemovals.set(key,{id:'one',generation:0,beforeRevision:40,afterReadSequence:0,status:'unknown',revision:null,movementVersion:0});
+ h.context.request=async path=>{assert.equal(path,'/state');return f.initial;};
+ h.context.readSettings=()=>({...h.context.settings,serverUrl:'https://next.example'});
+ await h.run('saveSettings()');
+ assert.equal(h.context.worldConnectionGeneration,1);
+ assert.equal(h.context.pendingRemovals.size,0);
+});
 test('box selection uses projected object centers and includes occluded objects',()=>{
  const h=selectionHarness();
  h.context.THREE.Vector3=class {

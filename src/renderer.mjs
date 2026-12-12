@@ -9,11 +9,11 @@ let isFullscreen = false;
 let settings = { serverUrl: 'http://127.0.0.1:4317', token: '' };
 let selectedKind = 'block', selectedPreset = 'block', buildPreview = null, agentBuildPreview = null, selectedId = null, worldRevision = -1, connected = false, busy = false;
 let settingsGeneration = 0, ordinaryTurn = false;
-let worldConnectionGeneration=0, worldStateRequestSequence=0, renderedWorld={generation:-1,revision:-1};
+let worldConnectionGeneration=0, worldStateRequestSequence=0;
 const pendingRemovals=new Map();
 let activeWorldPoll=null;
 let agentControlState = null, agentControlRead = 0, agentControlLoading = false, agentControlBusy = false, goalMessageContextId = null;
-let pollRunning = false, moveRunning = false, playerPosition = { x: 0, y: 0, z: 0 }, playerVelocityY = 0, jumpRequested = false, meId = null, localMovementVersion = 0, latestStateRevision = -1;
+let moveRunning = false, playerPosition = { x: 0, y: 0, z: 0 }, playerVelocityY = 0, jumpRequested = false, meId = null, localMovementVersion = 0, latestStateRevision = -1;
 const MAX_SMOKE_RAF_FRAMES = 512;
 let movementFrameEpoch = 0, lastMovementSyncFrameEpoch = -1, lastMovementSyncAt = null;
 let smokeMovementFrameSequence = 0, smokeMoveRequestSequence = 0, latestSmokeMovementFrame = null;
@@ -315,9 +315,10 @@ async function applyWorldLightingPreview() {
     if(generation!==settingsGeneration)return;
     $('world-light-message').textContent='Apply outcome is unknown or conflicted. No retry was sent; refreshing the server state before another attempt. '+error.message;
     try{
-      const state=await poll({afterSequence:worldStateRequestSequence});
+      const state=await request('/state');
       if(generation!==settingsGeneration)return;
-      if(!state||!Number.isSafeInteger(state?.revision)||state.revision<latestStateRevision||!state.lighting)throw new Error(state?.message||'The server state could not be confirmed.');
+      if(state?.error||!Number.isSafeInteger(state?.revision)||state.revision<latestStateRevision||!state.lighting)throw new Error(state?.message||'The server state could not be confirmed.');
+      renderWorld(state);
       if(worldLightingPreview===preview){
         worldLightingPreview=null;updateWorldLighting(worldState);updateLightingControls(true);
         $('world-light-message').textContent='World state refreshed after Apply. Review current lighting before making another preview.';
@@ -877,7 +878,7 @@ function applySelection(ids, primary = null, fromPoll = false) {
   $('group-move-apply').disabled = true;
   return true;
 }
-function renderWorld(state, movementVersion = localMovementVersion, readSequence = null, connectionGeneration = worldConnectionGeneration) {
+function renderWorld(state, movementVersion = localMovementVersion) {
   if (state.revision < latestStateRevision) return;
   latestStateRevision = state.revision; worldState = state; worldRevision = state.revision;
   const firstState = meId !== state.me.id, savedPlayer = state.players.find(p => p.id === state.me.id);
@@ -905,53 +906,69 @@ function renderWorld(state, movementVersion = localMovementVersion, readSequence
     otherPlayers.get(remote.id).position.set(remote.position.x, remote.position.y, remote.position.z);
   }
   for (const [id, mesh] of otherPlayers) if (!live.has(id)) { scene.remove(mesh); disposeGroup(mesh); otherPlayers.delete(id); }
-  renderedWorld={generation:connectionGeneration,revision:state.revision};
-  if(readSequence!==null)confirmPendingRemovals(state,connectionGeneration,readSequence);
 }
-async function poll({afterSequence=null,movementVersion=null}={}) {
-  const generation=settingsGeneration,connectionGeneration=worldConnectionGeneration;
+async function poll() {
   if(!bridge)return null;
+  const generation=settingsGeneration,connectionGeneration=worldConnectionGeneration;
   if(activeWorldPoll){
     const active=activeWorldPoll;
-    if(Number.isSafeInteger(movementVersion))active.movementVersion=Math.min(active.movementVersion,movementVersion);
     const state=await active.promise;
     if(generation!==settingsGeneration||connectionGeneration!==worldConnectionGeneration)return null;
-    if(active.generation!==generation||active.connectionGeneration!==connectionGeneration||
-       (Number.isSafeInteger(afterSequence)&&active.sequence<=afterSequence))return poll({afterSequence,movementVersion});
-    return state;
+    return active.generation===generation&&active.connectionGeneration===connectionGeneration?state:poll();
   }
   const reconciliationPreview=worldLightingPreview?.needsReconcile?worldLightingPreview:null;
-  let readMovementVersion=localMovementVersion;
+  let movementVersion=localMovementVersion;
   for(const pending of pendingRemovals.values()){
-    if(pending.generation===connectionGeneration&&Number.isSafeInteger(pending.movementVersion))readMovementVersion=Math.min(readMovementVersion,pending.movementVersion);
+    if(pending.generation===connectionGeneration&&Number.isSafeInteger(pending.movementVersion))movementVersion=Math.min(movementVersion,pending.movementVersion);
   }
-  if(Number.isSafeInteger(movementVersion))readMovementVersion=Math.min(readMovementVersion,movementVersion);
-  const active={generation,connectionGeneration,movementVersion:readMovementVersion,sequence:++worldStateRequestSequence,promise:null};
-  activeWorldPoll=active;pollRunning=true;
-  active.promise=Promise.resolve().then(async()=>{
+  const active={generation,connectionGeneration,movementVersion,sequence:++worldStateRequestSequence,promise:null};
+  let resolveActive;
+  active.promise=new Promise(resolve=>{resolveActive=resolve;});
+  activeWorldPoll=active;
+  const finish=async()=>{
+    let result=null;
     try{
       const state=await request('/state');
-      if(generation!==settingsGeneration||connectionGeneration!==worldConnectionGeneration)return null;
+      if(generation!==settingsGeneration||connectionGeneration!==worldConnectionGeneration)return;
       if(state?.error)throw new Error(state.message||state.error);
-      if(scene)renderWorld(state,active.movementVersion,active.sequence,connectionGeneration);
+      if(scene&&state.revision>=latestStateRevision){
+        renderWorld(state,active.movementVersion);
+        confirmPendingRemovals(state,connectionGeneration,active.sequence);
+      }
       if(reconciliationPreview&&worldLightingPreview===reconciliationPreview&&worldState===state){
         worldLightingPreview=null;
         $('world-light-message').textContent='World state confirmed after the Apply outcome became unknown. Review current lighting before changing connections.';
         updateLightingControls(true);
       }
       $('connection').textContent='● World connected';$('connection').classList.remove('offline');
-      return state;
+      result=state;
     }catch(error){
-      if(generation!==settingsGeneration||connectionGeneration!==worldConnectionGeneration)return null;
-      $('connection').textContent='○ World offline';$('connection').classList.add('offline');feedback(error.message,true);
-      return null;
+      if(generation===settingsGeneration&&connectionGeneration===worldConnectionGeneration){
+        $('connection').textContent='○ World offline';$('connection').classList.add('offline');feedback(error.message,true);
+      }
     }finally{
-      if(activeWorldPoll===active){activeWorldPoll=null;pollRunning=false;}
+      if(activeWorldPoll===active)activeWorldPoll=null;
+      resolveActive(result);
     }
-  });
-  const state=await active.promise;
-  if(Number.isSafeInteger(afterSequence)&&active.sequence<=afterSequence)return poll({afterSequence,movementVersion});
-  return state;
+  };
+  void finish();
+  return await active.promise;
+}
+async function pollAfterRemoval(afterSequence,generation) {
+  while(generation===worldConnectionGeneration){
+    const active=activeWorldPoll;
+    if(active){
+      const state=await active.promise;
+      if(generation!==worldConnectionGeneration)return null;
+      if(active.sequence>afterSequence&&active.generation===settingsGeneration&&active.connectionGeneration===generation)return state;
+      continue;
+    }
+    const before=worldStateRequestSequence;
+    const state=await poll();
+    if(generation!==worldConnectionGeneration)return null;
+    if(worldStateRequestSequence>afterSequence||worldStateRequestSequence===before)return state;
+  }
+  return null;
 }
 const positionKeyCoordinate = value => value === PLAYER_BOUNDARY ? 'edge+' : value === -PLAYER_BOUNDARY ? 'edge-' : value.toFixed(2);
 function positionKey(position) { return `${positionKeyCoordinate(position.x)},${position.y.toFixed(8)},${positionKeyCoordinate(position.z)}`; }
@@ -1136,7 +1153,7 @@ async function removeSelectedShape() {
       return;
     }
     pending.status='accepted';pending.revision=result.revision;pending.afterReadSequence=worldStateRequestSequence;
-    await poll({afterSequence:pending.afterReadSequence,movementVersion});
+    await pollAfterRemoval(pending.afterReadSequence,generation);
     if(generation!==worldConnectionGeneration)return;
     if(pendingRemovals.has(key))feedback('The server accepted removal, but the displayed world has not confirmed it. No retry was sent.');
   }catch{
@@ -1174,9 +1191,10 @@ async function applyGroupMove() {
     if (generation !== settingsGeneration) return;
     let confirmed = false, stateRead = false;
     try {
-      const snapshot = await poll({afterSequence:worldStateRequestSequence});
+      const snapshot = await request('/state');
       if (generation !== settingsGeneration) return;
-      if (snapshot) { stateRead = true; confirmed = matches(snapshot.objects); }
+      if (snapshot.error) throw new Error(snapshot.message || snapshot.error);
+      renderWorld(snapshot); stateRead = true; confirmed = matches(snapshot.objects);
     } catch { /* Do not retry an operation whose outcome is unknown. */ }
     clearMovePreview();
     $('group-move-status').textContent = confirmed
@@ -1236,10 +1254,12 @@ $('edit-form').addEventListener('submit', async event => {
     if (generation !== settingsGeneration) return;
     let confirmed = false;
     try {
-      const snapshot = await poll({afterSequence:worldStateRequestSequence});
+      const snapshot = await request('/state');
       if (generation !== settingsGeneration) return;
+      if (snapshot.error) throw new Error(snapshot.message || snapshot.error);
+      renderWorld(snapshot);
       const latest = objectData.get(id);
-      confirmed = Boolean(snapshot && latest && fields.every(field => JSON.stringify(latest[field]) === JSON.stringify(body[field])));
+      confirmed = Boolean(latest && fields.every(field => JSON.stringify(latest[field]) === JSON.stringify(body[field])));
     } catch { /* Preserve the draft when the server outcome cannot be confirmed. */ }
     if (generation !== settingsGeneration) return;
     if (confirmed) {
@@ -1346,7 +1366,7 @@ async function saveSettings({ reconnecting = false } = {}) {
     await bridge.disconnectCodex(); connected = false; busy = false; updateChatControls();
     setAgentStatus('Settings changed · reconnect Codex');
   }
-  settings = next; settingsGeneration++;if(worldSettingsChanged)worldConnectionGeneration++;$('lighting-quality').value=settings.lightingQuality||'full';updateWorldLighting(worldState);
+  settings = next; settingsGeneration++;if(worldSettingsChanged){worldConnectionGeneration++;pendingRemovals.clear();}$('lighting-quality').value=settings.lightingQuality||'full';updateWorldLighting(worldState);
   const { token, ...persisted } = settings; await bridge.saveSettings(persisted);
   worldRevision = -1; objectSnapshot = ''; worldState = { lighting:{version:0,ambientIntensity:2.6,sunIntensity:3.1}, objects: [] };worldLightingPreview=null;lightingInputVersion=-1;lampLights.clear(); meId = null; playerPosition = { x: 0, y: 0, z: 0 }; playerVelocityY = 0; jumpRequested = false; lastPosition = ''; latestStateRevision = -1; localMovementVersion++; moveStarts.clear();
   if (scene) { selectObject(null); objectData.clear(); for (const mesh of meshes.values()) { sceneRoot.remove(mesh); disposeGroup(mesh); } meshes.clear(); beaconLabels.clear();lampLights.clear(); for (const mesh of otherPlayers.values()) { scene.remove(mesh); disposeGroup(mesh); } otherPlayers.clear(); }
