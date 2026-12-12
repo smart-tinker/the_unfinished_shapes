@@ -50,6 +50,9 @@ const safeDiagnosticMarkers = new Set([
   'TUS_UIA_TEST: result=timeout-phase-child-start',
   'TUS_UIA_TEST: result=timeout-phase-fromhandle-start',
   'TUS_UIA_TEST: result=timeout-phase-next-sibling-done-63',
+  'TUS_UIA_TEST: result=timeout-phase-scan-complete',
+  'TUS_UIA_DIAG: matcher-result=received-before-deadline',
+  'TUS_UIA_DIAG: matcher-result=unknown',
   'TUS_UIA: ui-child-killing',
   'TUS_UIA: ui-child-kill-waiting',
   'TUS_UIA: ui-child-exit-checking',
@@ -219,6 +222,8 @@ test('bounded UIA child preserves only a complete safe phase after kill and reap
     'the synthetic pending reader reports unknown without a live HWND');
   assert.match(safeOutput, /^TUS_UIA_DIAG: prompt-window-wm-null=unknown$/m,
     'the synthetic pending reader reports unknown for the captured prompt without a live HWND');
+  assert.match(safeOutput, /^TUS_UIA_DIAG: matcher-result=unknown$/m,
+    'a hung child without a matcher result remains unknown');
   assert.match(safeOutput, /^TUS_UIA_DIAG: bounded-wait-returned$/m,
     'the bounded process wait returned before child cleanup');
   assert.match(safeOutput, /^TUS_UIA_DIAG: wait-(?:timed-out|budget-expired)$/m,
@@ -241,6 +246,34 @@ test('bounded UIA child preserves only a complete safe phase after kill and reap
     'the production reader emits both safe payload timing components');
   assert.equal(/UNAPPROVED_PROMPT_TEST_PAYLOAD|phase-unapproved-test-output|phase-payload-read-start-partial/.test(stdout + stderr), false,
     'arbitrary and unterminated child output is never surfaced');
+});
+
+test('allowlisted matcher result receipt does not turn a hung UIA child into success or a click', { skip: process.platform !== 'win32' }, async () => {
+  const startedAt = Date.now();
+  let stdout = '';
+  let stderr = '';
+  let processFailed = false;
+  try {
+    ({ stdout, stderr } = await run('powershell.exe', [
+      '-NoLogo', '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass',
+      '-File', readerTest, '-EmitMatcherResult',
+    ], { timeout: 35000, windowsHide: true }));
+  } catch (error) {
+    processFailed = true;
+    stdout = String(error?.stdout ?? '');
+    stderr = String(error?.stderr ?? '');
+  }
+  const safeOutput = safeDiagnosticOutput(stdout);
+  console.log(safeOutput || 'TUS_UIA_DIAG: no-safe-markers');
+
+  assert.ok(Date.now() - startedAt < 8000, 'the 6.5-second timeout and cleanup stay bounded');
+  assert.equal(processFailed, false, 'the production reader fixture exits successfully');
+  assert.match(safeOutput, /^TUS_UIA_TEST: result=timeout-phase-scan-complete$/m,
+    'an unfinished child remains a timeout even after its matcher result is observed');
+  assert.match(safeOutput, /^TUS_UIA_DIAG: matcher-result=received-before-deadline$/m,
+    'the callback records only timely receipt of an allowlisted matcher result');
+  assert.equal(stdout.includes('TUS_UIA_CHILD: mismatch'), false,
+    'the actual matcher result is never printed by the parent diagnostic');
 });
 
 test('embedded production UIA child separates JSON parsing from FromHandle', { skip: process.platform !== 'win32' }, async () => {

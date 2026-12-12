@@ -1,3 +1,4 @@
+param([switch]$EmitMatcherResult)
 $ErrorActionPreference = 'Stop'
 Add-Type -TypeDefinition @'
 public static class TusWindowLookup {
@@ -20,7 +21,20 @@ function Write-UiaPhaseMarker {
   }
 }
 . (Join-Path $PSScriptRoot '..\scripts\windows-uia-child-reader.ps1')
-$testChildScript = @'
+if ($EmitMatcherResult) {
+  $testChildScript = @'
+[Console]::Out.WriteLine('TUS_UIA_CHILD: phase-child-start')
+[Console]::Out.Flush()
+[Console]::Out.WriteLine('TUS_UIA_CHILD: phase-fromhandle-start')
+[Console]::Out.Flush()
+[Console]::Out.WriteLine('TUS_UIA_CHILD: phase-scan-complete')
+[Console]::Out.Flush()
+[Console]::Out.WriteLine('TUS_UIA_CHILD: mismatch')
+[Console]::Out.Flush()
+Start-Sleep -Seconds 30
+'@
+} else {
+  $testChildScript = @'
 [Console]::Out.WriteLine('TUS_UIA_CHILD: phase-child-start')
 [Console]::Out.Flush()
 [Console]::Out.WriteLine('TUS_UIA_CHILD: phase-fromhandle-start')
@@ -35,6 +49,7 @@ $testChildScript = @'
 [Console]::Out.Flush()
 Start-Sleep -Seconds 30
 '@
+}
 $watch = [Diagnostics.Stopwatch]::StartNew()
 $result = Get-UiaPromptBodyResult -WindowHandle ([IntPtr]::Zero) -ExpectedMessages @('fixture-message') -ExpectedDetails @('fixture-detail') -GoalStatusPrefix 'fixture-prefix' -ExpectedProcessId 0 -ExpectedOwnerHandle '0' -ChildScriptOverride $testChildScript
 $watch.Stop()

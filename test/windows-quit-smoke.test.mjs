@@ -583,6 +583,15 @@ test('owner and captured prompt probes are bounded, safe, and diagnostic-only', 
       'the reason diagnostic cannot change the UI action outcome',
     );
   }
+  for (const status of ['received-before-deadline', 'unknown']) {
+    const line = 'TUS_UIA_DIAG: matcher-result=' + status;
+    assert.equal(safeUiDiagnosticLine(line), line);
+    assert.equal(
+      safeUiFailureOutcome(['prompt-reader-timeout-phase-scan-complete', line]),
+      'prompt-reader-timeout-phase-scan-complete',
+      'matcher receipt diagnostics do not convert a reader timeout into acceptance',
+    );
+  }
   for (const line of [
     'TUS_UIA_DIAG: owner-window-wm-null=responsive C:\\private',
     'TUS_UIA_DIAG: owner-window-wm-null=blocked',
@@ -590,6 +599,8 @@ test('owner and captured prompt probes are bounded, safe, and diagnostic-only', 
     'TUS_UIA_DIAG: prompt-window-wm-null=blocked',
     'TUS_UIA_DIAG: prompt-window-wm-null-reason=other',
     'TUS_UIA_DIAG: prompt-window-wm-null-reason=identity-mismatch C:\\private',
+    'TUS_UIA_DIAG: matcher-result=mismatch',
+    'TUS_UIA_DIAG: matcher-result=received-before-deadline C:\\private',
     'The Unfinished Shapes at C:\\private',
   ]) assert.equal(safeUiDiagnosticLine(line), null);
   for (const name of ['owner-window-wm-null', 'prompt-window-wm-null']) {
@@ -601,6 +612,14 @@ test('owner and captured prompt probes are bounded, safe, and diagnostic-only', 
       );
     }
   }
+  const timeoutButtonPath = windowsUI.slice(
+    windowsUI.indexOf("if ($uiaResult -match '^timeout-"),
+    windowsUI.indexOf("if ($uiaResult -match '^matched-"),
+  );
+  assert.match(timeoutButtonPath, /LastPromptStatus = 'expected-body-timeout'/);
+  assert.match(timeoutButtonPath, /return \[IntPtr\]::Zero/);
+  assert.equal(timeoutButtonPath.includes('FindExpectedQuitButton'), false,
+    'a matcher token observed before timeout cannot reach button lookup');
   assert.match(windowsUI, /private const uint WM_NULL = 0x0000/);
   assert.match(windowsUI, /GetWindowProcessId\(expectedOwner\) != expectedProcessId/);
   const promptProbeStart = windowsUI.indexOf('public static string ProbeExpectedPromptWindow(');
