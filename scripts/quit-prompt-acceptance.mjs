@@ -76,6 +76,9 @@ export async function safeKeepOpenOutcome(attempt) {
       : null;
     const outcome = match?.[1];
     if (!outcome) return 'unknown';
+    let killed;
+    try { killed = error?.killed === true; } catch { return 'unknown'; }
+    if (killed) return 'timeout';
     if (outcome === 'expected-body-mismatch' || outcome === 'prompt-expected-body-mismatch') return 'expected-body-mismatch';
     const safeOutcome = safeUiFailureOutcome([outcome], outcome);
     if (/^timeout-[a-z0-9-]{1,32}$/.test(safeOutcome)) return 'timeout';
@@ -108,7 +111,9 @@ async function ui(action, pid, menuKey, apartment = 'MTA', ownerWindowHandle) {
       ? 'timeout-' + String(error.signal ?? 'unknown').toLowerCase().replace(/[^a-z0-9-]/g, '')
       : 'exit-' + (String(error.code ?? 'unknown').replace(/[^A-Za-z0-9_-]/g, '').slice(0, 32) || 'unknown');
     const detail = safeUiFailureOutcome(markers.slice(-3).map(line => line.slice(9).toLowerCase()), processFailure);
-    throw new Error('Windows native quit UI action failed: ' + action + ' (' + detail + ')');
+    const failure = new Error('Windows native quit UI action failed: ' + action + ' (' + detail + ')');
+    if (action === 'keep-open' && error.killed === true) failure.killed = true;
+    throw failure;
   }
   if (stdout.trim()) console.log(stdout.trim());
   return stdout.trim();

@@ -953,8 +953,14 @@ test('synthetic offline prompt abort is fail-closed for each body field and pres
 
 test('second modified-body Keep Open reports only the safe attempt outcome', async () => {
   const { safeKeepOpenOutcome } = await import('../scripts/quit-prompt-acceptance.mjs');
-  const failed = outcome => () => {
-    throw new Error('Windows native quit UI action failed: keep-open (' + outcome + ')');
+  const { readFile } = await import('node:fs/promises');
+  const source = await readFile(new URL('../scripts/quit-prompt-acceptance.mjs', import.meta.url), 'utf8');
+  const ui = source.slice(source.indexOf('async function ui'), source.indexOf('async function promptOwnerWindowIdentity'));
+  assert.match(ui, /if \(action === 'keep-open' && error\.killed === true\) failure\.killed = true;/);
+  const failed = (outcome, killed = false) => () => {
+    const error = new Error('Windows native quit UI action failed: keep-open (' + outcome + ')');
+    if (killed) error.killed = true;
+    throw error;
   };
   const sentinel = 'private_prompt_caption';
   const outcomes = [];
@@ -963,6 +969,7 @@ test('second modified-body Keep Open reports only the safe attempt outcome', asy
   }
   outcomes.push(['reader-timeout', await safeKeepOpenOutcome(failed('prompt-reader-timeout-phase-fromhandle-start'))]);
   outcomes.push(['command-timeout', await safeKeepOpenOutcome(failed('timeout-sigterm'))]);
+  outcomes.push(['killed-mismatch', await safeKeepOpenOutcome(failed('prompt-expected-body-mismatch', true))]);
   outcomes.push(['timeout-suffix', await safeKeepOpenOutcome(failed('timeout-expected-body-mismatch'))]);
   outcomes.push(['exit-suffix', await safeKeepOpenOutcome(failed('exit-expected-body-mismatch'))]);
   outcomes.push(['resolved', await safeKeepOpenOutcome(async () => {})]);
@@ -971,6 +978,7 @@ test('second modified-body Keep Open reports only the safe attempt outcome', asy
   assert.deepEqual(outcomes, [
     ['detail', 'expected-body-mismatch'],
     ['message', 'expected-body-mismatch'],
+    ['killed-mismatch', 'timeout'],
     ['reader-timeout', 'prompt-reader-timeout-phase-fromhandle-start'],
     ['command-timeout', 'timeout'],
     ['timeout-suffix', 'timeout'],
