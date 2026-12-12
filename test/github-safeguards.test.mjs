@@ -6,6 +6,7 @@ const read = (p) => readFileSync(new URL(`../${p}`, import.meta.url), 'utf8').re
 test('security checks use public standard runners without PR write or privileged PR triggers', () => {
   const workflow = read('.github/workflows/security.yml');
   assert.match(workflow, /github\.event\.repository\.private == false/g);
+  assert.ok(workflow.includes("if: github.event.repository.private == false && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)"));
   assert.match(workflow, /runs-on: ubuntu-24\.04/g);
   assert.doesNotMatch(workflow, /pull_request_target|secrets: inherit|pull-requests: write|contents: write|upload-artifact/);
   assert.match(workflow, /fail-on-severity: high/);
