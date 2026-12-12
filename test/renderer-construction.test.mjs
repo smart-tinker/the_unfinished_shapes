@@ -2,6 +2,10 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
 import {rendererHarness} from './support/renderer-harness.mjs';
+import {mkdtemp,rm} from 'node:fs/promises';
+import {tmpdir} from 'node:os';
+import path from 'node:path';
+import {createWorldServer} from '../src/server.mjs';
 
 test('construction palette exposes stairs, ramps, direction and preview/apply controls',()=>{
  const html=readFileSync(new URL('../src/index.html',import.meta.url),'utf8');
@@ -63,6 +67,77 @@ test('build preview stays local until Apply and Cancel never sends a command',as
  assert.equal(commands.length,1,'Cancel must stay local');
  assert.equal(removed.length,2,'Apply and Cancel each remove their preview');
 });
+
+test('a lost build response can still persist after local Cancel without false certainty',async t=>{
+ const directory=await mkdtemp(path.join(tmpdir(),'shapes-renderer-build-'));
+ const token='test-only-alice-token';
+ let app;
+ t.after(async()=>{if(app?.listening)await app.shutdown();await rm(directory,{recursive:true,force:true});});
+ app=await createWorldServer({dataPath:path.join(directory,'world.json'),users:{[token]:{id:'alice',role:'builder'}},port:0});
+ await app.start();
+ const url='http://127.0.0.1:'+app.address().port;
+ const posts=[],messages=[];let released=0;
+ const transport={
+  async request(request){
+   assert.equal(request.path,'/command');assert.equal(request.method,'POST');
+   posts.push({path:request.path,method:request.method,body:structuredClone(request.body)});
+   throw new Error('Connection lost before the response.');
+  },
+  async release(){
+   assert.equal(released,0,'the held command can be released only once');released++;
+   const pending=posts[0];
+   const response=await fetch(url+pending.path,{method:pending.method,headers:{Authorization:'Bearer '+token,'Content-Type':'application/json'},body:JSON.stringify(pending.body)});
+   assert.equal(response.status,200);await response.arrayBuffer();
+  },
+ };
+ const h=rendererHarness(),added=[],removed=[];
+ class Shape {constructor(){this.points=[];}moveTo(x,y){this.points.push([x,y]);}lineTo(x,y){this.points.push([x,y]);}closePath(){}}
+ class ExtrudeGeometry {constructor(shape,options){this.shape=shape;this.options=options;}translate(){return this;}}
+ class BoxGeometry {constructor(...dimensions){this.dimensions=dimensions;}}
+ class Group {constructor(){this.children=[];this.userData={};this.position={set(){}};this.rotation={y:0};}add(child){this.children.push(child);}traverse(callback){callback(this);for(const child of this.children)callback(child);}}
+ class Material {constructor(options){this.color={value:options.color,set(value){this.value=value;}};this.roughness=options.roughness;}clone(){return new Material({color:this.color.value,roughness:this.roughness});}}
+ class Mesh {constructor(geometry,material){this.geometry=geometry;this.material=material;this.userData={};this.position={set(){}};}}
+ h.context.THREE={Shape,ExtrudeGeometry,BoxGeometry,Group,Mesh,MeshStandardMaterial:Material};
+ h.context.SHAPE_DEFAULT_SIZES={stairs:{x:8,y:2,z:4},ramp:{x:4,y:2,z:8}};
+ h.context.document.querySelectorAll=()=>[];
+ h.context.scene={add(mesh){added.push(mesh);},remove(mesh){removed.push(mesh);}};
+ h.context.selectedKind='stairs';h.context.selectedPreset='stairs';h.context.buildPreview=null;
+ h.context.settings={serverUrl:url,token};h.context.bridge=transport;h.context.settingsGeneration=0;h.context.editing=false;
+ h.context.disposeGroup=()=>{};h.context.updateWorldLighting=()=>{};h.context.feedback=(message,error=false)=>messages.push({message,error});
+ h.load("function request(path, method = 'GET', body)","function avatar(");
+ h.load('async function command(body)','async function applyInteractiveAction(');
+ h.load('function objectMesh(object)','function pointerRay(');
+ h.load('function clearBuildPreview()','function clearMovePreview()');
+ h.load("for (const button of document.querySelectorAll('[data-kind]'))","$('remove').addEventListener('click'");
+ h.element('build-x').value='4';h.element('build-z').value='6';h.element('build-direction').value='east';
+ const readState=async()=>{const response=await fetch(url+'/state',{headers:{Authorization:'Bearer '+token}});assert.equal(response.status,200);return response.json();};
+ h.element('build-form').listeners.submit({preventDefault(){}});
+ assert.equal(posts.length,0,'preview creation sends no command');
+ h.element('build-cancel').listeners.click();
+ assert.equal(posts.length,0,'Cancel before Apply sends no command');
+ assert.match(messages.at(-1).message,/shared world was not changed/);
+ h.element('build-form').listeners.submit({preventDefault(){}});
+ assert.equal(posts.length,0);
+ await h.element('build-apply').listeners.click();
+ assert.equal(posts.length,1,'Apply sends exactly one command to the transport');
+ assert.equal(h.context.buildPreview.attempted,true);
+ await h.element('build-apply').listeners.click();
+ assert.equal(posts.length,1,'the same attempted preview cannot be retried');
+ h.element('build-cancel').listeners.click();
+ assert.equal(h.context.buildPreview,null,'Cancel clears only the local preview');
+ assert.match(messages.at(-1).message,/result is unknown.*may have reached the shared world/i);
+ assert.match(messages.at(-1).message,/Check the world before submitting another build/);
+ assert.equal(messages.at(-1).error,true);
+ const beforeRelease=await readState();
+ assert.equal(beforeRelease.revision,0);assert.equal(beforeRelease.objects.length,0);
+ assert.equal(posts[0].body.type,'build');
+ await transport.release();
+ assert.equal(released,1);
+ const afterRelease=await readState();
+ assert.equal(afterRelease.revision,1);assert.equal(afterRelease.objects.length,1);
+ assert.equal(afterRelease.objects[0].type,'stairs');assert.equal(afterRelease.objects[0].ownerId,'alice');
+});
+
 
 test('canceling an agent preview clears only local ghosts and never calls Apply',async()=>{
  const h=rendererHarness(),removed=[],decisions=[],commands=[];
