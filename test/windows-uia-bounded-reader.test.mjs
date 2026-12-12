@@ -48,6 +48,8 @@ const safeDiagnosticMarkers = new Set([
   'TUS_UIA_TEST: result=timeout-phase-child-start',
   'TUS_UIA_TEST: result=timeout-phase-fromhandle-start',
   'TUS_UIA_TEST: result=timeout-phase-next-sibling-done-63',
+  'TUS_UIA_TEST: serializer-roundtrip=pass',
+  'TUS_UIA_TEST: serializer-roundtrip=fail',
   'TUS_UIA: ui-child-killing',
   'TUS_UIA: ui-child-kill-waiting',
   'TUS_UIA: ui-child-exit-checking',
@@ -159,6 +161,32 @@ test('bounded WaitForExit control honors 1000ms with redirected streams and asyn
   }
   assert.match(safeOutput, /^TUS_UIA_CONTROL: stdout-eof-(?:completed|pending)$/m,
     'stdout EOF is observed without a blocking wait');
+});
+
+test('parent UIA encoder round-trips typed payload through stdin and PowerShell JSON parsing', { skip: process.platform !== 'win32' }, async () => {
+  const startedAt = Date.now();
+  let stdout = '';
+  let stderr = '';
+  let processFailed = false;
+  try {
+    ({ stdout, stderr } = await run('powershell.exe', [
+      '-NoLogo', '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass',
+      '-File', readerTest, '-Mode', 'serializer-roundtrip',
+    ], { timeout: 15000, windowsHide: true }));
+  } catch (error) {
+    processFailed = true;
+    stdout = String(error?.stdout ?? '');
+    stderr = String(error?.stderr ?? '');
+  }
+  const safeOutput = safeDiagnosticOutput(stdout);
+  console.log(safeOutput || 'TUS_UIA_TEST: serializer-roundtrip=unknown');
+  assert.ok(Date.now() - startedAt < 10000, 'the encoder round-trip stays bounded by the existing reader budget plus process startup');
+  assert.equal(processFailed, false, 'the Windows PowerShell round-trip fixture exits successfully');
+  assert.equal((safeOutput.match(/^TUS_UIA_TEST: serializer-roundtrip=pass$/gm) || []).length, 1,
+    'the parent payload preserves exact typed fields through UTF-16 Base64 stdin decoding');
+  assert.equal((safeOutput.match(/^TUS_UIA_TEST: serializer-roundtrip=fail$/gm) || []).length, 0);
+  assert.equal(/UNAPPROVED_UIA_WIRE_SENTINEL/.test(stdout + stderr), false,
+    'special-character payload values are never echoed');
 });
 
 test('bounded UIA child preserves only a complete safe phase after kill and reap', { skip: process.platform !== 'win32' }, async () => {
