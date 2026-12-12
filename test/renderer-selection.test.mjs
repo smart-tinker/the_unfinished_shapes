@@ -58,6 +58,86 @@ test('poll keeps valid selected IDs and drops IDs deleted from the world',()=>{
  assert.deepEqual(JSON.parse(h.run('JSON.stringify([...selectedIds])')),[]);
 });
 
+test('remove confirms only after a rendered poll reaches the POST revision',async()=>{
+ const h=selectionHarness();
+ const makeObject=(id,x)=>({
+  id,type:'block',ownerId:'alice',position:{x,y:1,z:0},size:{x:1,y:1,z:1},
+  color:'#8aa0b2',blocksMovement:true,supportsPlayer:false,usePolicy:'owner_admin',version:1,
+ });
+ const oldObjects=[makeObject('one',0),makeObject('two',2),makeObject('outside',4)];
+ const makeState=(revision,objects)=>({
+  revision,objects,me:{id:'alice',role:'builder'},
+  players:[{id:'alice',position:{x:0,y:1,z:0},velocityY:0}],onlinePlayerIds:[],
+ });
+ const oldState=makeState(40,oldObjects),latestState=makeState(41,oldObjects.slice(1));
+ let releaseOldState,signalOldGet,signalPost;
+ const oldStateResponse=new Promise(resolve=>{releaseOldState=resolve;});
+ const oldGetStarted=new Promise(resolve=>{signalOldGet=resolve;});
+ const postConfirmed=new Promise(resolve=>{signalPost=resolve;});
+ let oldStateReleased=false,stateReads=0,removePosts=0;
+ const requests=[],confirmations=[];
+ Object.assign(h.context,{
+  bridge:{},pollRunning:false,settingsGeneration:0,localMovementVersion:0,latestStateRevision:0,
+  meId:null,role:null,worldState:null,worldRevision:0,objectSnapshot:null,
+  playerPosition:{x:0,y:1,z:0},playerVelocityY:0,lastPosition:'',moveRunning:false,
+  objectData:new Map(),meshes:new Map(),beaconLabels:new Map(),lampLights:new Map(),otherPlayers:new Map(),
+  scene:{add(){},remove(){}},sceneRoot:{add(){},remove(){}},
+  objectMesh:()=>({userData:{},position:{set(){}}}),disposeGroup(){},avatar:()=>({position:{set(){}}}),
+  positionKey:()=>'',worldLightingPreview:null,feedback(message,isError=false){
+   const value=Number(h.element('revision').textContent.replace('REV ',''));
+   confirmations.push({message,isError,revision:Number.isFinite(value)?value:null});
+  },
+ });
+ h.context.request=(path,method='GET',body)=>{
+  requests.push({path,method,body});
+  if(path==='/state'){
+   stateReads++;
+   if(stateReads===1){signalOldGet();return oldStateResponse;}
+   return Promise.resolve(latestState);
+  }
+  assert.equal(path,'/command');
+  assert.equal(method,'POST');
+  assert.equal(body?.type,'remove');
+  assert.equal(body?.id,'one');
+  removePosts++;
+  assert.equal(oldStateReleased,false,'the stale GET must still be held when POST confirms');
+  signalPost({revision:latestState.revision});
+  return Promise.resolve({revision:latestState.revision});
+ };
+ h.context.oldState=oldState;
+ h.load('function renderWorld(state,','const positionKeyCoordinate');
+ h.load('async function command(body)','async function applyInteractiveAction(');
+ h.load("$('remove').addEventListener('click'","$('move-grid-step').disabled");
+ h.run('renderWorld(oldState);selectObject("one")');
+ const oldPoll=h.run('poll()');
+ await oldGetStarted;
+ const remove=h.element('remove').listeners.click();
+ try {
+  const post=await postConfirmed;
+  assert.equal(post.revision,latestState.revision);
+  await new Promise(resolve=>setImmediate(resolve));
+ } finally {
+  oldStateReleased=true;
+  releaseOldState(oldState);
+ }
+ await Promise.all([oldPoll,remove]);
+ if(h.context.worldRevision<latestState.revision) await h.run('poll()');
+ assert.equal(removePosts,1,'only one mutation POST is sent');
+ assert.equal(requests.filter(request=>request.method==='POST').length,1);
+ assert.deepEqual(confirmations.filter(event=>event.message==='Shape removed.').map(event=>event.revision),[latestState.revision],
+  'success must follow rendering the revision confirmed by POST');
+ assert.equal(h.context.worldRevision,latestState.revision);
+ assert.deepEqual(JSON.parse(h.run('JSON.stringify([...objectData.keys()])')),['two','outside']);
+ assert.deepEqual(JSON.parse(h.run('JSON.stringify([...objectData.values()])')),latestState.objects);
+ assert.equal(h.run('selectedId'),null);
+ assert.equal(h.run('selectedIds.size'),0);
+ assert.equal(h.element('selection-label').textContent,'No shape selected');
+ assert.equal(h.element('edit-form').hidden,true);
+ assert.equal(h.element('edit-fields').disabled,true);
+ assert.equal(h.element('edit-interaction-fields').disabled,true);
+ assert.equal(h.element('remove').disabled,true);
+});
+
 test('box selection uses projected object centers and includes occluded objects',()=>{
  const h=selectionHarness();
  h.context.THREE.Vector3=class {
