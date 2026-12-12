@@ -153,7 +153,7 @@ test('the ASAR verifier accepts locked packages and fails closed on dependency d
     {
       options: { omitRootTar: true },
       exit: 1,
-      output: 'tar=missing tar7=unknown esm=missing',
+      output: 'tar=missing minimatch=match tar7=unknown esm=missing',
     },
     {
       options: { omitRootTarEsmEntry: true },
