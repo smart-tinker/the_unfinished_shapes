@@ -88,15 +88,18 @@ const safeDiagnosticMarkers = new Set([
   'TUS_UIA_PROBE_TEST: blocked-prompt-entered',
   'TUS_UIA_PROBE_TEST: stale-zero-unknown',
   'TUS_UIA_PROBE_TEST: recovered-prompt',
-  'TUS_UIA_PAYLOAD_TEST: valid-json-order=pass',
-  'TUS_UIA_PAYLOAD_TEST: valid-fromhandle=observed',
-  'TUS_UIA_PAYLOAD_TEST: valid-process=completed',
-  'TUS_UIA_PAYLOAD_TEST: valid-process=timeout-after-fromhandle',
-  'TUS_UIA_PAYLOAD_TEST: malformed-json-start=observed',
-  'TUS_UIA_PAYLOAD_TEST: malformed-unavailable=observed',
-  'TUS_UIA_PAYLOAD_TEST: malformed-json-done=absent',
-  'TUS_UIA_PAYLOAD_TEST: malformed-fromhandle=absent',
-  'TUS_UIA_PAYLOAD_TEST: malformed-sentinel=absent',
+  'TUS_UIA_PAYLOAD_TEST: decoder-order=abba',
+  'TUS_UIA_PAYLOAD_TEST: four-fields=equal',
+  'TUS_UIA_PAYLOAD_TEST: trial-a1-start',
+  'TUS_UIA_PAYLOAD_TEST: trial-a1-end',
+  'TUS_UIA_PAYLOAD_TEST: trial-b1-start',
+  'TUS_UIA_PAYLOAD_TEST: trial-b1-end',
+  'TUS_UIA_PAYLOAD_TEST: trial-b2-start',
+  'TUS_UIA_PAYLOAD_TEST: trial-b2-end',
+  'TUS_UIA_PAYLOAD_TEST: trial-a2-start',
+  'TUS_UIA_PAYLOAD_TEST: trial-a2-end',
+  'TUS_UIA_PAYLOAD_TEST: malformed-a=fail-closed',
+  'TUS_UIA_PAYLOAD_TEST: malformed-b=fail-closed',
 ]);
 
 function safeDiagnosticOutput(output) {
@@ -276,7 +279,7 @@ test('allowlisted matcher result receipt does not turn a hung UIA child into suc
     'the actual matcher result is never printed by the parent diagnostic');
 });
 
-test('embedded production UIA child separates JSON parsing from FromHandle', { skip: process.platform !== 'win32' }, async () => {
+test('paired production UIA JSON decoders preserve fields and reject malformed input', { skip: process.platform !== 'win32' }, async () => {
   let stdout = '';
   let stderr = '';
   let processFailed = false;
@@ -293,20 +296,50 @@ test('embedded production UIA child separates JSON parsing from FromHandle', { s
   const safeOutput = safeDiagnosticOutput(stdout);
   console.log(safeOutput || 'TUS_UIA_PAYLOAD_TEST: no-safe-markers');
 
-  assert.equal(processFailed, false, 'the bounded production-payload fixture exits successfully');
-  const markers = new Set(safeOutput.split(/\r?\n/));
+  assert.equal(processFailed, false, 'the paired production-reader fixture exits successfully');
+  const lines = safeOutput.split(/\r?\n/);
+  const markers = new Set(lines);
   for (const marker of [
-    'TUS_UIA_PAYLOAD_TEST: valid-json-order=pass',
-    'TUS_UIA_PAYLOAD_TEST: valid-fromhandle=observed',
-    'TUS_UIA_PAYLOAD_TEST: malformed-json-start=observed',
-    'TUS_UIA_PAYLOAD_TEST: malformed-unavailable=observed',
-    'TUS_UIA_PAYLOAD_TEST: malformed-json-done=absent',
-    'TUS_UIA_PAYLOAD_TEST: malformed-fromhandle=absent',
-    'TUS_UIA_PAYLOAD_TEST: malformed-sentinel=absent',
+    'TUS_UIA_PAYLOAD_TEST: decoder-order=abba',
+    'TUS_UIA_PAYLOAD_TEST: four-fields=equal',
+    'TUS_UIA_PAYLOAD_TEST: trial-a1-start',
+    'TUS_UIA_PAYLOAD_TEST: trial-a1-end',
+    'TUS_UIA_PAYLOAD_TEST: trial-b1-start',
+    'TUS_UIA_PAYLOAD_TEST: trial-b1-end',
+    'TUS_UIA_PAYLOAD_TEST: trial-b2-start',
+    'TUS_UIA_PAYLOAD_TEST: trial-b2-end',
+    'TUS_UIA_PAYLOAD_TEST: trial-a2-start',
+    'TUS_UIA_PAYLOAD_TEST: trial-a2-end',
+    'TUS_UIA_PAYLOAD_TEST: malformed-a=fail-closed',
+    'TUS_UIA_PAYLOAD_TEST: malformed-b=fail-closed',
   ]) assert.ok(markers.has(marker), marker + ' is observed');
-  assert.ok(markers.has('TUS_UIA_PAYLOAD_TEST: valid-process=completed') ||
-    markers.has('TUS_UIA_PAYLOAD_TEST: valid-process=timeout-after-fromhandle'),
-  'valid input reaches FromHandle and remains bounded');
+
+  const receiptPattern = /^TUS_UIA_TIMING: child-phase-receipts-ms=json=(\d+),addtype=(\d+),fromhandle=(?:\d+|unknown),scan=(?:\d+|unknown)$/;
+  for (const trial of ['a1', 'b1', 'b2', 'a2']) {
+    const startIndex = lines.indexOf('TUS_UIA_PAYLOAD_TEST: trial-' + trial + '-start');
+    const endIndex = lines.indexOf('TUS_UIA_PAYLOAD_TEST: trial-' + trial + '-end');
+    assert.ok(startIndex >= 0 && endIndex > startIndex, trial + ' has a bounded labeled attempt');
+    const interval = lines.slice(startIndex + 1, endIndex);
+    const receipts = interval.filter(line => line.startsWith('TUS_UIA_TIMING: child-phase-receipts-ms='));
+    assert.equal(receipts.length, 1, trial + ' has one production phase receipt');
+    const receipt = receipts[0].match(receiptPattern);
+    assert.ok(receipt && Number(receipt[1]) <= 6500 && Number(receipt[2]) <= 6500,
+      trial + ' records JSON and Add-Type inside the original 6500ms budget');
+    const readerWait = interval.find(line => /^TUS_UIA_TIMING: reader-wait-ms=\d+$/.test(line));
+    assert.ok(readerWait && Number(readerWait.slice(readerWait.lastIndexOf('=') + 1)) <= 6500,
+      trial + ' retains the bounded production child wait');
+    assert.equal(interval.filter(line => /^TUS_UIA_DIAG: owner-window-wm-null=(?:responsive|timeout|unknown)$/.test(line)).length, 1,
+      trial + ' reaches the production FromHandle boundary after all four field assertions');
+  }
+  assert.equal(lines.filter(line => line.startsWith('TUS_UIA_TIMING: child-phase-receipts-ms=')).length, 4,
+    'ABBA emits one bounded JSON/Add-Type receipt per fresh child');
+  const trialStarts = lines.filter(line => /^TUS_UIA_PAYLOAD_TEST: trial-(?:a1|b1|b2|a2)-start$/.test(line));
+  assert.deepEqual(trialStarts, [
+    'TUS_UIA_PAYLOAD_TEST: trial-a1-start',
+    'TUS_UIA_PAYLOAD_TEST: trial-b1-start',
+    'TUS_UIA_PAYLOAD_TEST: trial-b2-start',
+    'TUS_UIA_PAYLOAD_TEST: trial-a2-start',
+  ], 'the same valid input runs in both AB and BA order');
   assert.doesNotMatch(stdout + stderr, /UNAPPROVED_PROMPT_TEST_PAYLOAD/,
     'malformed payload text is never returned');
 });
