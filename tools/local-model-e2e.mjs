@@ -13,7 +13,7 @@ import { createWorldServer } from '../src/server.mjs';
 import { createGameToolSession } from '../src/game-tools.mjs';
 import { createCpuEvidence } from './cpu-evidence.mjs';
 import { createModelDiagnostics } from './model-diagnostics.mjs';
-import { snapshotModelTurn } from './model-turn-snapshot.mjs';
+import { buildFailureEvidence, snapshotModelTurn } from './model-turn-snapshot.mjs';
 
 const codexPath=process.env.TUS_TEST_CODEX;
 const model='qwen3-local-cpu';
@@ -152,8 +152,8 @@ try {
  await bridge.pauseGoal();
  const followupTurnId=bridge.turnId;
  if(followupTurnId) {
-  followupTurnInterrupted=true;
   await interruptAndWaitForTurn(bridge,followupTurnId);
+  followupTurnInterrupted=turnStatus==='interrupted';
  }
  const pausedState=await bridge.readControlState();
  afterPauseSnapshot=snapshotModelTurn({events,turnStatus,turnStartedCount,followupTurnInterrupted});
@@ -239,19 +239,12 @@ try {
  if(process.env.TUS_TEST_REPORT) await writeFile(path.resolve(process.env.TUS_TEST_REPORT),JSON.stringify(evidence,null,2)+'\n');
 } catch(error) {
  failure=error;
- const evidence={
-  status:'failed',
-  model,
-  modelDigest,
-  cpuOnly:llama.result().cpuOnly,
-  requestedGpuLayers:0,
-  elapsedMs:Date.now()-started,
-  errorType:error?.name==='AssertionError'?'assertion':error?.name==='TimeoutError'?'timeout':'error',
-  turnStatus,
-  stage,
+ const evidence=buildFailureEvidence({
+  error,model,modelDigest,cpuEvidence,requestedGpuLayers:0,elapsedMs:Date.now()-started,
+  turnStatus,stage,
   goalTurnTrace:{beforePause:firstTurnSnapshot,afterPause:afterPauseSnapshot,followupTurnInterrupted},
-  diagnostics:diagnostics.result()
- };
+  diagnostics
+ });
  console.error(JSON.stringify(evidence));
  if(process.env.TUS_TEST_REPORT) await writeFile(path.resolve(process.env.TUS_TEST_REPORT),JSON.stringify(evidence,null,2)+'\n');
 }

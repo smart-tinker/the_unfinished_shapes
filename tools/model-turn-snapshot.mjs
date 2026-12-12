@@ -1,11 +1,27 @@
 const TOOL_NAMES = ['world_state', 'world_preview', 'world_apply'];
 const TURN_STATUSES = new Set(['completed', 'interrupted', 'failed', 'running', 'unknown']);
 
+export function buildFailureEvidence({ error, model, modelDigest, cpuEvidence, requestedGpuLayers, elapsedMs, turnStatus, stage, goalTurnTrace, diagnostics }) {
+  return {
+    status: 'failed',
+    model,
+    modelDigest,
+    cpuOnly: cpuEvidence.result().cpuOnly,
+    requestedGpuLayers,
+    elapsedMs,
+    errorType: error?.name === 'AssertionError' ? 'assertion' : error?.name === 'TimeoutError' ? 'timeout' : 'error',
+    turnStatus: TURN_STATUSES.has(turnStatus) ? turnStatus : 'unknown',
+    stage,
+    goalTurnTrace,
+    diagnostics: diagnostics.result(),
+  };
+}
+
 export function snapshotModelTurn({ events, turnStatus, turnStartedCount, followupTurnInterrupted = false }) {
   const toolCalls = Object.fromEntries(TOOL_NAMES.map(name => [name, { calls: 0, succeeded: 0, failed: 0, pending: 0 }]));
   for (const event of Array.isArray(events) ? events : []) {
-    const counts = toolCalls[event?.name];
-    if (!counts) continue;
+    if (!TOOL_NAMES.includes(event?.name)) continue;
+    const counts = toolCalls[event.name];
     counts.calls++;
     if (event.success === true) counts.succeeded++;
     else if (event.success === false) counts.failed++;
@@ -14,7 +30,7 @@ export function snapshotModelTurn({ events, turnStatus, turnStartedCount, follow
   return {
     turnStatus: TURN_STATUSES.has(turnStatus) ? turnStatus : 'unknown',
     turnStartedCount: Number.isSafeInteger(turnStartedCount) && turnStartedCount >= 0 ? turnStartedCount : 0,
-    followupTurnInterrupted: followupTurnInterrupted === true,
+    followupTurnInterrupted: followupTurnInterrupted === true && turnStatus === 'interrupted',
     toolCalls,
   };
 }
