@@ -945,3 +945,29 @@ test('synthetic offline prompt abort is fail-closed for each body field and pres
   }
 });
 
+test('second modified-body Keep Open reports only the safe attempt outcome', async () => {
+  const { safeKeepOpenOutcome } = await import('../scripts/quit-prompt-acceptance.mjs');
+  const failed = outcome => () => {
+    throw new Error('Windows native quit UI action failed: keep-open (' + outcome + ')');
+  };
+  const sentinel = 'private_prompt_caption';
+  const outcomes = [];
+  for (const modifiedField of ['detail', 'message']) {
+    outcomes.push([modifiedField, await safeKeepOpenOutcome(failed('prompt-expected-body-mismatch'))]);
+  }
+  outcomes.push(['reader-timeout', await safeKeepOpenOutcome(failed('prompt-reader-timeout-phase-fromhandle-start'))]);
+  outcomes.push(['command-timeout', await safeKeepOpenOutcome(failed('timeout-sigterm'))]);
+  outcomes.push(['resolved', await safeKeepOpenOutcome(async () => {})]);
+  outcomes.push(['untrusted-token', await safeKeepOpenOutcome(failed(sentinel))]);
+  outcomes.push(['raw-error', await safeKeepOpenOutcome(() => { throw new Error(sentinel); })]);
+  assert.deepEqual(outcomes, [
+    ['detail', 'prompt-expected-body-mismatch'],
+    ['message', 'prompt-expected-body-mismatch'],
+    ['reader-timeout', 'prompt-reader-timeout-phase-fromhandle-start'],
+    ['command-timeout', 'timeout-sigterm'],
+    ['resolved', 'unexpected-success'],
+    ['untrusted-token', 'unknown'],
+    ['raw-error', 'unknown'],
+  ]);
+  assert.equal(JSON.stringify(outcomes).includes(sentinel), false);
+});

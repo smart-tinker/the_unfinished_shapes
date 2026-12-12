@@ -64,6 +64,21 @@ export function safeUiFailureOutcome(tokens = [], processFailure = 'probe-failed
   return marker || (/^(?:exit-[A-Za-z0-9_-]{1,32}|timeout-[A-Za-z0-9-]{1,32})$/.test(failure) ? failure : 'probe-failed');
 }
 
+export async function safeKeepOpenOutcome(attempt) {
+  try {
+    await attempt();
+    return 'unexpected-success';
+  } catch (error) {
+    let message;
+    try { message = error?.message; } catch { return 'unknown'; }
+    const match = typeof message === 'string'
+      ? /^Windows native quit UI action failed: keep-open \(([a-z0-9_-]{1,128})\)$/.exec(message)
+      : null;
+    const outcome = match?.[1];
+    return outcome && safeUiFailureOutcome([outcome], outcome) === outcome ? outcome : 'unknown';
+  }
+}
+
 async function ui(action, pid, menuKey, apartment = 'MTA', ownerWindowHandle) {
   const startedAt = Date.now();
   const args = [
@@ -462,14 +477,10 @@ async function assertModifiedPromptIsNotClicked(app, pid, modifiedField, ownerWi
     const matcherOutcome = apartmentOutcomes.get('MTA') || 'unavailable';
     console.log('TUS_QUIT_TEST: ' + modifiedField + '-probe-' + matcherOutcome);
 
-    let keepOpenRejected = false;
-    if (matcherRejected) {
-      try {
-        await ui('keep-open', pid, undefined, 'MTA', ownerWindow.handleHex);
-      } catch (error) {
-        keepOpenRejected = /expected-body-mismatch/.test(error?.message || '');
-      }
-    }
+    const keepOpenOutcome = matcherRejected
+      ? await safeKeepOpenOutcome(() => ui('keep-open', pid, undefined, 'MTA', ownerWindow.handleHex))
+      : 'not-run';
+    const keepOpenRejected = /(?:^|-)expected-body-mismatch$/.test(keepOpenOutcome);
     const beforeDismissal = await app.evaluate(({ app }, expectedPid) => {
       const state = globalThis.__tusPromptTest;
       return {
@@ -489,7 +500,7 @@ async function assertModifiedPromptIsNotClicked(app, pid, modifiedField, ownerWi
       };
     }, pid);
     assert.equal(matcherRejected, true, 'the native matcher rejects the modified field as a definite body mismatch; safe outcome: ' + matcherOutcome);
-    assert.equal(keepOpenRejected, true, 'keep-open refuses a changed body without clicking the button');
+    assert.equal(keepOpenRejected, true, modifiedField + ' keep-open refuses a changed body without clicking the button; second Keep Open safe outcome: ' + keepOpenOutcome);
     assert.deepEqual(beforeDismissal, {
       mainProcessMatches: true,
       invocationCount: 1,
