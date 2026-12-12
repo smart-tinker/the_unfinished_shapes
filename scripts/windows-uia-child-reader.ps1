@@ -5,6 +5,8 @@ function Get-UiaPromptBodyResult {
     [Parameter(Mandatory=$true)][string[]]$ExpectedDetails,
     [Parameter(Mandatory=$true)][string]$GoalStatusPrefix,
     [string]$ChildScriptOverride = '',
+    [Parameter(Mandatory=$true)][int]$ExpectedProcessId,
+    [Parameter(Mandatory=$true)][string]$ExpectedOwnerHandle,
     [ValidateSet('STA','MTA')][string]$Apartment = 'MTA'
   )
   $childScript = @'
@@ -49,6 +51,9 @@ try {
   [Console]::Out.Flush()
   if ($null -eq $root) { throw 'window-unavailable' }
   $expected = @($payload.expectedMessages)
+  $cacheRequest = New-Object System.Windows.Automation.CacheRequest
+  $cacheRequest.TreeScope = [System.Windows.Automation.TreeScope]::Element
+  $cacheRequest.Add([System.Windows.Automation.AutomationElement]::NameProperty)
   $walker = [System.Windows.Automation.TreeWalker]::ControlViewWalker
   function Test-ExpectedPromptDetail {
     param([int]$Index, [string]$Detail)
@@ -69,40 +74,53 @@ try {
     }
     return $false
   }
+  $elements = @()
+  [Console]::Out.WriteLine('TUS_UIA_CHILD: phase-first-child-start')
+  [Console]::Out.Flush()
+  $element = $walker.GetFirstChild($root, $cacheRequest)
+  [Console]::Out.WriteLine('TUS_UIA_CHILD: phase-first-child-done')
+  [Console]::Out.Flush()
+  # shortcut: 64 direct children, raise only if packaged evidence exceeds this bound.
+  for ($childOrdinal = 0; $null -ne $element -and $childOrdinal -lt 64; $childOrdinal++) {
+    [Console]::Out.WriteLine('TUS_UIA_CHILD: phase-child-name-start-' + $childOrdinal)
+    [Console]::Out.Flush()
+    $elementName = [string]$element.Cached.Name
+    [Console]::Out.WriteLine('TUS_UIA_CHILD: phase-child-name-done-' + $childOrdinal)
+    [Console]::Out.Flush()
+    $elements += [pscustomobject]@{ Element = $element; Name = $elementName }
+    [Console]::Out.WriteLine('TUS_UIA_CHILD: phase-next-sibling-start-' + $childOrdinal)
+    [Console]::Out.Flush()
+    if ($childOrdinal -eq 63) {
+      $nextElement = $walker.GetNextSibling($element)
+    } else {
+      $nextElement = $walker.GetNextSibling($element, $cacheRequest)
+    }
+    [Console]::Out.WriteLine('TUS_UIA_CHILD: phase-next-sibling-done-' + $childOrdinal)
+    [Console]::Out.Flush()
+    if ($childOrdinal -eq 63) {
+      if ($null -ne $nextElement) {
+        [Console]::Out.WriteLine('unavailable')
+        exit 1
+      }
+      break
+    }
+    $element = $nextElement
+  }
+  [Console]::Out.WriteLine('TUS_UIA_CHILD: phase-scan-complete')
+  [Console]::Out.Flush()
   for ($index = 0; $index -lt $expected.Length; $index++) {
-    $condition = [System.Windows.Automation.PropertyCondition]::new(
-      [System.Windows.Automation.AutomationElement]::NameProperty,
-      [string]$expected[$index])
-    [Console]::Out.WriteLine('TUS_UIA_CHILD: phase-findfirst-' + $index + '-start')
-    [Console]::Out.Flush()
-    $messageElement = $root.FindFirst(
-      [System.Windows.Automation.TreeScope]::Children,
-      $condition)
-    [Console]::Out.WriteLine('TUS_UIA_CHILD: phase-findfirst-' + $index + '-done')
-    [Console]::Out.Flush()
-    if ($null -eq $messageElement) { continue }
-    [Console]::Out.WriteLine('TUS_UIA_CHILD: phase-current-name-' + $index + '-start')
-    [Console]::Out.Flush()
-    $messageName = [string]$messageElement.GetCurrentPropertyValue(
-      [System.Windows.Automation.AutomationElement]::NameProperty)
-    [Console]::Out.WriteLine('TUS_UIA_CHILD: phase-current-name-' + $index + '-done')
-    [Console]::Out.Flush()
-    if (-not [string]::Equals($messageName, [string]$expected[$index], [StringComparison]::Ordinal)) { continue }
-    $detailElement = $messageElement
-    for ($detailIndex = 0; $detailIndex -lt 8; $detailIndex++) {
-      [Console]::Out.WriteLine('TUS_UIA_CHILD: phase-next-sibling-' + $index + '-' + $detailIndex + '-start')
-      [Console]::Out.Flush()
-      $detailElement = $walker.GetNextSibling($detailElement)
-      [Console]::Out.WriteLine('TUS_UIA_CHILD: phase-next-sibling-' + $index + '-' + $detailIndex + '-done')
-      [Console]::Out.Flush()
-      if ($null -eq $detailElement) { break }
-      [Console]::Out.WriteLine('TUS_UIA_CHILD: phase-current-name-' + $index + '-' + $detailIndex + '-start')
-      [Console]::Out.Flush()
-      $detailName = [string]$detailElement.GetCurrentPropertyValue(
-        [System.Windows.Automation.AutomationElement]::NameProperty)
-      [Console]::Out.WriteLine('TUS_UIA_CHILD: phase-current-name-' + $index + '-' + $detailIndex + '-done')
-      [Console]::Out.Flush()
-      if (Test-ExpectedPromptDetail $index $detailName) {
+    $messageChildIndex = -1
+    for ($childIndex = 0; $childIndex -lt $elements.Count; $childIndex++) {
+      if ([string]::Equals([string]$elements[$childIndex].Name, [string]$expected[$index], [StringComparison]::Ordinal)) {
+        $messageChildIndex = $childIndex
+        break
+      }
+    }
+    if ($messageChildIndex -lt 0) { continue }
+    for ($detailIndex = $messageChildIndex + 1;
+         $detailIndex -lt ($messageChildIndex + 9) -and $detailIndex -lt $elements.Count;
+         $detailIndex++) {
+      if (Test-ExpectedPromptDetail $index ([string]$elements[$detailIndex].Name)) {
         [Console]::Out.WriteLine('TUS_UIA_CHILD: matched-' + $index)
         exit 0
       }
@@ -146,23 +164,163 @@ try {
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
+using System.Globalization;
 using System.Text.RegularExpressions;
 using System.Threading;
+public delegate string TusExpectedWindowProbe(int expectedProcessId, string expectedOwnerHandle, uint timeoutMilliseconds);
+public delegate string TusExpectedPromptWindowProbe(int expectedProcessId, string expectedOwnerHandle, IntPtr promptWindowHandle, uint timeoutMilliseconds, out string reason);
 public sealed class TusUiaOutputCapture
 {
-    private static readonly Regex TokenMatcher = new Regex(@"^TUS_UIA_CHILD: (phase-(?:child-start|payload-read-(?:start|done)|payload-parse-(?:start|done)|payload-decode-(?:start|done)|payload-json-(?:start|done)|addtype-(?:types|client)-(?:start|done)|fromhandle-(?:start|done)|findfirst-\d+-(?:start|done)|current-name-\d+(?:-\d+)?-(?:start|done)|next-sibling-\d+-\d+-(?:start|done))|matched-[01]|mismatch)$", RegexOptions.CultureInvariant);
+    private static readonly Regex TokenMatcher = new Regex(@"^TUS_UIA_CHILD: (phase-(?:child-start|payload-read-(?:start|done)|payload-parse-(?:start|done)|payload-decode-(?:start|done)|payload-json-(?:start|done)|addtype-(?:types|client)-(?:start|done)|fromhandle-(?:start|done)|first-child-(?:start|done)|scan-complete|child-name-(?:start|done)(?:-(?:[0-9]|[1-5][0-9]|6[0-3]))?|next-sibling-(?:start|done)(?:-(?:[0-9]|[1-5][0-9]|6[0-3]))?)|matched-[01]|mismatch)$", RegexOptions.CultureInvariant);
     public readonly List<string> Tokens = new List<string>();
     private Stopwatch fromHandleWatch;
+    private readonly Stopwatch phaseReceiptWatch = Stopwatch.StartNew();
+    private readonly object phaseReceiptLock = new object();
+    private long jsonReceiptStart = -1, jsonReceiptMilliseconds = -1;
+    private long addTypeReceiptStart = -1, addTypeReceiptMilliseconds = -1;
+    private long fromHandleReceiptStart = -1, fromHandleReceiptMilliseconds = -1;
+    private long scanReceiptStart = -1, scanReceiptMilliseconds = -1;
+    private readonly int expectedProcessId;
+    private readonly string expectedOwnerHandle;
+    private readonly TusExpectedWindowProbe ownerWindowProbe;
+    private readonly TusExpectedPromptWindowProbe promptWindowProbe;
+    private readonly IntPtr promptWindowHandle;
+    private readonly Stopwatch probeBudgetWatch = Stopwatch.StartNew();
+    private int ownerProbeQueued;
+    private int promptProbeQueued;
+    private volatile bool fromHandleObserved;
+    private volatile bool fromHandleDone;
+    private volatile bool ownerProbeComplete;
+    private volatile bool promptProbeComplete;
+    private volatile string ownerProbeStatus = "unknown";
+    private volatile string promptProbeStatus = "unknown";
+    private volatile string promptProbeReason = "not-run-no-budget";
+    public bool FromHandleObserved { get { return fromHandleObserved; } }
+    public bool FromHandlePending { get { return fromHandleObserved && !fromHandleDone; } }
+    public string OwnerWindowProbeStatus
+    {
+        get { return ownerProbeComplete &&
+            (ownerProbeStatus == "responsive" || ownerProbeStatus == "timeout") ? ownerProbeStatus : "unknown"; }
+    }
+    public string PromptWindowProbeStatus
+    {
+        get { return promptProbeComplete &&
+            (promptProbeStatus == "responsive" || promptProbeStatus == "timeout") ? promptProbeStatus : "unknown"; }
+    }
+    public string PromptWindowProbeReason
+    {
+        get {
+            string value = promptProbeReason;
+            return value == "not-run-no-budget" || value == "identity-mismatch" ||
+                value == "ambiguous-native-result" ? value : "not-run-no-budget";
+        }
+    }
     public long FromHandleMilliseconds
     {
         get { return fromHandleWatch == null || fromHandleWatch.IsRunning ? -1 : fromHandleWatch.ElapsedMilliseconds; }
     }
+    public string PhaseReceiptTimings
+    {
+        get
+        {
+            lock (phaseReceiptLock)
+            {
+                return "json=" + FormatPhaseReceipt(jsonReceiptMilliseconds) +
+                    ",addtype=" + FormatPhaseReceipt(addTypeReceiptMilliseconds) +
+                    ",fromhandle=" + FormatPhaseReceipt(fromHandleReceiptMilliseconds) +
+                    ",scan=" + FormatPhaseReceipt(scanReceiptMilliseconds);
+            }
+        }
+    }
+    private static string FormatPhaseReceipt(long value)
+    {
+        return value >= 0 && value <= 6500 ? value.ToString(CultureInfo.InvariantCulture) : "unknown";
+    }
+    private static void RecordPhaseReceipt(ref long start, ref long duration, bool isStart, long received)
+    {
+        if (isStart)
+        {
+            if (start != -1 || duration != -1) { start = -2; duration = -2; }
+            else start = received;
+            return;
+        }
+        if (start < 0 || duration != -1) { start = -2; duration = -2; return; }
+        long elapsed = received - start;
+        start = -2;
+        duration = elapsed >= 0 && elapsed <= 6500 ? elapsed : -2;
+    }
+    private void ObservePhaseReceipt(string value)
+    {
+        if (value != "phase-payload-json-start" && value != "phase-payload-json-done" &&
+            value != "phase-addtype-types-start" && value != "phase-addtype-client-done" &&
+            value != "phase-fromhandle-start" && value != "phase-fromhandle-done" &&
+            value != "phase-first-child-start" && value != "phase-scan-complete") return;
+        long received = phaseReceiptWatch.ElapsedMilliseconds;
+        lock (phaseReceiptLock)
+        {
+            if (value == "phase-payload-json-start") RecordPhaseReceipt(ref jsonReceiptStart, ref jsonReceiptMilliseconds, true, received);
+            else if (value == "phase-payload-json-done") RecordPhaseReceipt(ref jsonReceiptStart, ref jsonReceiptMilliseconds, false, received);
+            else if (value == "phase-addtype-types-start") RecordPhaseReceipt(ref addTypeReceiptStart, ref addTypeReceiptMilliseconds, true, received);
+            else if (value == "phase-addtype-client-done") RecordPhaseReceipt(ref addTypeReceiptStart, ref addTypeReceiptMilliseconds, false, received);
+            else if (value == "phase-fromhandle-start") RecordPhaseReceipt(ref fromHandleReceiptStart, ref fromHandleReceiptMilliseconds, true, received);
+            else if (value == "phase-fromhandle-done") RecordPhaseReceipt(ref fromHandleReceiptStart, ref fromHandleReceiptMilliseconds, false, received);
+            else if (value == "phase-first-child-start") RecordPhaseReceipt(ref scanReceiptStart, ref scanReceiptMilliseconds, true, received);
+            else if (value == "phase-scan-complete") RecordPhaseReceipt(ref scanReceiptStart, ref scanReceiptMilliseconds, false, received);
+        }
+    }
     public readonly ManualResetEvent OutputReadComplete = new ManualResetEvent(false);
     public readonly DataReceivedEventHandler Handler;
 
-    public TusUiaOutputCapture()
+    public TusUiaOutputCapture(int processId, string ownerWindowHandle, IntPtr promptWindow, TusExpectedWindowProbe ownerProbe, TusExpectedPromptWindowProbe promptProbe)
     {
+        expectedProcessId = processId;
+        expectedOwnerHandle = ownerWindowHandle;
+        promptWindowHandle = promptWindow;
+        ownerWindowProbe = ownerProbe;
+        promptWindowProbe = promptProbe;
         Handler = new DataReceivedEventHandler(OnOutputDataReceived);
+    }
+
+    private void ProbeOwnerWindow(object state)
+    {
+        string status = "unknown";
+        try
+        {
+            // Let the child enter FromHandle after its flushed start marker.
+            Thread.Sleep(10);
+            int remaining = 6500 - (int)probeBudgetWatch.ElapsedMilliseconds - 50;
+            if (!fromHandleDone && remaining > 0)
+            {
+                uint timeout = (uint)Math.Min(250, remaining);
+                status = ownerWindowProbe(expectedProcessId, expectedOwnerHandle, timeout);
+                if (fromHandleDone) status = "unknown";
+            }
+        }
+        catch { status = "unknown"; }
+        ownerProbeStatus = status == "responsive" || status == "timeout" ? status : "unknown";
+        ownerProbeComplete = true;
+    }
+
+    private void ProbePromptWindow(object state)
+    {
+        string status = "unknown";
+        string reason = "not-run-no-budget";
+        try
+        {
+            Thread.Sleep(10);
+            int remaining = 6500 - (int)probeBudgetWatch.ElapsedMilliseconds - 50;
+            if (!fromHandleDone && remaining > 0)
+            {
+                uint timeout = (uint)Math.Min(250, remaining);
+                status = promptWindowProbe(expectedProcessId, expectedOwnerHandle, promptWindowHandle, timeout, out reason);
+                if (fromHandleDone) { status = "unknown"; reason = "not-run-no-budget"; }
+            }
+        }
+        catch { status = "unknown"; reason = "not-run-no-budget"; }
+        promptProbeStatus = status == "responsive" || status == "timeout" ? status : "unknown";
+        promptProbeReason = reason == "identity-mismatch" || reason == "ambiguous-native-result" ||
+            reason == "not-run-no-budget" ? reason : "not-run-no-budget";
+        promptProbeComplete = true;
     }
 
     private void OnOutputDataReceived(object sender, DataReceivedEventArgs eventArgs)
@@ -177,14 +335,43 @@ public sealed class TusUiaOutputCapture
         {
             string value = token.Groups[1].Value;
             Tokens.Add(value);
-            if (value == "phase-fromhandle-start") fromHandleWatch = Stopwatch.StartNew();
-            else if (value == "phase-fromhandle-done" && fromHandleWatch != null) fromHandleWatch.Stop();
+            ObservePhaseReceipt(value);
+            if (value == "phase-fromhandle-start")
+            {
+                fromHandleWatch = Stopwatch.StartNew();
+                fromHandleObserved = true;
+                if (Interlocked.Exchange(ref ownerProbeQueued, 1) == 0)
+                {
+                    try
+                    {
+                        if (!ThreadPool.QueueUserWorkItem(ProbeOwnerWindow)) ownerProbeComplete = true;
+                    }
+                    catch { ownerProbeComplete = true; }
+                }
+                if (Interlocked.Exchange(ref promptProbeQueued, 1) == 0)
+                {
+                    try
+                    {
+                        if (!ThreadPool.QueueUserWorkItem(ProbePromptWindow)) promptProbeComplete = true;
+                    }
+                    catch { promptProbeComplete = true; }
+                }
+            }
+            else if (value == "phase-fromhandle-done")
+            {
+                fromHandleDone = true;
+                if (fromHandleWatch != null) fromHandleWatch.Stop();
+            }
         }
     }
 }
 '@
   }
-  $outputCapture = New-Object TusUiaOutputCapture
+  $ownerProbeMethod = [TusWindowLookup].GetMethod('ProbeExpectedOwnerWindow')
+  $ownerWindowProbe = $ownerProbeMethod.CreateDelegate([TusExpectedWindowProbe])
+  $promptProbeMethod = [TusWindowLookup].GetMethod('ProbeExpectedPromptWindow')
+  $promptWindowProbe = $promptProbeMethod.CreateDelegate([TusExpectedPromptWindowProbe])
+  $outputCapture = New-Object -TypeName TusUiaOutputCapture -ArgumentList @($ExpectedProcessId, $ExpectedOwnerHandle, $WindowHandle, $ownerWindowProbe, $promptWindowProbe)
   $process.add_OutputDataReceived($outputCapture.Handler)
   $setupWatch.Stop()
   Write-UiaTimingMarker 'reader-setup' $setupWatch.ElapsedMilliseconds
@@ -215,17 +402,24 @@ public sealed class TusUiaOutputCapture
     $process.BeginOutputReadLine()
     Write-UiaPhaseMarker 'ui-payload-preparing'
     $phaseWatch.Restart()
-    if ([string]::IsNullOrEmpty($ChildScriptOverride)) {
-      $payload = ConvertTo-Json -InputObject @{
-        handle = $WindowHandle.ToInt64(); expectedMessages = $ExpectedMessages
-        expectedDetails = $ExpectedDetails; goalStatusPrefix = $GoalStatusPrefix
-      } -Compress
-      $payloadLine = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($payload))
-    } else {
-      $payloadLine = 'synthetic-child-test'
-    }
+    $payload = ConvertTo-Json -InputObject @{
+      handle = $WindowHandle.ToInt64(); expectedMessages = $ExpectedMessages
+      expectedDetails = $ExpectedDetails; goalStatusPrefix = $GoalStatusPrefix
+    } -Compress
+    $payloadJsonMilliseconds = $phaseWatch.ElapsedMilliseconds
+    $payloadLine = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($payload))
     $phaseWatch.Stop()
+    $payloadEncodingMilliseconds = $phaseWatch.ElapsedMilliseconds - $payloadJsonMilliseconds
     Write-UiaTimingMarker 'payload-encode' $phaseWatch.ElapsedMilliseconds
+    if ($payloadJsonMilliseconds -ge 0 -and $payloadJsonMilliseconds -le 999999 -and
+        $payloadEncodingMilliseconds -ge 0 -and $payloadEncodingMilliseconds -le 999999) {
+      try {
+        [Console]::Out.WriteLine(
+          'TUS_UIA_TIMING: payload-split-json-ms=' + $payloadJsonMilliseconds +
+          ',utf16-base64-ms=' + $payloadEncodingMilliseconds)
+        [Console]::Out.Flush()
+      } catch {}
+    }
     Write-UiaPhaseMarker 'ui-payload-ready'
     Write-UiaPhaseMarker 'ui-payload-writing'
     $phaseWatch.Restart()
@@ -385,6 +579,16 @@ public sealed class TusUiaOutputCapture
       }
     } catch {}
     try {
+      if ($outputCapture.FromHandleObserved) {
+        [Console]::Out.WriteLine('TUS_UIA_DIAG: owner-window-wm-null=' + $outputCapture.OwnerWindowProbeStatus)
+        [Console]::Out.WriteLine('TUS_UIA_DIAG: prompt-window-wm-null=' + $outputCapture.PromptWindowProbeStatus)
+        if ($Apartment -eq 'MTA' -and $outputCapture.PromptWindowProbeStatus -eq 'unknown' -and $outputCapture.FromHandlePending) {
+          [Console]::Out.WriteLine('TUS_UIA_DIAG: prompt-window-wm-null-reason=' + $outputCapture.PromptWindowProbeReason)
+        }
+        [Console]::Out.Flush()
+      }
+    } catch {}
+    try {
       $fromHandleMilliseconds = $outputCapture.FromHandleMilliseconds
       if ($fromHandleMilliseconds -ge 0) { Write-UiaTimingMarker 'fromhandle' $fromHandleMilliseconds }
     } catch {}
@@ -394,5 +598,9 @@ public sealed class TusUiaOutputCapture
       if ($outputCapture.OutputReadComplete.WaitOne(0)) { $outputCapture.OutputReadComplete.Dispose() }
     } catch {}
     $process.Dispose()
+    try {
+      [Console]::Out.WriteLine('TUS_UIA_TIMING: child-phase-receipts-ms=' + $outputCapture.PhaseReceiptTimings)
+      [Console]::Out.Flush()
+    } catch {}
   }
 }

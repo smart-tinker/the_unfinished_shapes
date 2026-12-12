@@ -253,7 +253,7 @@ test('saving world settings reports feedback in the World section', async () => 
 
 test('Cancel discards uncommitted settings values without saving them', () => {
   const h = rendererHarness();
-  h.run(`let settings = { workspacePath: '/saved-workspace', codexPath: '/saved-codex', serverUrl: 'http://saved-world', token: 'saved-token', lightingQuality: 'reduced', updateChannel: 'prerelease' };
+  h.run(`let settings = { workspacePath: '/saved-workspace', codexPath: '/saved-codex', serverUrl: 'http://saved-world', token: 'saved-token', lightingQuality: 'reduced' };
 let connected = false;`);
   h.load('function openSettings()', 'function readSettings() {');
   let closeEvents = 0;
@@ -266,7 +266,6 @@ let connected = false;`);
   h.element('server-url').value = 'http://unsaved-world';
   h.element('token').value = 'unsaved-token';
   h.element('lighting-quality').value = 'full';
-  h.element('update-channel').value = 'stable';
   h.element('update-distribution').value = 'portable';
   h.element('new-game-thread').checked = true;
 
@@ -278,7 +277,6 @@ let connected = false;`);
   assert.equal(h.element('server-url').value, 'http://saved-world');
   assert.equal(h.element('token').value, 'saved-token');
   assert.equal(h.element('lighting-quality').value, 'reduced');
-  assert.equal(h.element('update-channel').value, 'prerelease');
   assert.equal(h.element('update-distribution').value, 'installer');
   assert.equal(h.element('new-game-thread').checked, false);
 });

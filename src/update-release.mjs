@@ -74,17 +74,15 @@ export function releaseRelation(candidate, current) {
 
 export function selectReleaseCandidates(releases) {
   if (!Array.isArray(releases)) throw new Error('Invalid releases response.');
-  const result = { stable: null, prerelease: null };
+  let stable = null;
   for (const release of releases) {
-    if (!release || release.draft !== false || typeof release.prerelease !== 'boolean') continue;
+    if (!release || release.draft !== false || release.prerelease !== false) continue;
     const version = parseReleaseTag(release.tag_name);
-    if (!version || (version.prereleaseNumber !== null) !== release.prerelease) continue;
-    const channel = release.prerelease ? 'prerelease' : 'stable';
-    const current = result[channel];
-    const order = current ? compareReleaseVersions(release.tag_name, current.tag_name) : 1;
-    if (order > 0 || (order === 0 && release.tag_name < current.tag_name)) result[channel] = release;
+    if (!version || version.prereleaseNumber !== null) continue;
+    const order = stable ? compareReleaseVersions(release.tag_name, stable.tag_name) : 1;
+    if (order > 0 || (order === 0 && release.tag_name < stable.tag_name)) stable = release;
   }
-  return result;
+  return { stable };
 }
 
 export async function listPublishedReleases(fetcher = fetch, { signal = AbortSignal.timeout(5000), maxPages = 10 } = {}) {
@@ -110,31 +108,26 @@ export async function listPublishedReleases(fetcher = fetch, { signal = AbortSig
   throw releaseCheckFailure('GitHub release check page limit reached.', 'invalid_response');
 }
 
-function assetVersion(tag) {
-  const version = parseReleaseTag(tag);
-  if (!version) return null;
-  return `${version.major}.${version.minor}.${version.patch}${version.prereleaseNumber === null ? '' : `-rc.${version.prereleaseNumber}`}`;
-}
 
 export function selectReleaseAsset(release, { platform, architecture, distribution }) {
-  if (!release || release.draft !== false || typeof release.prerelease !== 'boolean') return null;
-  const version = assetVersion(release.tag_name);
-  if (!version) return null;
-  if ((parseReleaseTag(release.tag_name).prereleaseNumber !== null) !== release.prerelease) return null;
+  if (!release || release.draft !== false || release.prerelease !== false) return null;
+  const parsed = parseReleaseTag(release.tag_name);
+  if (!parsed || parsed.prereleaseNumber !== null) return null;
+  const version = parsed.major + '.' + parsed.minor + '.' + parsed.patch;
   let suffix;
   if (platform === 'win32' && architecture === 'x64' && distribution === 'installer') suffix = 'Setup-x64.exe';
   else if (platform === 'win32' && architecture === 'x64' && distribution === 'portable') suffix = 'win32-x64.zip';
   else if (platform === 'linux' && architecture === 'x64' && distribution === 'archive') suffix = 'linux-x64.tar.gz';
   else if (platform === 'darwin' && architecture === 'arm64' && distribution === 'archive') suffix = 'darwin-arm64.zip';
   else return null;
-  const name = `TheUnfinishedShapes-${version}-${suffix}`;
+  const name = 'TheUnfinishedShapes-' + version + '-' + suffix;
   const asset = release.assets?.find(item => item?.name === name);
   if (!asset) return null;
   if (!Number.isSafeInteger(asset.size) || asset.size < 1 || asset.size > 500_000_000 ||
       typeof asset.digest !== 'string' || !/^sha256:[a-f0-9]{64}$/.test(asset.digest)) {
     throw new Error('Release asset is missing a valid SHA-256 digest or size.');
   }
-  const expectedPath = `/smart-tinker/the_unfinished_shapes/releases/download/${encodeURIComponent(release.tag_name)}/${encodeURIComponent(name)}`;
+  const expectedPath = '/smart-tinker/the_unfinished_shapes/releases/download/' + encodeURIComponent(release.tag_name) + '/' + encodeURIComponent(name);
   let url;
   try { url = new URL(asset.browser_download_url); } catch { throw new Error('Release asset does not use an official GitHub download URL.'); }
   if (url.origin !== 'https://github.com' || url.pathname !== expectedPath || url.search || url.hash) {
@@ -145,15 +138,14 @@ export function selectReleaseAsset(release, { platform, architecture, distributi
 
 export function startupUpdateOptions(releases, currentVersion) {
   if (!releases || typeof releases !== 'object') throw new Error('Invalid release candidates.');
-  const option = release => release ? {
-    release: { tag_name: release.tag_name },
-    relation: releaseRelation(release.tag_name, currentVersion),
-  } : null;
-  const stableRelease = releases.stable || null;
-  const prereleaseRelease = releases.prerelease || null;
+  const candidate = releases.stable;
+  const parsed = candidate && parseReleaseTag(candidate.tag_name);
+  const release = candidate?.draft === false && candidate?.prerelease === false && parsed?.prereleaseNumber === null
+    ? candidate : null;
   return {
-    stable: option(stableRelease),
-    prerelease: prereleaseRelease && (!stableRelease || compareReleaseVersions(prereleaseRelease.tag_name, stableRelease.tag_name) > 0)
-      ? option(prereleaseRelease) : null,
+    stable: release ? {
+      release: { tag_name: release.tag_name },
+      relation: releaseRelation(release.tag_name, currentVersion),
+    } : null,
   };
 }

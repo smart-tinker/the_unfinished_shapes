@@ -1,16 +1,22 @@
 import * as THREE from 'three';
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
-import { movePlayer, WALK_SPEED, WORLD_SIZE, SHAPE_DEFAULT_SIZES } from './movement.mjs';
+import { movePlayer, WALK_SPEED, WORLD_SIZE, PLAYER_BOUNDARY, SHAPE_DEFAULT_SIZES } from './movement.mjs';
 import { placementPosition, positionUpdateCommand } from './placement.mjs';
 
 const $ = id => document.getElementById(id);
 const bridge = window.tus;
 let isFullscreen = false;
-let settings = { serverUrl: 'http://127.0.0.1:4317', token: '', updateChannel: 'stable' };
+let settings = { serverUrl: 'http://127.0.0.1:4317', token: '' };
 let selectedKind = 'block', selectedPreset = 'block', buildPreview = null, agentBuildPreview = null, selectedId = null, worldRevision = -1, connected = false, busy = false;
 let settingsGeneration = 0, ordinaryTurn = false;
+let worldConnectionGeneration=0, worldStateRequestSequence=0;
+const pendingRemovals=new Map();
+let activeWorldPoll=null;
 let agentControlState = null, agentControlRead = 0, agentControlLoading = false, agentControlBusy = false, goalMessageContextId = null;
-let pollRunning = false, moveRunning = false, playerPosition = { x: 0, y: 0, z: 0 }, playerVelocityY = 0, jumpRequested = false, meId = null, localMovementVersion = 0, latestStateRevision = -1;
+let moveRunning = false, playerPosition = { x: 0, y: 0, z: 0 }, playerVelocityY = 0, jumpRequested = false, meId = null, localMovementVersion = 0, latestStateRevision = -1;
+const MAX_SMOKE_RAF_FRAMES = 512;
+let movementFrameEpoch = 0, lastMovementSyncFrameEpoch = -1, lastMovementSyncAt = null;
+let smokeMovementFrameSequence = 0, smokeMoveRequestSequence = 0, latestSmokeMovementFrame = null;
 let worldState = { lighting:{version:0,ambientIntensity:2.6,sunIntensity:3.1}, objects: [] };
 let scene, renderer, camera, controls, player, companion, ambientLight, sunLight, worldLightingPreview=null, lightingInputVersion=-1;
 const lampLights = new Map();
@@ -205,23 +211,35 @@ function initScene() {
   });
   window.addEventListener('resize', resizeRenderer); watchPixelRatio();
   renderer.setAnimationLoop(() => {
+    movementFrameEpoch++;
     const dt = Math.min(clock.getDelta(), .25), typing = ['INPUT', 'TEXTAREA', 'SELECT'].includes(document.activeElement?.tagName) || Boolean(document.querySelector('dialog[open]'));
     let x = typing ? 0 : Number(keys.has('d')) - Number(keys.has('a'));
     let z = typing ? 0 : Number(keys.has('s')) - Number(keys.has('w'));
     const length = Math.hypot(x, z);
     if (length) { x /= length; z /= length; }
+    const before = { x: playerPosition.x, y: playerPosition.y, z: playerPosition.z }, velocityYBefore = playerVelocityY;
     const target = {
-      x: playerPosition.x + x * dt * WALK_SPEED,
-      y: playerPosition.y,
-      z: playerPosition.z + z * dt * WALK_SPEED,
+      x: before.x + x * dt * WALK_SPEED,
+      y: before.y,
+      z: before.z + z * dt * WALK_SPEED,
     };
     const moved = movePlayer(worldState,{position:playerPosition,velocityY:playerVelocityY},{position:target,jump:jumpRequested},dt);
     if (moved.position.x !== playerPosition.x || moved.position.y !== playerPosition.y || moved.position.z !== playerPosition.z || moved.velocityY !== playerVelocityY) {
       playerPosition = moved.position; playerVelocityY = moved.velocityY; localMovementVersion++;
     }
-    player.position.set(playerPosition.x, playerPosition.y, playerPosition.z);
+    const traceState = window.__TUS_SMOKE_JUMP_TRACE_STATE;
+    if (traceState?.captureRafFrames === true) {
+      latestSmokeMovementFrame = {
+        frameId: ++smokeMovementFrameSequence, at: Date.now(), dt,
+        focused: document.hasFocus(), dHeld: keys.has('d'), typing, inputX: x, jumpRequested,
+        before, desired: target, resolved: moved.position, velocityYBefore, velocityYAfter: moved.velocityY,
+        movementVersion: localMovementVersion,
+      };
+      if (traceState.rafFrames.length < MAX_SMOKE_RAF_FRAMES) traceState.rafFrames.push(latestSmokeMovementFrame);
+      else traceState.droppedRafFrames++;
+    }
+    updatePlayerPresentation();
     companion.position.lerp(new THREE.Vector3(playerPosition.x + 1.5, playerPosition.y + 1.7 + Math.sin(performance.now() / 700) * .12, playerPosition.z + 1.2), .05); companion.rotation.y += dt * .4;
-    $('coordinates').textContent = `X ${playerPosition.x.toFixed(1)} · Y ${playerPosition.y.toFixed(1)} · Z ${playerPosition.z.toFixed(1)}`;
     controls.update(); updateBeaconLabels(); renderer.render(scene, camera);
   });
 }
@@ -765,6 +783,25 @@ function updateMovePreviewFromInspector() {
   draft.ghost.position.set(position.x, position.y, position.z);
   $('move-preview-status').textContent = 'Manual position preview. Apply changes to update the shared world.';
 }
+function pendingRemovalKey(id,generation=worldConnectionGeneration){return String(generation)+'\u0000'+String(id);}
+function updateRemoveButton(){
+  const selected=[...selectedIds].map(id=>objectData.get(id)).filter(Boolean);
+  $('remove').disabled=selected.length!==1||!canEditObject(selected[0])||pendingRemovals.has(pendingRemovalKey(selected[0].id));
+}
+function confirmPendingRemovals(state,generation,sequence){
+  if(generation!==worldConnectionGeneration||!Number.isSafeInteger(sequence)||!Number.isSafeInteger(state?.revision)||!Array.isArray(state.objects))return;
+  for(const [key,pending] of pendingRemovals){
+    if(pending.generation!==generation||sequence<=pending.afterReadSequence||state.revision<pending.beforeRevision||pending.status==='posting')continue;
+    pending.movementVersion=null;
+    const absent=!state.objects.some(object=>object.id===pending.id);
+    if(pending.status==='refused')pendingRemovals.delete(key);
+    else if(absent&&pending.status==='accepted'&&state.revision>=pending.revision){
+      pendingRemovals.delete(key);
+      feedback('Shape removed.');
+    }else if(absent&&pending.status==='unknown'&&state.revision>pending.beforeRevision)pendingRemovals.delete(key);
+  }
+  updateRemoveButton();
+}
 function selectObject(id, fromPoll = false, additive = false) {
   if (fromPoll) return applySelection([...selectedIds],null,true);
   if (additive && !id) return true;
@@ -827,7 +864,7 @@ function applySelection(ids, primary = null, fromPoll = false) {
   $('move-options').hidden = !selected.length;
   $('group-controls').hidden = selected.length < 2;
   $('edit-form').hidden = selected.length !== 1;
-  $('remove').disabled = selected.length !== 1 || readOnly > 0;
+  updateRemoveButton();
   if (selected.length === 1) {
     const object = selected[0];
     if (previousPrimary !== selectedId || !inspectorDirty || !object) fillInspector(object);
@@ -871,30 +908,126 @@ function renderWorld(state, movementVersion = localMovementVersion) {
   for (const [id, mesh] of otherPlayers) if (!live.has(id)) { scene.remove(mesh); disposeGroup(mesh); otherPlayers.delete(id); }
 }
 async function poll() {
-  if (pollRunning || !bridge) return;
+  if(!bridge)return null;
+  const generation=settingsGeneration,connectionGeneration=worldConnectionGeneration;
+  if(activeWorldPoll){
+    const active=activeWorldPoll;
+    const state=await active.promise;
+    if(generation!==settingsGeneration||connectionGeneration!==worldConnectionGeneration)return null;
+    return active.generation===generation&&active.connectionGeneration===connectionGeneration?state:poll();
+  }
   const reconciliationPreview=worldLightingPreview?.needsReconcile?worldLightingPreview:null;
-  pollRunning = true;
-  const generation = settingsGeneration, movementVersion = localMovementVersion;
-  try { const state = await request('/state'); if (generation !== settingsGeneration) return; if (state.error) throw new Error(state.message || state.error); if (scene) renderWorld(state, movementVersion); if(reconciliationPreview&&worldLightingPreview===reconciliationPreview&&worldState===state){worldLightingPreview=null;$('world-light-message').textContent='World state confirmed after the Apply outcome became unknown. Review current lighting before changing connections.';updateLightingControls(true);} $('connection').textContent = '● World connected'; $('connection').classList.remove('offline'); }
-  catch (error) { if (generation !== settingsGeneration) return; $('connection').textContent = '○ World offline'; $('connection').classList.add('offline'); feedback(error.message, true); }
-  finally { pollRunning = false; }
+  let movementVersion=localMovementVersion;
+  for(const pending of pendingRemovals.values()){
+    if(pending.generation===connectionGeneration&&Number.isSafeInteger(pending.movementVersion))movementVersion=Math.min(movementVersion,pending.movementVersion);
+  }
+  const active={generation,connectionGeneration,movementVersion,sequence:++worldStateRequestSequence,promise:null};
+  let resolveActive;
+  active.promise=new Promise(resolve=>{resolveActive=resolve;});
+  activeWorldPoll=active;
+  const finish=async()=>{
+    let result=null;
+    try{
+      const state=await request('/state');
+      if(generation!==settingsGeneration||connectionGeneration!==worldConnectionGeneration)return;
+      if(state?.error)throw new Error(state.message||state.error);
+      if(scene&&state.revision>=latestStateRevision){
+        renderWorld(state,active.movementVersion);
+        confirmPendingRemovals(state,connectionGeneration,active.sequence);
+      }
+      if(reconciliationPreview&&worldLightingPreview===reconciliationPreview&&worldState===state){
+        worldLightingPreview=null;
+        $('world-light-message').textContent='World state confirmed after the Apply outcome became unknown. Review current lighting before changing connections.';
+        updateLightingControls(true);
+      }
+      $('connection').textContent='● World connected';$('connection').classList.remove('offline');
+      result=state;
+    }catch(error){
+      if(generation===settingsGeneration&&connectionGeneration===worldConnectionGeneration){
+        $('connection').textContent='○ World offline';$('connection').classList.add('offline');feedback(error.message,true);
+      }
+    }finally{
+      if(activeWorldPoll===active)activeWorldPoll=null;
+      resolveActive(result);
+    }
+  };
+  void finish();
+  return await active.promise;
 }
-function positionKey(position) { return `${position.x.toFixed(2)},${position.y.toFixed(8)},${position.z.toFixed(2)}`; }
+async function pollAfterRemoval(afterSequence,generation) {
+  while(generation===worldConnectionGeneration){
+    const active=activeWorldPoll;
+    if(active){
+      const state=await active.promise;
+      if(generation!==worldConnectionGeneration)return null;
+      if(active.sequence>afterSequence&&active.generation===settingsGeneration&&active.connectionGeneration===generation)return state;
+      continue;
+    }
+    const before=worldStateRequestSequence;
+    const state=await poll();
+    if(generation!==worldConnectionGeneration)return null;
+    if(worldStateRequestSequence>afterSequence||worldStateRequestSequence===before)return state;
+  }
+  return null;
+}
+const positionKeyCoordinate = value => value === PLAYER_BOUNDARY ? 'edge+' : value === -PLAYER_BOUNDARY ? 'edge-' : value.toFixed(2);
+function positionKey(position) { return `${positionKeyCoordinate(position.x)},${position.y.toFixed(8)},${positionKeyCoordinate(position.z)}`; }
 let lastPosition = '';
 // A failed smoke callback must never alter input or movement behavior.
-function traceSmokeJump(event, value) {
-  try { window.__TUS_SMOKE_JUMP_TRACE?.(event, value); } catch {}
+function traceSmokeJump(event, value, details) {
+  try { window.__TUS_SMOKE_JUMP_TRACE?.(event, value, details); } catch {}
+}
+function currentSmokeMovementFrame() {
+  const trace = window.__TUS_SMOKE_JUMP_TRACE_STATE;
+  if (trace?.active !== true || trace.captureRafFrames !== true) return null;
+  const frame = latestSmokeMovementFrame;
+  return frame && frame.at >= trace.startedAt ? frame : null;
+}
+function updatePlayerPresentation() {
+  player.position.set(playerPosition.x, playerPosition.y, playerPosition.z);
+  $('coordinates').textContent = `X ${playerPosition.x.toFixed(1)} · Y ${playerPosition.y.toFixed(1)} · Z ${playerPosition.z.toFixed(1)}`;
 }
 async function syncPosition() {
-  const position = { ...playerPosition }, key = positionKey(position), generation = settingsGeneration, movementVersion = localMovementVersion, jump = jumpRequested;
-  if (moveRunning) { traceSmokeJump('move.skip', 'move-running'); return; }
-  if (key === lastPosition && !jump && playerVelocityY === 0) { traceSmokeJump('move.skip', 'stationary'); return; }
-  if (!meId) { traceSmokeJump('move.skip', 'no-player'); return; }
-  if (!bridge) { traceSmokeJump('move.skip', 'no-bridge'); return; }
+  const position = { ...playerPosition }, key = positionKey(playerPosition), generation = settingsGeneration, movementVersion = localMovementVersion, jump = jumpRequested;
+  const requestAt = performance.now(), rafEpoch = movementFrameEpoch;
+  const fallbackSync = lastMovementSyncFrameEpoch === rafEpoch && playerVelocityY !== 0;
+  let fallbackStepApplied = false;
+  if (fallbackSync) {
+    const typing = ['INPUT', 'TEXTAREA', 'SELECT'].includes(document.activeElement?.tagName) || Boolean(document.querySelector('dialog[open]'));
+    let x = !typing && document.hasFocus() ? Number(keys.has('d')) - Number(keys.has('a')) : 0;
+    let z = !typing && document.hasFocus() ? Number(keys.has('s')) - Number(keys.has('w')) : 0;
+    const length = Math.hypot(x, z);
+    if (length && lastMovementSyncAt !== null) {
+      x /= length; z /= length;
+      const dt = Math.min(.25, Math.max(0, (requestAt - lastMovementSyncAt) / 1000));
+      if (dt > 0) {
+        position.x += x * dt * WALK_SPEED;
+        position.z += z * dt * WALK_SPEED;
+        fallbackStepApplied = true;
+      }
+    }
+  }
+  const traceActive = window.__TUS_SMOKE_JUMP_TRACE_STATE?.active === true;
+  if (moveRunning) { traceSmokeJump('move.skip', 'move-running', { movementFrame: currentSmokeMovementFrame() }); return; }
+  if (key === lastPosition && !jump && playerVelocityY === 0) { traceSmokeJump('move.skip', 'stationary', { movementFrame: currentSmokeMovementFrame() }); return; }
+  if (!meId) { traceSmokeJump('move.skip', 'no-player', { movementFrame: currentSmokeMovementFrame() }); return; }
+  if (!bridge) { traceSmokeJump('move.skip', 'no-bridge', { movementFrame: currentSmokeMovementFrame() }); return; }
+  const requestId = traceActive ? ++smokeMoveRequestSequence : null;
+  const requestFrame = traceActive ? currentSmokeMovementFrame() : null;
   moveRunning = true;
+  lastMovementSyncFrameEpoch = rafEpoch; lastMovementSyncAt = requestAt;
+  let responseFrame = null;
   try {
-    traceSmokeJump('move.jump', jump);
+    traceSmokeJump('move.jump', jump, {
+      requestId, movementFrame: requestFrame,
+      position: {
+        x: Number.isFinite(position.x) ? position.x : null,
+        y: Number.isFinite(position.y) ? position.y : null,
+        z: Number.isFinite(position.z) ? position.z : null,
+      },
+    });
     const result = await request('/command', 'POST', { type: 'move', position, jump });
+    responseFrame = currentSmokeMovementFrame();
     let responseOutcome, clientApplied = false;
     if (generation === settingsGeneration && !result.error && Number.isSafeInteger(result.revision) && result.revision >= latestStateRevision) {
       latestStateRevision = result.revision;
@@ -902,26 +1035,47 @@ async function syncPosition() {
         playerPosition = result.position;
         playerVelocityY = result.velocityY ?? 0;
         clientApplied = true;
+        // This server fallback already advanced the idle RAF interval.
+        if (fallbackStepApplied) {
+          clock.getDelta();
+          updatePlayerPresentation();
+        }
       }
       if (jump) jumpRequested = false;
       lastPosition = positionKey(result.position ?? position);
       responseOutcome = 'accepted';
-      traceSmokeJump('move.result', 'accepted');
     } else if (generation === settingsGeneration && !result.error && Number.isSafeInteger(result.revision) && movementVersion === localMovementVersion) {
       lastPosition = positionKey(playerPosition);
       responseOutcome = 'stale';
-      traceSmokeJump('move.result', 'stale');
     } else {
       responseOutcome = result.error ? 'rejected' : 'stale';
-      traceSmokeJump('move.result', responseOutcome);
     }
+    traceSmokeJump('move.result', responseOutcome, {
+      requestId, requestFrameId: requestFrame?.frameId ?? null, responseFrameId: responseFrame?.frameId ?? null,
+      requestMovementVersion: movementVersion, responseMovementVersion: localMovementVersion,
+      revision: Number.isSafeInteger(result.revision) ? result.revision : null,
+      position: {
+        x: Number.isFinite(result.position?.x) ? result.position.x : null,
+        y: Number.isFinite(result.position?.y) ? result.position.y : null,
+        z: Number.isFinite(result.position?.z) ? result.position.z : null,
+      },
+      clientApplied,
+    });
     if (jump) traceSmokeJump('move.jump-response', {
+      requestId, requestFrameId: requestFrame?.frameId ?? null, responseFrameId: responseFrame?.frameId ?? null,
       postAttempted: true, responseReceived: true, outcome: responseOutcome, serverPosition: result.position,
       serverVelocityY: result.velocityY, serverRevision: result.revision, clientApplied,
     });
   } catch {
-    if (jump) traceSmokeJump('move.jump-response', { postAttempted: true, responseReceived: false, outcome: 'request-failed', clientApplied: false });
-    traceSmokeJump('move.result', 'request-failed');
+    responseFrame = currentSmokeMovementFrame();
+    if (jump) traceSmokeJump('move.jump-response', {
+      requestId, requestFrameId: requestFrame?.frameId ?? null, responseFrameId: responseFrame?.frameId ?? null,
+      postAttempted: true, responseReceived: false, outcome: 'request-failed', clientApplied: false,
+    });
+    traceSmokeJump('move.result', 'request-failed', {
+      requestId, requestFrameId: requestFrame?.frameId ?? null, responseFrameId: responseFrame?.frameId ?? null,
+      requestMovementVersion: movementVersion, responseMovementVersion: localMovementVersion,
+    });
     /* The status poll reports connectivity failures. */
   } finally { moveRunning = false; }
 }
@@ -977,7 +1131,42 @@ for (const button of document.querySelectorAll('[data-kind]')) button.addEventLi
 $('build-form').addEventListener('submit', event => { event.preventDefault(); previewSelectedBuild(); });
 $('build-apply').addEventListener('click', applyBuildPreview);
 $('build-cancel').addEventListener('click', () => { if (!editing) { clearBuildPreview(); feedback('Build preview cancelled; the shared world was not changed.'); } });
-$('remove').addEventListener('click', async () => { if (!selectedId) return; const id = selectedId; $('remove').disabled = true; try { await command({ type: 'remove', id }); feedback('Shape removed.'); } catch (error) { feedback(error.message, true); } finally { $('remove').disabled = !selectedId; } });
+async function removeSelectedShape() {
+  if(!selectedId||selectedIds.size!==1)return;
+  const id=selectedId,generation=worldConnectionGeneration,key=pendingRemovalKey(id,generation),movementVersion=localMovementVersion;
+  if(pendingRemovals.has(key))return;
+  const beforeRevision=Number.isSafeInteger(worldState?.revision)?worldState.revision:latestStateRevision;
+  const pending={id,generation,beforeRevision,afterReadSequence:worldStateRequestSequence,status:'posting',revision:null,movementVersion};
+  pendingRemovals.set(key,pending);updateRemoveButton();
+  try{
+    const result=await request('/command','POST',{type:'remove',id});
+    if(generation!==worldConnectionGeneration)return;
+    if(result?.commandRefused===true&&typeof result.error==='string'){
+      pending.status='refused';pending.afterReadSequence=worldStateRequestSequence;
+      feedback(typeof result.message==='string'&&result.message?result.message:result.error,true);
+      return;
+    }
+    if(result?.error)throw new Error('unconfirmed');
+    if(!Number.isSafeInteger(result?.revision)||result.revision<0){
+      pending.status='unknown';pending.afterReadSequence=worldStateRequestSequence;
+      feedback('The remove outcome is unknown. No retry was sent; wait for a fresh world state before trying again.',true);
+      return;
+    }
+    pending.status='accepted';pending.revision=result.revision;pending.afterReadSequence=worldStateRequestSequence;
+    await pollAfterRemoval(pending.afterReadSequence,generation);
+    if(generation!==worldConnectionGeneration)return;
+    if(pendingRemovals.has(key))feedback('The server accepted removal, but the displayed world has not confirmed it. No retry was sent.');
+  }catch{
+    if(generation!==worldConnectionGeneration)return;
+    if(pending.status==='posting'){pending.status='unknown';pending.afterReadSequence=worldStateRequestSequence;}
+    feedback(pending.status==='accepted'
+      ?'The server accepted removal, but the displayed world has not confirmed it. No retry was sent.'
+      :'The remove outcome is unknown. No retry was sent; wait for a fresh world state before trying again.',pending.status!=='accepted');
+  }finally{
+    if(generation===worldConnectionGeneration)updateRemoveButton();
+  }
+}
+$('remove').addEventListener('click',removeSelectedShape);
 $('move-grid-step').disabled = !$('move-snap-enabled').checked;
 $('move-snap-enabled').addEventListener('change', () => { $('move-grid-step').disabled = !$('move-snap-enabled').checked; refreshMovePreview(); });
 $('move-grid-step').addEventListener('input', refreshMovePreview);
@@ -1132,18 +1321,18 @@ function restoreSettingsForm() {
   $('server-url').value = settings.serverUrl || 'http://127.0.0.1:4317';
   $('token').value = settings.token || '';
   $('lighting-quality').value = settings.lightingQuality || 'full';
-  $('update-channel').value = settings.updateChannel || 'stable';
   $('update-distribution').value = 'installer';
   $('new-game-thread').checked = false;
 }
 $('settings').addEventListener('close', restoreSettingsForm);
 $('updates-notice').addEventListener('click', openSettings); $('settings-open').addEventListener('click', openSettings); $('settings-close').addEventListener('click', () => $('settings').close());
-function readSettings() { return { ...settings, workspacePath: $('workspace').value.trim(), codexPath: $('codex').value.trim(), serverUrl: $('server-url').value.trim(), token: $('token').value, lightingQuality:$('lighting-quality').value, updateChannel:$('update-channel').value }; }
+function readSettings() { return { ...settings, workspacePath: $('workspace').value.trim(), codexPath: $('codex').value.trim(), serverUrl: $('server-url').value.trim(), token: $('token').value, lightingQuality:$('lighting-quality').value }; }
 async function saveSettings({ reconnecting = false } = {}) {
   if (editing) throw new Error('Finish the current world update before changing connection settings.');
   const next = readSettings();
   const changed = ['workspacePath', 'codexPath', 'serverUrl', 'token'].some(key => next[key] !== settings[key]);
   const worldSettingsChanged = ['workspacePath', 'serverUrl', 'token'].some(key => next[key] !== settings[key]);
+  const worldConnectionChanged = ['serverUrl', 'token'].some(key => next[key] !== settings[key]);
   if(changed&&worldLightingPreview?.attempted)throw new Error('A shared lighting Apply is unresolved; resolve it before changing connection settings.');
   if (changed && !connected && settings.threadId && worldSettingsChanged) {
     throw new Error('Reconnect Codex before changing world or workspace settings; the saved conversation is preserved.');
@@ -1178,7 +1367,7 @@ async function saveSettings({ reconnecting = false } = {}) {
     await bridge.disconnectCodex(); connected = false; busy = false; updateChatControls();
     setAgentStatus('Settings changed · reconnect Codex');
   }
-  settings = next; settingsGeneration++;$('lighting-quality').value=settings.lightingQuality||'full';updateWorldLighting(worldState);
+  settings = next; settingsGeneration++;if(worldConnectionChanged){worldConnectionGeneration++;pendingRemovals.clear();}$('lighting-quality').value=settings.lightingQuality||'full';updateWorldLighting(worldState);
   const { token, ...persisted } = settings; await bridge.saveSettings(persisted);
   worldRevision = -1; objectSnapshot = ''; worldState = { lighting:{version:0,ambientIntensity:2.6,sunIntensity:3.1}, objects: [] };worldLightingPreview=null;lightingInputVersion=-1;lampLights.clear(); meId = null; playerPosition = { x: 0, y: 0, z: 0 }; playerVelocityY = 0; jumpRequested = false; lastPosition = ''; latestStateRevision = -1; localMovementVersion++; moveStarts.clear();
   if (scene) { selectObject(null); objectData.clear(); for (const mesh of meshes.values()) { sceneRoot.remove(mesh); disposeGroup(mesh); } meshes.clear(); beaconLabels.clear();lampLights.clear(); for (const mesh of otherPlayers.values()) { scene.remove(mesh); disposeGroup(mesh); } otherPlayers.clear(); }
@@ -1191,6 +1380,7 @@ function showStartupUpdateNotice(result) {
   const button = $('updates-notice');
   button.dataset.errorCode = '';
   if (result?.status === 'unavailable') {
+    button.dataset.startupCheckState = 'unavailable';
     const errorCode = ['rate_limited', 'http_error', 'invalid_response', 'timeout', 'check_failed'].includes(result.errorCode)
       ? result.errorCode : 'check_failed';
     button.dataset.errorCode = errorCode;
@@ -1201,59 +1391,55 @@ function showStartupUpdateNotice(result) {
     updateStatus(button.title); return;
   }
   const options = result?.status === 'checked' ? result.options : null;
-  if (!options) return;
-  const stable = options.stable, prerelease = options.prerelease;
-  const messages = [];
-  if (!stable) messages.push('No stable release has been published yet.');
-  else if (stable.relation === 'update') messages.push('Stable ' + stable.release.tag_name + ' is available.');
-  else if (stable.relation === 'downgrade') messages.push('Stable ' + stable.release.tag_name + ' is older than this version; installing it would be a downgrade.');
-  if (prerelease?.relation === 'update') messages.push('Prerelease ' + prerelease.release.tag_name + ' is available.');
-  const hasUpdate = stable?.relation === 'update' || prerelease?.relation === 'update';
-  if (!hasUpdate && stable && stable.relation !== 'downgrade') return;
-  button.hidden = false;
-  button.textContent = hasUpdate ? 'Update available' : stable ? 'Stable is older' : 'No stable release';
-  button.title = messages.join(' ') + ' Open Settings to choose a channel and review; nothing is installed automatically.';
-  updateStatus(button.title);
+  if (!options) { button.dataset.startupCheckState = 'unknown'; return; }
+  button.dataset.startupCheckState = 'checked';
+  const stable = options.stable;
+  if (!stable) {
+    button.hidden = false; button.textContent = 'No stable release';
+    button.title = 'No stable release has been published yet. Open Settings to check; nothing is installed automatically.';
+    updateStatus(button.title); return;
+  }
+  if (stable.relation === 'update') {
+    button.hidden = false; button.textContent = 'Update available';
+    button.title = 'Stable ' + stable.release.tag_name + ' is available. Open Settings to review; nothing is installed automatically.';
+    updateStatus(button.title); return;
+  }
+  if (stable.relation === 'downgrade') {
+    button.hidden = false; button.textContent = 'Stable is older';
+    button.title = 'Stable ' + stable.release.tag_name + ' is older than this version; installing it would be a downgrade.';
+    updateStatus(button.title); return;
+  }
+  button.hidden = true; button.textContent = ''; button.title = '';
 }
 let checkedUpdate = null, updateDownloaded = false, updateExtracted = false, updateBusy = false, updateDownloading = false;
 function updateButtons() {
   const available = checkedUpdate?.status === 'available';
-  $('updates-save').disabled = updateBusy;
   $('updates-check').disabled = updateBusy;
   $('updates-download').disabled = updateBusy || !available || updateDownloaded;
   $('updates-cancel').disabled = !updateDownloading;
   $('updates-extract').disabled = updateBusy || !updateDownloaded || checkedUpdate?.distribution === 'installer' || updateExtracted;
   $('updates-launch').disabled = updateBusy || !updateDownloaded || (checkedUpdate?.distribution !== 'installer' && !updateExtracted);
-  $('update-channel').disabled = updateBusy;
   $('update-distribution').disabled = updateBusy;
 }
-async function saveUpdatePreference() {
-  const updateChannel = $('update-channel').value;
-  if (!['stable', 'prerelease'].includes(updateChannel)) throw new Error('Choose a valid update channel.');
-  const next = { ...settings, updateChannel };
-  const { token, ...persisted } = next;
-  await bridge.saveSettings(persisted);
-  settings = next;
-}
-$('updates-save').addEventListener('click', async () => {
-  try { await saveUpdatePreference(); updateStatus('Update preference saved.'); }
-  catch (error) { updateStatus(String(error?.message || error).slice(0, 300)); }
-});
 $('updates-check').addEventListener('click', async () => {
   updateBusy = true; checkedUpdate = null; updateDownloaded = false; updateExtracted = false; updateButtons();
+  const status = $('updates-status');
+  if (window.__tusUpdaterSmokeDiagnostic === true) status.dataset.updateCheckState = 'pending';
   updateStatus('Checking GitHub releases…');
   try {
-    await saveUpdatePreference();
     checkedUpdate = await bridge.checkUpdates($('update-distribution').value);
-    if (checkedUpdate.status === 'available') updateStatus((checkedUpdate.channel === 'prerelease' ? 'Prerelease · may be unstable: ' : 'Stable: ') + checkedUpdate.version + ' is available. Review and download it when ready.\n\nRelease notes:\n' + String(checkedUpdate.notes || 'No release notes were provided.').trim().slice(0, 1200));
-    else if (checkedUpdate.status === 'current') updateStatus('No newer release is available on this channel.');
-    else if (checkedUpdate.status === 'downgrade') updateStatus('This release is older than the installed version. It will not be downloaded or installed.');
-    else if (checkedUpdate.status === 'unsupported') updateStatus('This release has no package for this device.');
-    else updateStatus(checkedUpdate.channel === 'stable' ? 'No stable release has been published yet.' : 'No published prerelease is available on this channel.');
-  } catch (error) { updateStatus(String(error?.message || error).slice(0, 300)); }
+    if (window.__tusUpdaterSmokeDiagnostic === true) {
+      status.dataset.updateCheckState = ['available', 'current', 'downgrade', 'unsupported', 'none'].includes(checkedUpdate.status)
+        ? checkedUpdate.status : 'unknown';
+    }
+    if (checkedUpdate.status === 'available') updateStatus('Stable: ' + checkedUpdate.version + ' is available. Review and download it when ready.\n\nRelease notes:\n' + String(checkedUpdate.notes || 'No release notes were provided.').trim().slice(0, 1200));
+    else if (checkedUpdate.status === 'current') updateStatus('No newer stable release is available.');
+    else if (checkedUpdate.status === 'downgrade') updateStatus('This stable release is older than the installed version. It will not be downloaded or installed.');
+    else if (checkedUpdate.status === 'unsupported') updateStatus('This stable release has no package for this device.');
+    else updateStatus('No stable release has been published yet.');
+  } catch (error) { if (window.__tusUpdaterSmokeDiagnostic === true) status.dataset.updateCheckState = 'unavailable'; updateStatus(String(error?.message || error).slice(0, 300)); }
   finally { updateBusy = false; updateButtons(); }
 });
-$('update-channel').addEventListener('change', () => { checkedUpdate = null; updateDownloaded = false; updateExtracted = false; updateStatus('Save the channel preference, then check for updates.'); updateButtons(); });
 $('update-distribution').addEventListener('change', () => { checkedUpdate = null; updateDownloaded = false; updateExtracted = false; updateStatus('Check again for the selected Windows package.'); updateButtons(); });
 $('updates-download').addEventListener('click', async () => {
   const status = $('updates-status');
@@ -1568,7 +1754,7 @@ try { initScene(); } catch (error) { $('scene-error').hidden = false; $('scene-e
 if (!bridge) { feedback('Open this app through its desktop launcher.', true); $('settings-open').disabled = true; }
 else {
   $('update-distribution-setting').hidden = bridge.platform !== 'win32';
-  try { const saved = await bridge.loadSettings(); settings = { ...settings, ...saved }; $('lighting-quality').value=settings.lightingQuality||'full'; $('update-channel').value=settings.updateChannel||'stable'; $('workspace').value = settings.workspacePath || ''; $('codex').value = settings.codexPath || ''; $('server-url').value = settings.serverUrl; if (!/^http:\/\/(127\.0\.0\.1|localhost)(:|\/|$)/.test(settings.serverUrl)) settings.token = ''; $('token').value = settings.token; } catch (error) { feedback(error.message, true); }
+  try { const saved = await bridge.loadSettings(); settings = { ...settings, ...saved }; $('lighting-quality').value=settings.lightingQuality||'full'; $('workspace').value = settings.workspacePath || ''; $('codex').value = settings.codexPath || ''; $('server-url').value = settings.serverUrl; if (!/^http:\/\/(127\.0\.0\.1|localhost)(:|\/|$)/.test(settings.serverUrl)) settings.token = ''; $('token').value = settings.token; } catch (error) { feedback(error.message, true); }
   void bridge.checkStartupUpdates().then(showStartupUpdateNotice).catch(() => showStartupUpdateNotice({ status: 'unavailable' }));
   bridge.onCodexEvent(codexEvent); await poll(); setInterval(poll, 1000); setInterval(syncPosition, 250);
 }

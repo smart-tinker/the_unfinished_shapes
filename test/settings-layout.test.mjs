@@ -49,12 +49,11 @@ test('Codex status and recovery guidance are clearly announced in Settings', () 
 });
 
 
-test('Settings exposes update channel, package choice, and explicit update actions', () => {
+test('Settings exposes package choice and explicit update actions without a channel selector', () => {
   const updates = section('settings-updates');
   assert.match(updates, /aria-labelledby="settings-updates-heading"/);
-  assert.match(updates, /id="update-channel"/);
-  assert.match(updates, /option value="stable"[^>]*selected/);
-  assert.match(updates, /option value="prerelease"/);
+  assert.doesNotMatch(updates, /id="update-channel"/);
+  assert.doesNotMatch(updates, /option value="stable"|option value="prerelease"/);
   assert.match(updates, /id="update-distribution"/);
   assert.match(updates, /option value="installer"/);
   assert.match(updates, /option value="portable"/);

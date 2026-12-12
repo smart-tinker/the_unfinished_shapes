@@ -148,19 +148,18 @@ app.whenReady().then(async()=>{
   handle('updates:check', async distribution => {
     if (updateDownloadController) throw new Error('Wait for the current update download to finish or cancel it.');
     if (typeof distribution !== 'string' || !['installer', 'portable'].includes(distribution)) throw new Error('Invalid update package choice.');
-    const channel = (await settings()).updateChannel || 'stable';
     const releases = await listPublishedReleasesForSmoke('manual');
-    const release = releases[channel];
+    const release = releases.stable;
     availableUpdate = null; downloadedUpdate = null; extractedUpdate = null;
-    if (!release) return { status: 'none', channel, currentVersion: app.getVersion() };
+    if (!release) return { status: 'none', currentVersion: app.getVersion() };
     const relation = releaseRelation(release.tag_name, app.getVersion());
-    if (relation !== 'update') return { status: relation, channel, currentVersion: app.getVersion(), version: release.tag_name };
+    if (relation !== 'update') return { status: relation, currentVersion: app.getVersion(), version: release.tag_name };
     const selectedDistribution = process.platform === 'win32' ? distribution : 'archive';
     const asset = selectReleaseAsset(release, { platform: process.platform, architecture: process.arch, distribution: selectedDistribution });
-    if (!asset) return { status: 'unsupported', channel, currentVersion: app.getVersion(), version: release.tag_name };
+    if (!asset) return { status: 'unsupported', currentVersion: app.getVersion(), version: release.tag_name };
     availableUpdate = { release, asset, distribution: selectedDistribution };
     return {
-      status: 'available', channel, currentVersion: app.getVersion(), version: release.tag_name, distribution: selectedDistribution,
+      status: 'available', currentVersion: app.getVersion(), version: release.tag_name, distribution: selectedDistribution,
       name: typeof release.name === 'string' ? release.name.slice(0, 256) : release.tag_name,
       notes: typeof release.body === 'string' ? release.body.slice(0, 5000) : '',
       publishedAt: typeof release.published_at === 'string' ? release.published_at : '',
@@ -321,8 +320,8 @@ app.whenReady().then(async()=>{
   });
   handle('updates:extract', async () => {
     if (updaterSmokeBoundary) updaterSmokeBoundary.extractTiming = {
-      ipcEnteredAt: performance.now(), extractCallAt: null, digestVerifiedAt: null,
-      firstZipPipelineAt: null, entry12At: null,
+      ipcEnteredAt: performance.now(), extractCallAt: null, verifyStartedAt: null, firstReadAt: null,
+      digestVerifiedAt: null, firstZipPipelineAt: null, entry12At: null, completedZipEntries: [],
     };
     if (!downloadedUpdate || downloadedUpdate.distribution === 'installer') throw new Error('Download a portable update archive first.');
     const choice = await dialog.showOpenDialog(win, { title: 'Choose a folder for the verified TUS update', properties: ['openDirectory'] });
@@ -446,7 +445,14 @@ app.whenReady().then(async()=>{
   handle('world:request', async({serverUrl:url,token,method='GET',path:route,body})=>{
     if(!['/state','/command'].includes(route)|| !['GET','POST'].includes(method)) throw new Error('Unsupported world request');
     const response=await fetch(serverUrl(url)+route,{method,headers:{Authorization:`Bearer ${token}`,'Content-Type':'application/json'},body:method==='POST'?JSON.stringify(body):undefined,signal:AbortSignal.timeout(5000),redirect:'error'});
-    const result=await response.json(); if(!response.ok) throw new Error(result.message||result.error||`HTTP ${response.status}`); return result;
+    const result=await response.json();
+    if(!response.ok){
+      if(route==='/command'&&method==='POST'&&body?.type==='remove'&&response.status>=400&&response.status<500&&typeof result?.error==='string'){
+        return {commandRefused:true,error:result.error,message:typeof result.message==='string'?result.message:result.error};
+      }
+      throw new Error(result.message||result.error||('HTTP '+response.status));
+    }
+    return result;
   });
   handle('codex:disconnect',async()=>{
     gameToolSession?.clear();gameToolSession=null;

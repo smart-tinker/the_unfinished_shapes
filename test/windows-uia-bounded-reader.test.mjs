@@ -8,6 +8,8 @@ import { safeUiTimingLine } from '../scripts/quit-prompt-acceptance.mjs';
 
 const run = promisify(execFile);
 const readerTest = fileURLToPath(new URL('./windows-uia-bounded-reader.ps1', import.meta.url));
+const productionPayloadReaderTest = fileURLToPath(new URL('./windows-uia-production-payload.ps1', import.meta.url));
+const phaseReceiptTest = fileURLToPath(new URL('./windows-uia-phase-receipts.ps1', import.meta.url));
 
 function filterAllowlistedOutput(output, allowedLines) {
   return output.split(/\r?\n/).filter((line) => allowedLines.has(line)).join('\n');
@@ -47,6 +49,7 @@ const safeControlMarkers = new Set([
 const safeDiagnosticMarkers = new Set([
   'TUS_UIA_TEST: result=timeout-phase-child-start',
   'TUS_UIA_TEST: result=timeout-phase-fromhandle-start',
+  'TUS_UIA_TEST: result=timeout-phase-next-sibling-done-63',
   'TUS_UIA: ui-child-killing',
   'TUS_UIA: ui-child-kill-waiting',
   'TUS_UIA: ui-child-exit-checking',
@@ -72,6 +75,25 @@ const safeDiagnosticMarkers = new Set([
   'TUS_UIA_DIAG: stdout-eof-budget-expired',
   'TUS_UIA_DIAG: stdout-eof-skipped-process-not-exited',
   'TUS_UIA_DIAG: stdout-eof-threw',
+  'TUS_UIA_DIAG: owner-window-wm-null=responsive',
+  'TUS_UIA_DIAG: owner-window-wm-null=timeout',
+  'TUS_UIA_DIAG: owner-window-wm-null=unknown',
+  'TUS_UIA_DIAG: prompt-window-wm-null=responsive',
+  'TUS_UIA_DIAG: prompt-window-wm-null=timeout',
+  'TUS_UIA_DIAG: prompt-window-wm-null=unknown',
+  'TUS_UIA_PROBE_TEST: owner-responsive',
+  'TUS_UIA_PROBE_TEST: blocked-prompt-entered',
+  'TUS_UIA_PROBE_TEST: stale-zero-unknown',
+  'TUS_UIA_PROBE_TEST: recovered-prompt',
+  'TUS_UIA_PAYLOAD_TEST: valid-json-order=pass',
+  'TUS_UIA_PAYLOAD_TEST: valid-fromhandle=observed',
+  'TUS_UIA_PAYLOAD_TEST: valid-process=completed',
+  'TUS_UIA_PAYLOAD_TEST: valid-process=timeout-after-fromhandle',
+  'TUS_UIA_PAYLOAD_TEST: malformed-json-start=observed',
+  'TUS_UIA_PAYLOAD_TEST: malformed-unavailable=observed',
+  'TUS_UIA_PAYLOAD_TEST: malformed-json-done=absent',
+  'TUS_UIA_PAYLOAD_TEST: malformed-fromhandle=absent',
+  'TUS_UIA_PAYLOAD_TEST: malformed-sentinel=absent',
 ]);
 
 function safeDiagnosticOutput(output) {
@@ -84,7 +106,27 @@ test('safe UI timing output retains only bounded phase labels and durations', ()
   assert.equal(safeUiTimingLine('TUS_UIA_TIMING: reader-wait-ms=6500'), 'TUS_UIA_TIMING: reader-wait-ms=6500');
   assert.equal(safeUiTimingLine('TUS_UIA_TIMING: ui-assert-body-mismatch-rejected-ms=30500'), 'TUS_UIA_TIMING: ui-assert-body-mismatch-rejected-ms=30500');
   assert.equal(safeUiTimingLine('TUS_UIA_TIMING: app-close-ms=2700000'), 'TUS_UIA_TIMING: app-close-ms=2700000');
+  assert.equal(safeUiTimingLine('TUS_UIA_TIMING: payload-split-json-ms=7400,utf16-base64-ms=300'),
+    'TUS_UIA_TIMING: payload-split-json-ms=7400,utf16-base64-ms=300');
+  assert.equal(safeUiTimingLine('TUS_UIA_TIMING: payload-split-json-ms=999999,utf16-base64-ms=0'),
+    'TUS_UIA_TIMING: payload-split-json-ms=999999,utf16-base64-ms=0');
+  const phaseReceipts = 'TUS_UIA_TIMING: child-phase-receipts-ms=json=0,addtype=6500,fromhandle=unknown,scan=1';
+  const unknownReceipts = 'TUS_UIA_TIMING: child-phase-receipts-ms=json=unknown,addtype=unknown,fromhandle=unknown,scan=6500';
+  assert.equal(safeUiTimingLine(phaseReceipts), phaseReceipts);
+  assert.equal(safeUiTimingLine(unknownReceipts), unknownReceipts);
   for (const line of [
+    'TUS_UIA_TIMING: child-phase-receipts-ms=json=6501,addtype=0,fromhandle=0,scan=0',
+    'TUS_UIA_TIMING: child-phase-receipts-ms=json=65000,addtype=0,fromhandle=0,scan=0',
+    'TUS_UIA_TIMING: child-phase-receipts-ms=json=-1,addtype=0,fromhandle=0,scan=0',
+    'TUS_UIA_TIMING: child-phase-receipts-ms=json=00,addtype=0,fromhandle=0,scan=0',
+    'TUS_UIA_TIMING: child-phase-receipts-ms=json=1,addtype=0,fromhandle=0,scan=0 C:\\private',
+  ]) assert.equal(safeUiTimingLine(line), null);
+  assert.equal(safeDiagnosticOutput(phaseReceipts + '\n' + phaseReceipts + ' C:\\private'), phaseReceipts,
+    'the phase receipt sanitizer drops a raw path suffix');
+  for (const line of [
+    'TUS_UIA_TIMING: payload-split-json-ms=1000000,utf16-base64-ms=0',
+    'TUS_UIA_TIMING: payload-split-json-ms=12',
+    'TUS_UIA_TIMING: payload-split-json-ms=12,utf16-base64-ms=3 C:\\\\private',
     'TUS_UIA_TIMING: reader-wait-ms=100000000',
     'TUS_UIA_TIMING: unknown-ms=12',
     'TUS_UIA_TIMING: reader-wait-ms=12 C:\\\\private',
@@ -165,12 +207,18 @@ test('bounded UIA child preserves only a complete safe phase after kill and reap
 
   assert.ok(elapsed < 8000, 'the timeout, kill, reap and output drain remain bounded');
   assert.equal(processFailed, false, 'the PowerShell test process exits successfully');
-  assert.match(safeOutput, /^TUS_UIA_TEST: result=timeout-phase-fromhandle-start$/m,
-    'the complete allowlisted phase is retained after the timed-out child is reaped');
+  assert.match(safeOutput, /^TUS_UIA_TEST: result=timeout-phase-next-sibling-done-63$/m,
+    'the production reader retains a bounded indexed phase token from the reaped child');
   assert.doesNotMatch(safeOutput, /^TUS_UIA_TIMING: fromhandle-ms=/m,
     'an unfinished FromHandle call has no measured duration');
+  assert.match(safeOutput, /^TUS_UIA_TIMING: child-phase-receipts-ms=json=unknown,addtype=unknown,fromhandle=unknown,scan=unknown$/m,
+    'missing or unfinished phase pairs normalize to unknown');
   assert.match(safeOutput, /^TUS_UIA_DIAG: diagnostic-enabled$/m,
     'test override enables safe diagnostic markers');
+  assert.match(safeOutput, /^TUS_UIA_DIAG: owner-window-wm-null=unknown$/m,
+    'the synthetic pending reader reports unknown without a live HWND');
+  assert.match(safeOutput, /^TUS_UIA_DIAG: prompt-window-wm-null=unknown$/m,
+    'the synthetic pending reader reports unknown for the captured prompt without a live HWND');
   assert.match(safeOutput, /^TUS_UIA_DIAG: bounded-wait-returned$/m,
     'the bounded process wait returned before child cleanup');
   assert.match(safeOutput, /^TUS_UIA_DIAG: wait-(?:timed-out|budget-expired)$/m,
@@ -189,8 +237,105 @@ test('bounded UIA child preserves only a complete safe phase after kill and reap
   for (const phase of ['reader-setup','process-start','payload-encode','payload-write','reader-wait','child-kill','child-reap','output-drain']) {
     assert.match(safeOutput, new RegExp('^TUS_UIA_TIMING: ' + phase + '-ms=[0-9]{1,6}$', 'm'), phase + ' duration is recorded');
   }
+  assert.match(safeOutput, /^TUS_UIA_TIMING: payload-split-json-ms=[0-9]{1,6},utf16-base64-ms=[0-9]{1,6}$/m,
+    'the production reader emits both safe payload timing components');
   assert.equal(/UNAPPROVED_PROMPT_TEST_PAYLOAD|phase-unapproved-test-output|phase-payload-read-start-partial/.test(stdout + stderr), false,
     'arbitrary and unterminated child output is never surfaced');
+});
+
+test('embedded production UIA child separates JSON parsing from FromHandle', { skip: process.platform !== 'win32' }, async () => {
+  let stdout = '';
+  let stderr = '';
+  let processFailed = false;
+  try {
+    ({ stdout, stderr } = await run('powershell.exe', [
+      '-NoLogo', '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass',
+      '-File', productionPayloadReaderTest,
+    ], { timeout: 30000, windowsHide: true }));
+  } catch (error) {
+    processFailed = true;
+    stdout = String(error?.stdout ?? '');
+    stderr = String(error?.stderr ?? '');
+  }
+  const safeOutput = safeDiagnosticOutput(stdout);
+  console.log(safeOutput || 'TUS_UIA_PAYLOAD_TEST: no-safe-markers');
+
+  assert.equal(processFailed, false, 'the bounded production-payload fixture exits successfully');
+  const markers = new Set(safeOutput.split(/\r?\n/));
+  for (const marker of [
+    'TUS_UIA_PAYLOAD_TEST: valid-json-order=pass',
+    'TUS_UIA_PAYLOAD_TEST: valid-fromhandle=observed',
+    'TUS_UIA_PAYLOAD_TEST: malformed-json-start=observed',
+    'TUS_UIA_PAYLOAD_TEST: malformed-unavailable=observed',
+    'TUS_UIA_PAYLOAD_TEST: malformed-json-done=absent',
+    'TUS_UIA_PAYLOAD_TEST: malformed-fromhandle=absent',
+    'TUS_UIA_PAYLOAD_TEST: malformed-sentinel=absent',
+  ]) assert.ok(markers.has(marker), marker + ' is observed');
+  assert.ok(markers.has('TUS_UIA_PAYLOAD_TEST: valid-process=completed') ||
+    markers.has('TUS_UIA_PAYLOAD_TEST: valid-process=timeout-after-fromhandle'),
+  'valid input reaches FromHandle and remains bounded');
+  assert.doesNotMatch(stdout + stderr, /UNAPPROVED_PROMPT_TEST_PAYLOAD/,
+    'malformed payload text is never returned');
+});
+
+test('the captured prompt HWND probe observes blocked and recovered windows without changing UIA outcome', { skip: process.platform !== 'win32' }, async () => {
+  const startedAt = Date.now();
+  let stdout = '';
+  let processFailed = false;
+  try {
+    ({ stdout } = await run('powershell.exe', [
+      '-NoLogo', '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass',
+      '-File', fileURLToPath(new URL('./windows-uia-prompt-probe.ps1', import.meta.url)),
+    ], { timeout: 30000, windowsHide: true }));
+  } catch (error) {
+    processFailed = true;
+    stdout = String(error?.stdout ?? '');
+  }
+  const safeOutput = safeDiagnosticOutput(stdout);
+  console.log(safeOutput || 'TUS_UIA_PROBE_TEST: no-safe-markers');
+  assert.equal(processFailed, false, 'the controlled-window probe test exits successfully');
+  assert.ok(Date.now() - startedAt < 25000, 'two bounded probe samples and cleanup stay within the test bound');
+  for (const marker of [
+    'TUS_UIA_PROBE_TEST: owner-responsive',
+    'TUS_UIA_PROBE_TEST: blocked-prompt-entered',
+    'TUS_UIA_PROBE_TEST: stale-zero-unknown',
+    'TUS_UIA_PROBE_TEST: recovered-prompt',
+  ]) assert.ok(safeOutput.includes(marker), marker);
+  const promptStatuses = [...safeOutput.matchAll(/^TUS_UIA_DIAG: prompt-window-wm-null=(responsive|timeout|unknown)$/gm)]
+    .map(match => match[1]);
+  assert.equal(promptStatuses.length, 2, 'both captured prompt samples are reported');
+  assert.ok(['timeout', 'unknown'].includes(promptStatuses[0]), 'a blocked prompt is never classified as responsive');
+  assert.equal(promptStatuses[1], 'responsive', 'the same prompt is responsive after recovery');
+  assert.equal((safeOutput.match(/^TUS_UIA_DIAG: owner-window-wm-null=responsive$/gm) || []).length, 2,
+    'the owner remains responsive during both prompt samples');
+  assert.equal(/Codex activity may continue|0x[0-9a-f]{5,}|[A-Z]:\\/i.test(stdout), false,
+    'the test never prints the prompt title, HWND, or path');
+});
+
+test('UIA reader capture reports bounded receipts for existing child phases', { skip: process.platform !== 'win32' }, async () => {
+  let stdout = '';
+  let stderr = '';
+  let processFailed = false;
+  try {
+    ({ stdout, stderr } = await run('powershell.exe', [
+      '-NoLogo', '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass',
+      '-File', phaseReceiptTest,
+    ], { timeout: 15000, windowsHide: true }));
+  } catch (error) {
+    processFailed = true;
+    stdout = String(error?.stdout ?? '');
+    stderr = String(error?.stderr ?? '');
+  }
+  const safeOutput = safeDiagnosticOutput(stdout);
+  console.log(safeOutput || 'TUS_UIA_TEST: phase-receipts=unknown');
+  assert.equal(processFailed, false, 'the controlled marker sequence keeps the reader outcome');
+  const timingLines = safeOutput.split(/\r?\n/).filter(line => line.startsWith('TUS_UIA_TIMING: child-phase-receipts-ms='));
+  assert.equal(timingLines.length, 1, 'one bounded phase receipt line is captured');
+  const number = '(?:0|[1-9]\\d{0,2}|[1-5]\\d{3}|6[0-4]\\d{2}|6500)';
+  const numericLine = new RegExp(`^TUS_UIA_TIMING: child-phase-receipts-ms=json=${number},addtype=${number},fromhandle=${number},scan=${number}$`);
+  assert.match(timingLines[0], numericLine, 'all completed marker pairs have bounded numeric receipt intervals');
+  assert.equal(/UNAPPROVED|[A-Z]:\\\\/i.test(stdout + stderr), false,
+    'the controlled capture contains no private data');
 });
 
 test('UIA phase matcher rejects unapproved child phases', () => {
@@ -203,6 +348,13 @@ test('UIA phase matcher rejects unapproved child phases', () => {
   assert.ok(patternEnd > patternStart, 'the production matcher closes after its pattern');
   const matcher = new RegExp(source.slice(patternStart, patternEnd));
   assert.match('TUS_UIA_CHILD: phase-child-start', matcher);
+  assert.match('TUS_UIA_CHILD: phase-scan-complete', matcher);
+  for (const phase of ['child-name-start', 'child-name-done', 'next-sibling-start', 'next-sibling-done']) {
+    assert.match('TUS_UIA_CHILD: phase-' + phase, matcher, 'unindexed legacy phase remains accepted');
+    assert.match('TUS_UIA_CHILD: phase-' + phase + '-0', matcher, 'ordinal zero is accepted');
+    assert.match('TUS_UIA_CHILD: phase-' + phase + '-63', matcher, 'ordinal 63 is accepted');
+    assert.doesNotMatch('TUS_UIA_CHILD: phase-' + phase + '-64', matcher, 'ordinal above the loop bound is rejected');
+  }
   assert.doesNotMatch('TUS_UIA_CHILD: phase-unapproved-test-output', matcher,
     'only emitted safe phases should be accepted');
 });
