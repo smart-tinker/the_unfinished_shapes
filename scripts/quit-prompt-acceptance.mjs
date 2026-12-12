@@ -75,7 +75,12 @@ export async function safeKeepOpenOutcome(attempt) {
       ? /^Windows native quit UI action failed: keep-open \(([a-z0-9_-]{1,128})\)$/.exec(message)
       : null;
     const outcome = match?.[1];
-    return outcome && safeUiFailureOutcome([outcome], outcome) === outcome ? outcome : 'unknown';
+    if (!outcome) return 'unknown';
+    if (outcome === 'expected-body-mismatch' || outcome === 'prompt-expected-body-mismatch') return 'expected-body-mismatch';
+    const safeOutcome = safeUiFailureOutcome([outcome], outcome);
+    if (/^timeout-[a-z0-9-]{1,32}$/.test(safeOutcome)) return 'timeout';
+    if (/^exit-[A-Za-z0-9_-]{1,32}$/.test(safeOutcome)) return 'exit';
+    return safeOutcome === outcome ? outcome : 'unknown';
   }
 }
 
@@ -480,7 +485,7 @@ async function assertModifiedPromptIsNotClicked(app, pid, modifiedField, ownerWi
     const keepOpenOutcome = matcherRejected
       ? await safeKeepOpenOutcome(() => ui('keep-open', pid, undefined, 'MTA', ownerWindow.handleHex))
       : 'not-run';
-    const keepOpenRejected = /(?:^|-)expected-body-mismatch$/.test(keepOpenOutcome);
+    const keepOpenRejected = keepOpenOutcome === 'expected-body-mismatch';
     const beforeDismissal = await app.evaluate(({ app }, expectedPid) => {
       const state = globalThis.__tusPromptTest;
       return {

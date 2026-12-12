@@ -93,7 +93,10 @@ test('real native quit prompt runs without CI auto-confirm and skips closed-app 
 test('Windows UI automation preserves child output for safe failure reporting', async () => {
   const { readFile } = await import('node:fs/promises');
   const source = await readFile(new URL('../scripts/quit-prompt-acceptance.mjs', import.meta.url), 'utf8');
-  const ui = source.slice(source.indexOf('async function ui'), source.indexOf('export async function'));
+  const uiStart = source.indexOf('async function ui');
+  const uiEnd = source.indexOf('async function promptOwnerWindowIdentity', uiStart);
+  assert.ok(uiStart >= 0 && uiEnd > uiStart, 'the UI wrapper slice has explicit function boundaries');
+  const ui = source.slice(uiStart, uiEnd);
   assert.match(ui, /execFile\('powershell\.exe'/);
   assert.match(ui, /resolve\(\{\s*error,\s*stdout,\s*stderr\s*\}\)/);
   assert.match(ui, /error\.killed/);
@@ -391,7 +394,10 @@ test('Windows quit prompt acceptance mutates message and detail independently', 
   assert.doesNotMatch(automation, /assert\.equal\(await app\.evaluate\(\(\) => process\.pid\), pid/);
   assert.match(automation, /rejecting a modified prompt leaves the same TUS main process running/);
   assert.match(automation, /TUS_QUIT_TEST: ' \+ modifiedField \+ '-probe-'/);
-  assert.match(automation, /if \(matcherRejected\)\s*\{\s*try\s*\{\s*await ui\('keep-open', pid, undefined, 'MTA', ownerWindow\.handleHex\)/);
+  assert.match(automation, /const keepOpenOutcome = matcherRejected\s*\?\s*await safeKeepOpenOutcome\(\(\) => ui\('keep-open', pid, undefined, 'MTA', ownerWindow\.handleHex\)\)\s*:\s*'not-run'/,
+    'the second Keep Open call runs only after a definite mismatch');
+  assert.match(automation, /const keepOpenRejected = keepOpenOutcome === 'expected-body-mismatch'/,
+    'only the exact safe body-mismatch outcome satisfies the rejection gate');
   assert.match(automation, /prompt-reader-timeout-phase-\(\[a-z0-9-\]\+\)/);
   assert.match(automation, /TUS_QUIT_COMPARE: /);
   assert.match(automation, /fromhandle/);
@@ -957,6 +963,8 @@ test('second modified-body Keep Open reports only the safe attempt outcome', asy
   }
   outcomes.push(['reader-timeout', await safeKeepOpenOutcome(failed('prompt-reader-timeout-phase-fromhandle-start'))]);
   outcomes.push(['command-timeout', await safeKeepOpenOutcome(failed('timeout-sigterm'))]);
+  outcomes.push(['timeout-suffix', await safeKeepOpenOutcome(failed('timeout-expected-body-mismatch'))]);
+  outcomes.push(['exit-suffix', await safeKeepOpenOutcome(failed('exit-expected-body-mismatch'))]);
   outcomes.push(['resolved', await safeKeepOpenOutcome(async () => {})]);
   outcomes.push(['untrusted-token', await safeKeepOpenOutcome(failed(sentinel))]);
   outcomes.push(['raw-error', await safeKeepOpenOutcome(() => { throw new Error(sentinel); })]);
@@ -964,7 +972,9 @@ test('second modified-body Keep Open reports only the safe attempt outcome', asy
     ['detail', 'prompt-expected-body-mismatch'],
     ['message', 'prompt-expected-body-mismatch'],
     ['reader-timeout', 'prompt-reader-timeout-phase-fromhandle-start'],
-    ['command-timeout', 'timeout-sigterm'],
+    ['command-timeout', 'timeout'],
+    ['timeout-suffix', 'timeout'],
+    ['exit-suffix', 'exit'],
     ['resolved', 'unexpected-success'],
     ['untrusted-token', 'unknown'],
     ['raw-error', 'unknown'],
