@@ -1130,7 +1130,14 @@ for (const button of document.querySelectorAll('[data-kind]')) button.addEventLi
 });
 $('build-form').addEventListener('submit', event => { event.preventDefault(); previewSelectedBuild(); });
 $('build-apply').addEventListener('click', applyBuildPreview);
-$('build-cancel').addEventListener('click', () => { if (!editing) { clearBuildPreview(); feedback('Build preview cancelled; the shared world was not changed.'); } });
+$('build-cancel').addEventListener('click', () => {
+  if (editing) return;
+  const attempted = buildPreview?.attempted === true;
+  clearBuildPreview();
+  feedback(attempted
+    ? 'Only the local preview was cleared. The build may have been saved. Check the shared world before trying again.'
+    : 'Build preview cancelled; the shared world was not changed.', attempted);
+});
 async function removeSelectedShape() {
   if(!selectedId||selectedIds.size!==1)return;
   const id=selectedId,generation=worldConnectionGeneration,key=pendingRemovalKey(id,generation),movementVersion=localMovementVersion;
