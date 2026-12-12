@@ -817,7 +817,18 @@ test('UIA output drain stays bounded and cleanup reaps remain capped', async () 
   const normalDrainBudgetStart = uia.lastIndexOf("Write-UiaPhaseMarker 'ui-child-output-draining'");
   const normalRestart = uia.indexOf('$watch.Restart()', normalDrainBudgetStart);
   const normalBudget = uia.indexOf(drainDeadline, normalRestart);
-  assert.ok(uia.includes('$watch = [Diagnostics.Stopwatch]::StartNew()'), 'the process wait starts its bounded stopwatch');
+  const matcherBudgetStart = uia.indexOf('public Stopwatch StartMatcherResultBudget()');
+  const matcherBudgetEnd = uia.indexOf('public string SealMatcherResultReceipt()', matcherBudgetStart);
+  const matcherBudget = uia.slice(matcherBudgetStart, matcherBudgetEnd);
+  assert.ok(matcherBudgetStart >= 0 && matcherBudgetEnd > matcherBudgetStart, 'matcher-result budget helper is present');
+  assert.match(matcherBudget, /matcherResultBudgetWatch\s*=\s*Stopwatch\.StartNew\(\);/);
+  assert.match(matcherBudget, /return matcherResultBudgetWatch;/, 'the helper returns the stopwatch it started');
+  const processBudgetStart = uia.indexOf('$watch = $outputCapture.StartMatcherResultBudget()');
+  const processStart = uia.indexOf('$started = $process.Start()');
+  assert.ok(
+    processBudgetStart >= 0 && processStart > processBudgetStart,
+    'the same process-wait stopwatch is assigned before the child starts',
+  );
   assert.ok(
     processBudget >= 0 && processBudget < processWait &&
       processWait < cleanupReap && cleanupReap < timeoutRestart &&
