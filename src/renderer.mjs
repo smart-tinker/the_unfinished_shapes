@@ -9,8 +9,11 @@ let isFullscreen = false;
 let settings = { serverUrl: 'http://127.0.0.1:4317', token: '' };
 let selectedKind = 'block', selectedPreset = 'block', buildPreview = null, agentBuildPreview = null, selectedId = null, worldRevision = -1, connected = false, busy = false;
 let settingsGeneration = 0, ordinaryTurn = false;
+let worldConnectionGeneration=0, worldStateRequestSequence=0;
+const pendingRemovals=new Map();
+let activeWorldPoll=null;
 let agentControlState = null, agentControlRead = 0, agentControlLoading = false, agentControlBusy = false, goalMessageContextId = null;
-let pollRunning = false, moveRunning = false, playerPosition = { x: 0, y: 0, z: 0 }, playerVelocityY = 0, jumpRequested = false, meId = null, localMovementVersion = 0, latestStateRevision = -1;
+let moveRunning = false, playerPosition = { x: 0, y: 0, z: 0 }, playerVelocityY = 0, jumpRequested = false, meId = null, localMovementVersion = 0, latestStateRevision = -1;
 const MAX_SMOKE_RAF_FRAMES = 512;
 let movementFrameEpoch = 0, lastMovementSyncFrameEpoch = -1, lastMovementSyncAt = null;
 let smokeMovementFrameSequence = 0, smokeMoveRequestSequence = 0, latestSmokeMovementFrame = null;
@@ -780,6 +783,25 @@ function updateMovePreviewFromInspector() {
   draft.ghost.position.set(position.x, position.y, position.z);
   $('move-preview-status').textContent = 'Manual position preview. Apply changes to update the shared world.';
 }
+function pendingRemovalKey(id,generation=worldConnectionGeneration){return String(generation)+'\u0000'+String(id);}
+function updateRemoveButton(){
+  const selected=[...selectedIds].map(id=>objectData.get(id)).filter(Boolean);
+  $('remove').disabled=selected.length!==1||!canEditObject(selected[0])||pendingRemovals.has(pendingRemovalKey(selected[0].id));
+}
+function confirmPendingRemovals(state,generation,sequence){
+  if(generation!==worldConnectionGeneration||!Number.isSafeInteger(sequence)||!Number.isSafeInteger(state?.revision)||!Array.isArray(state.objects))return;
+  for(const [key,pending] of pendingRemovals){
+    if(pending.generation!==generation||sequence<=pending.afterReadSequence||state.revision<pending.beforeRevision||pending.status==='posting')continue;
+    pending.movementVersion=null;
+    const absent=!state.objects.some(object=>object.id===pending.id);
+    if(pending.status==='refused')pendingRemovals.delete(key);
+    else if(absent&&pending.status==='accepted'&&state.revision>=pending.revision){
+      pendingRemovals.delete(key);
+      feedback('Shape removed.');
+    }else if(absent&&pending.status==='unknown'&&state.revision>pending.beforeRevision)pendingRemovals.delete(key);
+  }
+  updateRemoveButton();
+}
 function selectObject(id, fromPoll = false, additive = false) {
   if (fromPoll) return applySelection([...selectedIds],null,true);
   if (additive && !id) return true;
@@ -842,7 +864,7 @@ function applySelection(ids, primary = null, fromPoll = false) {
   $('move-options').hidden = !selected.length;
   $('group-controls').hidden = selected.length < 2;
   $('edit-form').hidden = selected.length !== 1;
-  $('remove').disabled = selected.length !== 1 || readOnly > 0;
+  updateRemoveButton();
   if (selected.length === 1) {
     const object = selected[0];
     if (previousPrimary !== selectedId || !inspectorDirty || !object) fillInspector(object);
@@ -886,13 +908,67 @@ function renderWorld(state, movementVersion = localMovementVersion) {
   for (const [id, mesh] of otherPlayers) if (!live.has(id)) { scene.remove(mesh); disposeGroup(mesh); otherPlayers.delete(id); }
 }
 async function poll() {
-  if (pollRunning || !bridge) return;
+  if(!bridge)return null;
+  const generation=settingsGeneration,connectionGeneration=worldConnectionGeneration;
+  if(activeWorldPoll){
+    const active=activeWorldPoll;
+    const state=await active.promise;
+    if(generation!==settingsGeneration||connectionGeneration!==worldConnectionGeneration)return null;
+    return active.generation===generation&&active.connectionGeneration===connectionGeneration?state:poll();
+  }
   const reconciliationPreview=worldLightingPreview?.needsReconcile?worldLightingPreview:null;
-  pollRunning = true;
-  const generation = settingsGeneration, movementVersion = localMovementVersion;
-  try { const state = await request('/state'); if (generation !== settingsGeneration) return; if (state.error) throw new Error(state.message || state.error); if (scene) renderWorld(state, movementVersion); if(reconciliationPreview&&worldLightingPreview===reconciliationPreview&&worldState===state){worldLightingPreview=null;$('world-light-message').textContent='World state confirmed after the Apply outcome became unknown. Review current lighting before changing connections.';updateLightingControls(true);} $('connection').textContent = '● World connected'; $('connection').classList.remove('offline'); }
-  catch (error) { if (generation !== settingsGeneration) return; $('connection').textContent = '○ World offline'; $('connection').classList.add('offline'); feedback(error.message, true); }
-  finally { pollRunning = false; }
+  let movementVersion=localMovementVersion;
+  for(const pending of pendingRemovals.values()){
+    if(pending.generation===connectionGeneration&&Number.isSafeInteger(pending.movementVersion))movementVersion=Math.min(movementVersion,pending.movementVersion);
+  }
+  const active={generation,connectionGeneration,movementVersion,sequence:++worldStateRequestSequence,promise:null};
+  let resolveActive;
+  active.promise=new Promise(resolve=>{resolveActive=resolve;});
+  activeWorldPoll=active;
+  const finish=async()=>{
+    let result=null;
+    try{
+      const state=await request('/state');
+      if(generation!==settingsGeneration||connectionGeneration!==worldConnectionGeneration)return;
+      if(state?.error)throw new Error(state.message||state.error);
+      if(scene&&state.revision>=latestStateRevision){
+        renderWorld(state,active.movementVersion);
+        confirmPendingRemovals(state,connectionGeneration,active.sequence);
+      }
+      if(reconciliationPreview&&worldLightingPreview===reconciliationPreview&&worldState===state){
+        worldLightingPreview=null;
+        $('world-light-message').textContent='World state confirmed after the Apply outcome became unknown. Review current lighting before changing connections.';
+        updateLightingControls(true);
+      }
+      $('connection').textContent='● World connected';$('connection').classList.remove('offline');
+      result=state;
+    }catch(error){
+      if(generation===settingsGeneration&&connectionGeneration===worldConnectionGeneration){
+        $('connection').textContent='○ World offline';$('connection').classList.add('offline');feedback(error.message,true);
+      }
+    }finally{
+      if(activeWorldPoll===active)activeWorldPoll=null;
+      resolveActive(result);
+    }
+  };
+  void finish();
+  return await active.promise;
+}
+async function pollAfterRemoval(afterSequence,generation) {
+  while(generation===worldConnectionGeneration){
+    const active=activeWorldPoll;
+    if(active){
+      const state=await active.promise;
+      if(generation!==worldConnectionGeneration)return null;
+      if(active.sequence>afterSequence&&active.generation===settingsGeneration&&active.connectionGeneration===generation)return state;
+      continue;
+    }
+    const before=worldStateRequestSequence;
+    const state=await poll();
+    if(generation!==worldConnectionGeneration)return null;
+    if(worldStateRequestSequence>afterSequence||worldStateRequestSequence===before)return state;
+  }
+  return null;
 }
 const positionKeyCoordinate = value => value === PLAYER_BOUNDARY ? 'edge+' : value === -PLAYER_BOUNDARY ? 'edge-' : value.toFixed(2);
 function positionKey(position) { return `${positionKeyCoordinate(position.x)},${position.y.toFixed(8)},${positionKeyCoordinate(position.z)}`; }
@@ -1055,7 +1131,42 @@ for (const button of document.querySelectorAll('[data-kind]')) button.addEventLi
 $('build-form').addEventListener('submit', event => { event.preventDefault(); previewSelectedBuild(); });
 $('build-apply').addEventListener('click', applyBuildPreview);
 $('build-cancel').addEventListener('click', () => { if (!editing) { clearBuildPreview(); feedback('Build preview cancelled; the shared world was not changed.'); } });
-$('remove').addEventListener('click', async () => { if (!selectedId) return; const id = selectedId; $('remove').disabled = true; try { await command({ type: 'remove', id }); feedback('Shape removed.'); } catch (error) { feedback(error.message, true); } finally { $('remove').disabled = !selectedId; } });
+async function removeSelectedShape() {
+  if(!selectedId||selectedIds.size!==1)return;
+  const id=selectedId,generation=worldConnectionGeneration,key=pendingRemovalKey(id,generation),movementVersion=localMovementVersion;
+  if(pendingRemovals.has(key))return;
+  const beforeRevision=Number.isSafeInteger(worldState?.revision)?worldState.revision:latestStateRevision;
+  const pending={id,generation,beforeRevision,afterReadSequence:worldStateRequestSequence,status:'posting',revision:null,movementVersion};
+  pendingRemovals.set(key,pending);updateRemoveButton();
+  try{
+    const result=await request('/command','POST',{type:'remove',id});
+    if(generation!==worldConnectionGeneration)return;
+    if(result?.commandRefused===true&&typeof result.error==='string'){
+      pending.status='refused';pending.afterReadSequence=worldStateRequestSequence;
+      feedback(typeof result.message==='string'&&result.message?result.message:result.error,true);
+      return;
+    }
+    if(result?.error)throw new Error('unconfirmed');
+    if(!Number.isSafeInteger(result?.revision)||result.revision<0){
+      pending.status='unknown';pending.afterReadSequence=worldStateRequestSequence;
+      feedback('The remove outcome is unknown. No retry was sent; wait for a fresh world state before trying again.',true);
+      return;
+    }
+    pending.status='accepted';pending.revision=result.revision;pending.afterReadSequence=worldStateRequestSequence;
+    await pollAfterRemoval(pending.afterReadSequence,generation);
+    if(generation!==worldConnectionGeneration)return;
+    if(pendingRemovals.has(key))feedback('The server accepted removal, but the displayed world has not confirmed it. No retry was sent.');
+  }catch{
+    if(generation!==worldConnectionGeneration)return;
+    if(pending.status==='posting'){pending.status='unknown';pending.afterReadSequence=worldStateRequestSequence;}
+    feedback(pending.status==='accepted'
+      ?'The server accepted removal, but the displayed world has not confirmed it. No retry was sent.'
+      :'The remove outcome is unknown. No retry was sent; wait for a fresh world state before trying again.',pending.status!=='accepted');
+  }finally{
+    if(generation===worldConnectionGeneration)updateRemoveButton();
+  }
+}
+$('remove').addEventListener('click',removeSelectedShape);
 $('move-grid-step').disabled = !$('move-snap-enabled').checked;
 $('move-snap-enabled').addEventListener('change', () => { $('move-grid-step').disabled = !$('move-snap-enabled').checked; refreshMovePreview(); });
 $('move-grid-step').addEventListener('input', refreshMovePreview);
@@ -1221,6 +1332,7 @@ async function saveSettings({ reconnecting = false } = {}) {
   const next = readSettings();
   const changed = ['workspacePath', 'codexPath', 'serverUrl', 'token'].some(key => next[key] !== settings[key]);
   const worldSettingsChanged = ['workspacePath', 'serverUrl', 'token'].some(key => next[key] !== settings[key]);
+  const worldConnectionChanged = ['serverUrl', 'token'].some(key => next[key] !== settings[key]);
   if(changed&&worldLightingPreview?.attempted)throw new Error('A shared lighting Apply is unresolved; resolve it before changing connection settings.');
   if (changed && !connected && settings.threadId && worldSettingsChanged) {
     throw new Error('Reconnect Codex before changing world or workspace settings; the saved conversation is preserved.');
@@ -1255,7 +1367,7 @@ async function saveSettings({ reconnecting = false } = {}) {
     await bridge.disconnectCodex(); connected = false; busy = false; updateChatControls();
     setAgentStatus('Settings changed · reconnect Codex');
   }
-  settings = next; settingsGeneration++;$('lighting-quality').value=settings.lightingQuality||'full';updateWorldLighting(worldState);
+  settings = next; settingsGeneration++;if(worldConnectionChanged){worldConnectionGeneration++;pendingRemovals.clear();}$('lighting-quality').value=settings.lightingQuality||'full';updateWorldLighting(worldState);
   const { token, ...persisted } = settings; await bridge.saveSettings(persisted);
   worldRevision = -1; objectSnapshot = ''; worldState = { lighting:{version:0,ambientIntensity:2.6,sunIntensity:3.1}, objects: [] };worldLightingPreview=null;lightingInputVersion=-1;lampLights.clear(); meId = null; playerPosition = { x: 0, y: 0, z: 0 }; playerVelocityY = 0; jumpRequested = false; lastPosition = ''; latestStateRevision = -1; localMovementVersion++; moveStarts.clear();
   if (scene) { selectObject(null); objectData.clear(); for (const mesh of meshes.values()) { sceneRoot.remove(mesh); disposeGroup(mesh); } meshes.clear(); beaconLabels.clear();lampLights.clear(); for (const mesh of otherPlayers.values()) { scene.remove(mesh); disposeGroup(mesh); } otherPlayers.clear(); }
