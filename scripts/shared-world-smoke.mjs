@@ -91,12 +91,26 @@ async function jumpTraceState(id) {
   return { at: Date.now(), revision: Number.isSafeInteger(snapshot.revision) ? snapshot.revision : null, position,
     velocityY: traceNumber(player?.velocityY), valid: Number.isSafeInteger(snapshot.revision) && Object.values(position).every(Number.isFinite) };
 }
-async function installJumpTrace(client) {
-  const trace = { observations: [], stateErrors: 0, droppedObservations: 0 };
-  await client.page.evaluate(() => {
-    const trace = { active: true, captureRafFrames: true, startedAt: Date.now(), rafFrames: [], droppedRafFrames: 0, events: [], droppedEvents: 0, droppedBeforeGate: 0, droppedAfterGate: 0, gateAt: null,
+async function waitForJumpGate(attemptId) {
+  const attempt = window.__TUS_SMOKE_JUMP_TRACE_STATE;
+  if (!attempt || attempt.gateAccepting !== true || attempt.attemptId !== attemptId ||
+      typeof attempt.jumpGatePromise?.then !== 'function') return false;
+  const gate = await attempt.jumpGatePromise;
+  return gate !== null && typeof gate === 'object' && window.__TUS_SMOKE_JUMP_TRACE_STATE === attempt &&
+    attempt.gateAccepting === true && attempt.attemptId === attemptId && attempt.gateLatch === gate &&
+    gate.attemptId === attemptId && gate.hud === attempt.hudGate && gate.server === attempt.serverGate &&
+    gate.hud?.attemptId === attemptId && gate.server?.attemptId === attemptId;
+}
+async function installJumpTrace(client, baselineRevision) {
+  const trace = { observations: [], stateErrors: 0, droppedObservations: 0, attemptId: randomBytes(12).toString('hex') };
+  const attemptId = trace.attemptId;
+  await client.page.evaluate(({ attemptId, baselineRevision }) => {
+    let resolveJumpGate;
+    const trace = { attemptId, baselineRevision, gateAccepting: true, active: true, captureRafFrames: true, startedAt: Date.now(), rafFrames: [], droppedRafFrames: 0, events: [], droppedEvents: 0, droppedBeforeGate: 0, droppedAfterGate: 0, gateAt: null,
       spaceKeydown: false, jumpRequested: null, firstMoveJump: null, firstMoveSkip: null,
-      firstMoveResult: null, jumpPostResponse: null, hudGate: null };
+      firstMoveResult: null, jumpPostResponse: null, hudGate: null, serverGate: null, gateLatch: null, moveRequestIds: new Set() };
+    trace.jumpGatePromise = new Promise(resolve => { resolveJumpGate = resolve; });
+    trace.resolveJumpGate = resolveJumpGate;
     const skips = new Set(['move-running', 'stationary', 'no-player', 'no-bridge']), results = new Set(['accepted', 'stale', 'rejected', 'request-failed']);
     const hud = () => {
       const match = /^X (-?\d+(?:\.\d+)?) · Y (-?\d+(?:\.\d+)?) · Z (-?\d+(?:\.\d+)?)$/.exec(document.querySelector('#coordinates')?.textContent || '');
@@ -104,16 +118,39 @@ async function installJumpTrace(client) {
       return { x: match ? Number(match[1]) : null, y: match ? Number(match[2]) : null, z: match ? Number(match[3]) : null,
         uiRevision: revision && Number.isSafeInteger(Number(revision[1])) ? Number(revision[1]) : null };
     };
-    const observeHudGate = () => {
-      if (trace.hudGate !== null) return;
-      const value = hud();
-      if (Number.isFinite(value.x) && value.x >= 15 && value.x < 17 && Number.isFinite(value.y) && value.y > 0) {
-        const at = Date.now();
-        trace.gateAt = at;
-        trace.hudGate = { at, ...value };
-        trace.hudObserver.disconnect();
-      }
-    };
+    const observeHudGate = () => recordHudGate(hud());
+    function resolveJumpGateIfReady() {
+      if (!trace.gateAccepting || trace.gateLatch !== null || !trace.hudGate || !trace.serverGate) return;
+      const gate = { attemptId, at: Date.now(), hud: trace.hudGate, server: trace.serverGate };
+      trace.gateAt = gate.at;
+      trace.gateLatch = gate;
+      trace.resolveJumpGate(gate);
+    }
+    function recordHudGate(value) {
+      if (!trace.gateAccepting || trace.hudGate !== null || !Number.isFinite(value?.x) ||
+          value.x < 15 || value.x >= 17 || !Number.isFinite(value.y) || value.y <= 0) return false;
+      trace.hudGate = { attemptId, at: Date.now(), ...value };
+      trace.hudObserver?.disconnect();
+      resolveJumpGateIfReady();
+      return true;
+    }
+    function recordServerGate(response, outcome, clientApplied) {
+      const position = response?.position ?? response?.serverPosition;
+      const revision = Number.isSafeInteger(response?.revision) ? response.revision :
+        Number.isSafeInteger(response?.serverRevision) ? response.serverRevision : null;
+      if (!trace.gateAccepting || trace.serverGate !== null ||
+          !Number.isSafeInteger(response?.requestId) || !trace.moveRequestIds.has(response.requestId) ||
+          outcome !== 'accepted' || clientApplied !== true ||
+          !Number.isSafeInteger(trace.baselineRevision) || !Number.isSafeInteger(revision) || revision <= trace.baselineRevision ||
+          !Number.isSafeInteger(response.requestMovementVersion) ||
+          response.responseMovementVersion !== response.requestMovementVersion ||
+          !['x', 'y', 'z'].every(axis => Number.isFinite(position?.[axis])) ||
+          position.x < 15 || position.x >= 17 || position.y <= 0) return false;
+      trace.serverGate = { attemptId, at: Date.now(), requestId: response.requestId, revision,
+        position: { x: position.x, y: position.y, z: position.z } };
+      resolveJumpGateIfReady();
+      return true;
+    }
     const coordinates = document.querySelector('#coordinates');
     if (coordinates) {
       trace.hudObserver = new MutationObserver(observeHudGate);
@@ -139,9 +176,11 @@ async function installJumpTrace(client) {
         const jump = value === true;
         if (trace.spaceKeydown && trace.firstMoveJump === null) trace.firstMoveJump = jump;
         const target = details?.position;
+        const requestId = Number.isSafeInteger(details?.requestId) ? details.requestId : null;
+        if (trace.spaceKeydown && requestId !== null) trace.moveRequestIds.add(requestId);
         record('move.request', {
           jump,
-          requestId: Number.isSafeInteger(details?.requestId) ? details.requestId : null,
+          requestId,
           requestFrameId: Number.isSafeInteger(details?.movementFrame?.frameId) ? details.movementFrame.frameId : null,
           targetPosition: {
             x: Number.isFinite(target?.x) ? target.x : null,
@@ -177,6 +216,7 @@ async function installJumpTrace(client) {
           responseMovementVersion: Number.isSafeInteger(response.responseMovementVersion) ? response.responseMovementVersion : null,
           outcome, serverPosition, serverRevision, clientApplied, hud: hud(),
         });
+        recordServerGate(response, outcome, clientApplied);
       }
       if (name === 'move.jump-response') {
         const position = value?.serverPosition, response = {
@@ -200,8 +240,8 @@ async function installJumpTrace(client) {
     }, true);
     window.addEventListener('keyup', event => { const key = code(event); if (key) record('key', { code: key, edge: 'up', repeat: event.repeat === true }); }, true);
     return true;
-  });
-  return trace;
+  }, { attemptId, baselineRevision });
+  return { trace, attemptId };
 }
 async function startJumpTraceWindow(client, trace) {
   trace.startedAt = Date.now(); trace.stopped = false;
@@ -231,7 +271,11 @@ async function stopJumpTraceWindow(client, trace, gateAt) {
     if (current) {
       current.gateAt = gateAt;
       current.captureRafFrames = false;
+      current.gateAccepting = false;
       current.hudObserver?.disconnect();
+      current.resolveJumpGate?.(null);
+      current.resolveJumpGate = null;
+      current.jumpGatePromise = null;
     }
   }, gateAt).catch(() => {});
 }
@@ -305,6 +349,16 @@ async function reportJumpTrace(client, trace, gateResult, gateAt, initialSnapsho
   console.log('TUS_JUMP_TRACE ' + JSON.stringify({
     summary,
     window: { result: gateResult, durationMs, fullWindow, qualifyingRevision,
+      gateTiming: {
+        signalStatus: Number.isSafeInteger(trace.jumpGateObservedAt) ? 'observed' : 'UNKNOWN',
+        pageToNodeMs: Number.isSafeInteger(raw.gateAt) && Number.isSafeInteger(trace.jumpGateObservedAt)
+          ? trace.jumpGateObservedAt - raw.gateAt : null,
+        nodeToKeyupMs: Number.isSafeInteger(trace.jumpGateObservedAt) && Number.isSafeInteger(trace.keyupStartedAt)
+          ? trace.keyupStartedAt - trace.jumpGateObservedAt : null,
+        keyupCallAtMs: Number.isSafeInteger(trace.keyupStartedAt) ? trace.keyupStartedAt - startAt : null,
+        keyupDurationMs: Number.isSafeInteger(trace.keyupStartedAt) && Number.isSafeInteger(trace.keyupCompletedAt)
+          ? trace.keyupCompletedAt - trace.keyupStartedAt : null,
+      },
       hudRevisionStatus, hudGateStatus: gateResult === 'airborne' ? (hudGateStateLinked ? 'linked' : 'UNKNOWN') : 'not_observed',
       hudGate: raw.hudGate && Number.isSafeInteger(raw.hudGate.at) ? { atMs: raw.hudGate.at - startAt, x: raw.hudGate.x, y: raw.hudGate.y, z: raw.hudGate.z, uiRevision: raw.hudGate.uiRevision } : null,
       sameRevisionSamples, linkedHudSamples, sampleCount: observations.length, samplesComplete, movementResponsesComplete, movementStateResponsesComplete, jumpResponsesComplete, serverCoverageComplete,
@@ -540,26 +594,28 @@ await withSmokeCleanup(async () => {
     return Number(xPart?.slice(2)) === Number(expected.x.toFixed(1)) && Number(yPart?.slice(2)) === 0;
   }, jumpStart.players.find(player => player.id === 'alice').position, { polling: 'raf', timeout: 10000 });
   await focus(alice);
-  const jumpTrace = await installJumpTrace(alice);
+  const { trace: jumpTrace, attemptId } = await installJumpTrace(alice, jumpStart.revision);
   await alice.page.keyboard.up('d');
   await alice.page.keyboard.down('d');
   await alice.page.keyboard.down('Space');
   await startJumpTraceWindow(alice, jumpTrace);
   let gateAt, gateResult = 'timeout', keyupFailed = false;
   try {
-    await alice.page.waitForFunction(() => Boolean(window.__TUS_SMOKE_JUMP_TRACE_STATE?.hudGate),
-      undefined, { polling: 'raf', timeout: 5000 });
+    await alice.page.waitForFunction(waitForJumpGate, attemptId, { polling: 'raf', timeout: 5000 });
+    jumpTrace.jumpGateObservedAt = Date.now();
     gateResult = 'airborne';
   } catch {
     gateResult = 'timeout';
   } finally {
+    jumpTrace.keyupStartedAt = Date.now();
     const keyupResults = await Promise.allSettled([
       alice.page.keyboard.up('Space'),
       alice.page.keyboard.up('d'),
     ]);
+    jumpTrace.keyupCompletedAt = Date.now();
     keyupFailed = keyupResults.some(result => result.status === 'rejected');
     gateAt = await alice.page.evaluate(() => {
-      const at = window.__TUS_SMOKE_JUMP_TRACE_STATE?.hudGate?.at;
+      const at = window.__TUS_SMOKE_JUMP_TRACE_STATE?.gateAt;
       return Number.isSafeInteger(at) ? at : Date.now();
     }).catch(() => Date.now());
     await stopJumpTraceWindow(alice, jumpTrace, gateAt);
