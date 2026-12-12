@@ -969,8 +969,8 @@ test('second modified-body Keep Open reports only the safe attempt outcome', asy
   outcomes.push(['untrusted-token', await safeKeepOpenOutcome(failed(sentinel))]);
   outcomes.push(['raw-error', await safeKeepOpenOutcome(() => { throw new Error(sentinel); })]);
   assert.deepEqual(outcomes, [
-    ['detail', 'prompt-expected-body-mismatch'],
-    ['message', 'prompt-expected-body-mismatch'],
+    ['detail', 'expected-body-mismatch'],
+    ['message', 'expected-body-mismatch'],
     ['reader-timeout', 'prompt-reader-timeout-phase-fromhandle-start'],
     ['command-timeout', 'timeout'],
     ['timeout-suffix', 'timeout'],
