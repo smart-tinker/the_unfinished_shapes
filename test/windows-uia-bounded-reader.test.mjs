@@ -261,6 +261,7 @@ test('UIA phase matcher rejects unapproved child phases', () => {
   assert.ok(patternEnd > patternStart, 'the production matcher closes after its pattern');
   const matcher = new RegExp(source.slice(patternStart, patternEnd));
   assert.match('TUS_UIA_CHILD: phase-child-start', matcher);
+  assert.match('TUS_UIA_CHILD: phase-scan-complete', matcher);
   for (const phase of ['child-name-start', 'child-name-done', 'next-sibling-start', 'next-sibling-done']) {
     assert.match('TUS_UIA_CHILD: phase-' + phase, matcher, 'unindexed legacy phase remains accepted');
     assert.match('TUS_UIA_CHILD: phase-' + phase + '-0', matcher, 'ordinal zero is accepted');
