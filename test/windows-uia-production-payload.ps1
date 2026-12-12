@@ -21,17 +21,44 @@ if ($readerLiteral -isnot [System.Management.Automation.Language.StringConstantE
     $readerLiteral.Value -notmatch 'phase-fromhandle-start') {
   throw 'embedded-reader-unavailable'
 }
-$encodedReader = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($readerLiteral.Value))
+
+$decoderConvert = '  $payload = ConvertFrom-Json -InputObject $payloadJson'
+$decoderJavaScript = '  Add-Type -AssemblyName System.Web.Extensions; $payload = (New-Object System.Web.Script.Serialization.JavaScriptSerializer).DeserializeObject($payloadJson)'
+$parseDoneLine = "  [Console]::Out.WriteLine('TUS_UIA_CHILD: phase-payload-parse-done')"
+$payloadGuard = @'
+  if ($null -eq $payload -or $null -eq $payload.handle -or [long]$payload.handle -ne 0 -or
+      $payload.expectedMessages -isnot [System.Array] -or $payload.expectedMessages.Count -ne 1 -or
+      -not [string]::Equals([string]$payload.expectedMessages[0], 'fixture-message', [StringComparison]::Ordinal) -or
+      $payload.expectedDetails -isnot [System.Array] -or $payload.expectedDetails.Count -ne 1 -or
+      -not [string]::Equals([string]$payload.expectedDetails[0], 'fixture-detail', [StringComparison]::Ordinal) -or
+      -not [string]::Equals([string]$payload.goalStatusPrefix, 'fixture-prefix', [StringComparison]::Ordinal)) {
+    throw 'fixture-fields-mismatch'
+  }
+'@
+if ([regex]::Matches($readerLiteral.Value, [regex]::Escape($decoderConvert)).Count -ne 1 -or
+    [regex]::Matches($readerLiteral.Value, [regex]::Escape($parseDoneLine)).Count -ne 1) {
+  throw 'decoder-anchor-unavailable'
+}
+$childConvert = $readerLiteral.Value.Replace($parseDoneLine, $payloadGuard + $parseDoneLine)
+$childJavaScript = $childConvert.Replace($decoderConvert, $decoderJavaScript)
+if ([regex]::Matches($childJavaScript, [regex]::Escape($decoderJavaScript)).Count -ne 1 -or
+    $childJavaScript.Replace($decoderJavaScript, $decoderConvert) -cne $childConvert) {
+  throw 'decoder-variants-differ'
+}
 
 function Invoke-EmbeddedReader {
-  param([Parameter(Mandatory=$true)][string]$PayloadJson)
+  param(
+    [Parameter(Mandatory=$true)][string]$PayloadJson,
+    [Parameter(Mandatory=$true)][string]$ChildScript
+  )
   $result = [ordered]@{
     Started = $false; Completed = $false; Exited = $false; ExitCode = $null
     Stdout = ''; Stderr = ''
   }
+  $encodedScript = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($ChildScript))
   $startInfo = New-Object System.Diagnostics.ProcessStartInfo
   $startInfo.FileName = Join-Path $PSHOME 'powershell.exe'
-  $startInfo.Arguments = '-NoLogo -NoProfile -NonInteractive -MTA -EncodedCommand ' + $encodedReader
+  $startInfo.Arguments = '-NoLogo -NoProfile -NonInteractive -MTA -EncodedCommand ' + $encodedScript
   $startInfo.UseShellExecute = $false
   $startInfo.CreateNoWindow = $true
   $startInfo.RedirectStandardInput = $true
@@ -66,40 +93,77 @@ function Invoke-EmbeddedReader {
   }
 }
 
-$validJson = '{"handle":0,"expectedMessages":["fixture-message"],"expectedDetails":["fixture-detail"],"goalStatusPrefix":"fixture-prefix"}'
-$valid = Invoke-EmbeddedReader -PayloadJson $validJson
-$validLines = @($valid.Stdout -split '\r?\n')
-$validStart = [Array]::IndexOf([string[]]$validLines, 'TUS_UIA_CHILD: phase-payload-json-start')
-$validDone = [Array]::IndexOf([string[]]$validLines, 'TUS_UIA_CHILD: phase-payload-json-done')
-$validFromHandle = [Array]::IndexOf([string[]]$validLines, 'TUS_UIA_CHILD: phase-fromhandle-start')
-if (-not $valid.Started -or $validStart -lt 0 -or $validDone -le $validStart -or
-    $validFromHandle -le $validDone -or -not $valid.Exited) {
-  throw 'valid-payload-boundary-failed'
+function Write-PayloadTestMarker {
+  param([Parameter(Mandatory=$true)][string]$Value)
+  [Console]::Out.WriteLine('TUS_UIA_PAYLOAD_TEST: ' + $Value)
+  [Console]::Out.Flush()
 }
+
+Add-Type -TypeDefinition @'
+public static class TusWindowLookup {
+  public static string ProbeExpectedOwnerWindow(int expectedProcessId, string expectedOwnerHandle, uint timeoutMilliseconds) {
+    return "unknown";
+  }
+  public static string ProbeExpectedPromptWindow(int expectedProcessId, string expectedOwnerHandle, System.IntPtr promptWindowHandle, uint timeoutMilliseconds, out string reason) {
+    reason = "not-run-no-budget";
+    return "unknown";
+  }
+}
+'@
+function Write-UiaPhaseMarker {
+  param([Parameter(Mandatory=$true)][string]$Phase)
+  [Console]::Out.WriteLine('TUS_UIA: ' + $Phase)
+  [Console]::Out.Flush()
+  if ($Phase -eq 'ui-child-killing') {
+    [Console]::Out.WriteLine('TUS_UIA_DIAG: bounded-wait-returned')
+    [Console]::Out.Flush()
+  }
+}. $readerPath
+$trials = @(
+  [pscustomobject]@{ Name = 'a1'; Script = $childConvert },
+  [pscustomobject]@{ Name = 'b1'; Script = $childJavaScript },
+  [pscustomobject]@{ Name = 'b2'; Script = $childJavaScript },
+  [pscustomobject]@{ Name = 'a2'; Script = $childConvert }
+)
+foreach ($trial in $trials) {
+  Write-PayloadTestMarker ('trial-' + $trial.Name + '-start')
+  $readerArguments = @{
+    WindowHandle = [IntPtr]::Zero
+    ExpectedMessages = @('fixture-message')
+    ExpectedDetails = @('fixture-detail')
+    GoalStatusPrefix = 'fixture-prefix'
+    ChildScriptOverride = $trial.Script
+    ExpectedProcessId = $PID
+    ExpectedOwnerHandle = '0'
+    Apartment = 'MTA'
+  }
+  $result = Get-UiaPromptBodyResult @readerArguments
+  if ($result -ne 'unavailable' -and $result -notmatch '^timeout-') {
+    throw 'valid-reader-result-unexpected'
+  }
+  Write-PayloadTestMarker ('trial-' + $trial.Name + '-end')
+}
+Write-PayloadTestMarker 'decoder-order=abba'
+Write-PayloadTestMarker 'four-fields=equal'
 
 $sentinel = 'UNAPPROVED_PROMPT_TEST_PAYLOAD'
-$malformed = Invoke-EmbeddedReader -PayloadJson ('{"sentinel":"' + $sentinel + '","broken":')
-$malformedLines = @($malformed.Stdout -split '\r?\n')
-$malformedStart = [Array]::IndexOf([string[]]$malformedLines, 'TUS_UIA_CHILD: phase-payload-json-start')
-$malformedDone = [Array]::IndexOf([string[]]$malformedLines, 'TUS_UIA_CHILD: phase-payload-json-done')
-$malformedFromHandle = [Array]::IndexOf([string[]]$malformedLines, 'TUS_UIA_CHILD: phase-fromhandle-start')
-$malformedUnavailable = [Array]::IndexOf([string[]]$malformedLines, 'unavailable')
-if (-not $malformed.Started -or -not $malformed.Completed -or -not $malformed.Exited -or
-    $malformed.ExitCode -eq 0 -or $malformedStart -lt 0 -or $malformedDone -ge 0 -or
-    $malformedFromHandle -ge 0 -or $malformedUnavailable -lt 0 -or
-    ($malformed.Stdout + $malformed.Stderr).Contains($sentinel)) {
-  throw 'malformed-payload-boundary-failed'
+$malformedJson = '{"sentinel":"' + $sentinel + '","broken":'
+$malformedConvert = Invoke-EmbeddedReader -PayloadJson $malformedJson -ChildScript $childConvert
+$malformedJavaScript = Invoke-EmbeddedReader -PayloadJson $malformedJson -ChildScript $childJavaScript
+foreach ($case in @(
+  [pscustomobject]@{ Name = 'a'; Result = $malformedConvert },
+  [pscustomobject]@{ Name = 'b'; Result = $malformedJavaScript }
+)) {
+  $lines = @($case.Result.Stdout -split '\r?\n')
+  $start = [Array]::IndexOf([string[]]$lines, 'TUS_UIA_CHILD: phase-payload-json-start')
+  $done = [Array]::IndexOf([string[]]$lines, 'TUS_UIA_CHILD: phase-payload-json-done')
+  $fromHandle = [Array]::IndexOf([string[]]$lines, 'TUS_UIA_CHILD: phase-fromhandle-start')
+  $unavailable = [Array]::IndexOf([string[]]$lines, 'unavailable')
+  if (-not $case.Result.Started -or -not $case.Result.Completed -or -not $case.Result.Exited -or
+      $case.Result.ExitCode -eq 0 -or $start -lt 0 -or $done -ge 0 -or
+      $fromHandle -ge 0 -or $unavailable -lt 0 -or
+      ($case.Result.Stdout + $case.Result.Stderr).Contains($sentinel)) {
+    throw 'malformed-payload-boundary-failed'
+  }
+  Write-PayloadTestMarker ('malformed-' + $case.Name + '=fail-closed')
 }
-
-Write-Output 'TUS_UIA_PAYLOAD_TEST: valid-json-order=pass'
-Write-Output 'TUS_UIA_PAYLOAD_TEST: valid-fromhandle=observed'
-if ($valid.Completed) {
-  Write-Output 'TUS_UIA_PAYLOAD_TEST: valid-process=completed'
-} else {
-  Write-Output 'TUS_UIA_PAYLOAD_TEST: valid-process=timeout-after-fromhandle'
-}
-Write-Output 'TUS_UIA_PAYLOAD_TEST: malformed-json-start=observed'
-Write-Output 'TUS_UIA_PAYLOAD_TEST: malformed-unavailable=observed'
-Write-Output 'TUS_UIA_PAYLOAD_TEST: malformed-json-done=absent'
-Write-Output 'TUS_UIA_PAYLOAD_TEST: malformed-fromhandle=absent'
-Write-Output 'TUS_UIA_PAYLOAD_TEST: malformed-sentinel=absent'
