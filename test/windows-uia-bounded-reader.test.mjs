@@ -8,6 +8,7 @@ import { safeUiTimingLine } from '../scripts/quit-prompt-acceptance.mjs';
 
 const run = promisify(execFile);
 const readerTest = fileURLToPath(new URL('./windows-uia-bounded-reader.ps1', import.meta.url));
+const productionPayloadReaderTest = fileURLToPath(new URL('./windows-uia-production-payload.ps1', import.meta.url));
 
 function filterAllowlistedOutput(output, allowedLines) {
   return output.split(/\r?\n/).filter((line) => allowedLines.has(line)).join('\n');
@@ -83,6 +84,15 @@ const safeDiagnosticMarkers = new Set([
   'TUS_UIA_PROBE_TEST: blocked-prompt-entered',
   'TUS_UIA_PROBE_TEST: stale-zero-unknown',
   'TUS_UIA_PROBE_TEST: recovered-prompt',
+  'TUS_UIA_PAYLOAD_TEST: valid-json-order=pass',
+  'TUS_UIA_PAYLOAD_TEST: valid-fromhandle=observed',
+  'TUS_UIA_PAYLOAD_TEST: valid-process=completed',
+  'TUS_UIA_PAYLOAD_TEST: valid-process=timeout-after-fromhandle',
+  'TUS_UIA_PAYLOAD_TEST: malformed-json-start=observed',
+  'TUS_UIA_PAYLOAD_TEST: malformed-unavailable=observed',
+  'TUS_UIA_PAYLOAD_TEST: malformed-json-done=absent',
+  'TUS_UIA_PAYLOAD_TEST: malformed-fromhandle=absent',
+  'TUS_UIA_PAYLOAD_TEST: malformed-sentinel=absent',
 ]);
 
 function safeDiagnosticOutput(output) {
@@ -215,6 +225,41 @@ test('bounded UIA child preserves only a complete safe phase after kill and reap
     'the production reader emits both safe payload timing components');
   assert.equal(/UNAPPROVED_PROMPT_TEST_PAYLOAD|phase-unapproved-test-output|phase-payload-read-start-partial/.test(stdout + stderr), false,
     'arbitrary and unterminated child output is never surfaced');
+});
+
+test('embedded production UIA child separates JSON parsing from FromHandle', { skip: process.platform !== 'win32' }, async () => {
+  let stdout = '';
+  let stderr = '';
+  let processFailed = false;
+  try {
+    ({ stdout, stderr } = await run('powershell.exe', [
+      '-NoLogo', '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass',
+      '-File', productionPayloadReaderTest,
+    ], { timeout: 30000, windowsHide: true }));
+  } catch (error) {
+    processFailed = true;
+    stdout = String(error?.stdout ?? '');
+    stderr = String(error?.stderr ?? '');
+  }
+  const safeOutput = safeDiagnosticOutput(stdout);
+  console.log(safeOutput || 'TUS_UIA_PAYLOAD_TEST: no-safe-markers');
+
+  assert.equal(processFailed, false, 'the bounded production-payload fixture exits successfully');
+  const markers = new Set(safeOutput.split(/\r?\n/));
+  for (const marker of [
+    'TUS_UIA_PAYLOAD_TEST: valid-json-order=pass',
+    'TUS_UIA_PAYLOAD_TEST: valid-fromhandle=observed',
+    'TUS_UIA_PAYLOAD_TEST: malformed-json-start=observed',
+    'TUS_UIA_PAYLOAD_TEST: malformed-unavailable=observed',
+    'TUS_UIA_PAYLOAD_TEST: malformed-json-done=absent',
+    'TUS_UIA_PAYLOAD_TEST: malformed-fromhandle=absent',
+    'TUS_UIA_PAYLOAD_TEST: malformed-sentinel=absent',
+  ]) assert.ok(markers.has(marker), marker + ' is observed');
+  assert.ok(markers.has('TUS_UIA_PAYLOAD_TEST: valid-process=completed') ||
+    markers.has('TUS_UIA_PAYLOAD_TEST: valid-process=timeout-after-fromhandle'),
+  'valid input reaches FromHandle and remains bounded');
+  assert.doesNotMatch(stdout + stderr, /UNAPPROVED_PROMPT_TEST_PAYLOAD/,
+    'malformed payload text is never returned');
 });
 
 test('the captured prompt HWND probe observes blocked and recovered windows without changing UIA outcome', { skip: process.platform !== 'win32' }, async () => {
