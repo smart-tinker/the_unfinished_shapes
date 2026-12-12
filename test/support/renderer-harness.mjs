@@ -48,6 +48,7 @@ export function rendererHarness() {
     boxSelectMode: false, boxCandidate: null, movePreview: null, dragCandidate: null,
     worldLightingPreview: null, lampLights: new Map(), previewLampLights: new Map(), updateWorldLighting: () => {}, updateLightingControls: () => {},
     agentBuildPreview: null, clearAgentBuildPreview: () => {}, updateAgentBuildPreviewControls: () => {}, poll: async () => {},
+    pollPromise: null, pendingWorldCommand: null, renderedWorld: { generation: -1, revision: -1 },
     window,
     document: { createElement: () => element(`generated-${++sequence}`), activeElement: null, querySelector: () => null }, $: element,
   });

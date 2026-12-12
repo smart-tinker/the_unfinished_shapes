@@ -58,9 +58,8 @@ test('poll keeps valid selected IDs and drops IDs deleted from the world',()=>{
  assert.deepEqual(JSON.parse(h.run('JSON.stringify([...selectedIds])')),[]);
 });
 
-test('remove confirms only after a rendered poll reaches the POST revision',async()=>{
- const h=selectionHarness();
- const makeObject=(id,x)=>({
+function removalHarness() {
+ const h=selectionHarness(),makeObject=(id,x)=>({
   id,type:'block',ownerId:'alice',position:{x,y:1,z:0},size:{x:1,y:1,z:1},
   color:'#8aa0b2',blocksMovement:true,supportsPlayer:false,usePolicy:'owner_admin',version:1,
  });
@@ -70,80 +69,140 @@ test('remove confirms only after a rendered poll reaches the POST revision',asyn
   players:[{id:'alice',position:{x:0,y:1,z:0},velocityY:0}],onlinePlayerIds:[],
  });
  const oldState=makeState(40,oldObjects),latestState=makeState(41,oldObjects.slice(1));
- let releaseOldState,signalOldGet,signalPost;
- const oldStateResponse=new Promise(resolve=>{releaseOldState=resolve;});
- const oldGetStarted=new Promise(resolve=>{signalOldGet=resolve;});
- const postConfirmed=new Promise(resolve=>{signalPost=resolve;});
- let oldStateReleased=false,stateReads=0,removePosts=0;
- const requests=[],confirmations=[];
+ const timeline=[],confirmations=[],connectionClasses=new Set();
  Object.assign(h.context,{
-  bridge:{},pollRunning:false,settingsGeneration:0,localMovementVersion:0,latestStateRevision:0,
-  meId:null,role:null,worldState:null,worldRevision:0,objectSnapshot:null,
+  bridge:{},pollRunning:false,pollPromise:null,pendingWorldCommand:null,settingsGeneration:0,localMovementVersion:0,latestStateRevision:0,
+  renderedWorld:{generation:-1,revision:-1},meId:null,role:null,worldState:null,worldRevision:0,objectSnapshot:null,
   playerPosition:{x:0,y:1,z:0},playerVelocityY:0,lastPosition:'',moveRunning:false,
   objectData:new Map(),meshes:new Map(),beaconLabels:new Map(),lampLights:new Map(),otherPlayers:new Map(),
   scene:{add(){},remove(){}},sceneRoot:{add(){},remove(){}},
   objectMesh:()=>({userData:{},position:{set(){}}}),disposeGroup(){},avatar:()=>({position:{set(){}}}),
-  positionKey:()=>'',worldLightingPreview:null,feedback(message,isError=false){
+  positionKey:position=>`${position.x},${position.y},${position.z}`,
+  worldLightingPreview:null,feedback(message,isError=false){
    const value=Number(h.element('revision').textContent.replace('REV ',''));
-   confirmations.push({message,isError,revision:Number.isFinite(value)?value:null});
+   const event={message,isError,revision:Number.isFinite(value)?value:null};
+   confirmations.push(event);timeline.push({type:'feedback',...event});
   },
  });
- const connectionClasses=new Set();
  h.element('connection').classList={add(name){connectionClasses.add(name);},remove(name){connectionClasses.delete(name);}};
- h.context.request=(path,method='GET',body)=>{
-  requests.push({path,method,body});
-  if(path==='/state'){
-   stateReads++;
-   if(stateReads===1){signalOldGet();return oldStateResponse;}
-   return Promise.resolve(latestState);
-  }
-  assert.equal(path,'/command');
-  assert.equal(method,'POST');
-  assert.equal(body?.type,'remove');
-  assert.equal(body?.id,'one');
-  removePosts++;
-  assert.equal(oldStateReleased,false,'the stale GET must still be held when POST confirms');
-  signalPost({revision:latestState.revision});
-  return Promise.resolve({revision:latestState.revision});
- };
  h.context.oldState=oldState;
  h.load('function renderWorld(state,','const positionKeyCoordinate');
+ h.load('async function poll()','function positionKey(');
  h.load('async function command(body)','async function applyInteractiveAction(');
  h.load("$('remove').addEventListener('click'","$('move-grid-step').disabled");
+ const renderWorld=h.context.renderWorld;
+ h.context.renderWorld=(state,...args)=>{timeline.push({type:'render',revision:state.revision});return renderWorld(state,...args);};
  h.run('renderWorld(oldState);selectObject("one")');
- const oldPoll=h.run('poll()');
- await oldGetStarted;
+ timeline.length=0;confirmations.length=0;
+ return {h,oldState,latestState,timeline,confirmations,connectionClasses};
+}
+
+test('remove confirms only after a serialized poll renders the POST revision',async()=>{
+ const f=removalHarness(),{h}=f;
+ let releaseOldState,signalOldGet,signalPost;
+ const oldStateResponse=new Promise(resolve=>{releaseOldState=resolve;});
+ const oldGetStarted=new Promise(resolve=>{signalOldGet=resolve;});
+ const postConfirmed=new Promise(resolve=>{signalPost=resolve;});
+ let stateReads=0,removePosts=0;
+ h.context.request=(path,method='GET',body)=>{
+  if(path==='/state'){
+   const read=++stateReads;f.timeline.push({type:'get',read});
+   if(read===1){signalOldGet();return oldStateResponse;}
+   return Promise.resolve(f.latestState);
+  }
+  assert.equal(path,'/command');assert.equal(method,'POST');assert.equal(body?.type,'remove');assert.equal(body?.id,'one');
+  removePosts++;f.timeline.push({type:'post'});signalPost();return Promise.resolve({revision:f.latestState.revision});
+ };
+ const oldPoll=h.run('poll()');await oldGetStarted;
  const remove=h.element('remove').listeners.click();
- try {
-  const post=await postConfirmed;
-  assert.equal(post.revision,latestState.revision);
-  await new Promise(resolve=>setImmediate(resolve));
- } finally {
-  oldStateReleased=true;
-  releaseOldState(oldState);
- }
- await Promise.all([oldPoll,remove]);
- assert.equal(h.context.worldRevision,oldState.revision,'the released stale GET must render revision r');
- assert.equal(h.element('revision').textContent,'REV '+oldState.revision);
- assert.equal(h.element('connection').textContent,'● World connected');
- assert.equal(connectionClasses.has('offline'),false);
- assert.deepEqual(confirmations.filter(event=>event.isError).map(event=>event.message),[],
-  'poll and render must complete without a hidden fixture error');
- if(h.context.worldRevision<latestState.revision) await h.run('poll()');
- assert.equal(removePosts,1,'only one mutation POST is sent');
- assert.equal(requests.filter(request=>request.method==='POST').length,1);
- assert.deepEqual(confirmations.filter(event=>event.message==='Shape removed.').map(event=>event.revision),[latestState.revision],
-  'success must follow rendering the revision confirmed by POST');
- assert.equal(h.context.worldRevision,latestState.revision);
+ await postConfirmed;
+ releaseOldState(f.oldState);
+ await oldPoll;
+ await remove;
+ assert.equal(stateReads,2,'the accepted write gets one serialized read after the older poll');
+ assert.equal(removePosts,1);
+ const renderOld=f.timeline.findIndex(event=>event.type==='render'&&event.revision===40);
+ const followup=f.timeline.findIndex(event=>event.type==='get'&&event.read===2);
+ const renderNew=f.timeline.findIndex(event=>event.type==='render'&&event.revision===41);
+ const success=f.timeline.findIndex(event=>event.type==='feedback'&&event.message==='Shape removed.');
+ assert.ok(renderOld>=0&&renderOld<followup,'the original GET must render before the serialized follow-up');
+ assert.ok(followup<renderNew&&renderNew<success,'success follows the rendered POST revision');
+ assert.deepEqual(f.confirmations.filter(event=>event.message==='Shape removed.').map(event=>event.revision),[41]);
+ assert.deepEqual(f.confirmations.filter(event=>event.isError),[]);
+ assert.equal(f.connectionClasses.has('offline'),false);
+ assert.equal(h.context.worldRevision,41);assert.equal(h.element('revision').textContent,'REV 41');
  assert.deepEqual(JSON.parse(h.run('JSON.stringify([...objectData.keys()])')),['two','outside']);
- assert.deepEqual(JSON.parse(h.run('JSON.stringify([...objectData.values()])')),latestState.objects);
- assert.equal(h.run('selectedId'),null);
- assert.equal(h.run('selectedIds.size'),0);
+ assert.deepEqual(JSON.parse(h.run('JSON.stringify([...objectData.values()])')),f.latestState.objects);
+ assert.equal(h.run('selectedId'),null);assert.equal(h.run('selectedIds.size'),0);
  assert.equal(h.element('selection-label').textContent,'No shape selected');
- assert.equal(h.element('edit-form').hidden,true);
- assert.equal(h.element('edit-fields').disabled,true);
- assert.equal(h.element('edit-interaction-fields').disabled,true);
- assert.equal(h.element('remove').disabled,true);
+ assert.equal(h.element('edit-form').hidden,true);assert.equal(h.element('edit-fields').disabled,true);
+ assert.equal(h.element('edit-interaction-fields').disabled,true);assert.equal(h.element('remove').disabled,true);
+});
+
+test('accepted remove stays pending after failed readback and blocks duplicate POST',async()=>{
+ const {h,confirmations}=removalHarness();let reads=0,posts=0;
+ h.context.request=async(path,method='GET')=>{
+  if(path==='/state'){reads++;throw new Error('offline');}
+  assert.equal(path,'/command');assert.equal(method,'POST');posts++;return {revision:41};
+ };
+ await h.element('remove').listeners.click();
+ assert.equal(reads,2);assert.equal(posts,1);
+ assert.equal(h.context.pendingWorldCommand?.revision,41);
+ assert.ok(confirmations.some(event=>!event.isError&&event.message==='The server accepted removal, but the displayed world has not confirmed it. No retry was sent.'));
+ assert.equal(confirmations.some(event=>event.message==='Shape removed.'),false);
+ await h.element('remove').listeners.click();
+ assert.equal(posts,1,'a second user action cannot repeat the accepted POST while readback is pending');
+ assert.ok(confirmations.some(event=>!event.isError&&event.message==='A previous world action is still awaiting confirmation. No new request was sent.'));
+});
+
+test('lost remove POST remains unknown and is never retried automatically',async()=>{
+ const {h,confirmations}=removalHarness();let reads=0,posts=0;
+ h.context.request=async(path,method='GET')=>{
+  if(path==='/state'){reads++;throw new Error('unexpected state read');}
+  assert.equal(path,'/command');assert.equal(method,'POST');posts++;throw new Error('connection lost');
+ };
+ await h.element('remove').listeners.click();
+ assert.equal(posts,1);assert.equal(reads,0);
+ assert.ok(confirmations.some(event=>event.isError&&/outcome is unknown.*No retry was sent/.test(event.message)));
+ await h.element('remove').listeners.click();
+ assert.equal(posts,1,'a later click is blocked instead of retrying an unknown POST');
+});
+
+test('a command response from an old settings generation cannot confirm the new world',async()=>{
+ const f=removalHarness(),{h}=f;let releaseOldState,signalOldGet,signalPost,signalCommandPoll;
+ const oldResponse=new Promise(resolve=>{releaseOldState=resolve;});
+ const oldGetStarted=new Promise(resolve=>{signalOldGet=resolve;});
+ const postStarted=new Promise(resolve=>{signalPost=resolve;});
+ const commandPollJoined=new Promise(resolve=>{signalCommandPoll=resolve;});
+ const newState={...f.latestState,revision:2,objects:[{...f.latestState.objects[0],id:'new-object'}]};
+ let reads=0,posts=0;
+ h.context.request=(path,method='GET')=>{
+  if(path==='/state'){
+   const read=++reads;f.timeline.push({type:'get',read});
+   if(read===1){signalOldGet();return oldResponse;}
+   return Promise.resolve(newState);
+  }
+  assert.equal(path,'/command');assert.equal(method,'POST');posts++;signalPost();return Promise.resolve({revision:41});
+ };
+ const actualPoll=h.context.poll;let pollCalls=0;
+ h.context.poll=()=>{if(++pollCalls===2)signalCommandPoll();return actualPoll();};
+ const actualCommand=h.context.command;let commandResult;
+ h.context.command=body=>actualCommand(body).then(result=>{commandResult=result;return result;});
+ const oldPoll=h.run('poll()');await oldGetStarted;
+ const remove=h.element('remove').listeners.click();
+ await postStarted;await commandPollJoined;
+ h.context.settingsGeneration=1;h.context.latestStateRevision=-1;h.context.worldRevision=-1;h.context.objectSnapshot='';
+ h.context.worldState={revision:0,lighting:{version:0,ambientIntensity:2.6,sunIntensity:3.1},objects:[]};
+ const newPoll=h.run('poll()');assert.equal(reads,1,'the new connection waits for the old request to finish');
+ releaseOldState(f.oldState);
+ await Promise.all([remove,oldPoll,newPoll]);
+ assert.equal(commandResult.acceptedUnconfirmed,true);assert.equal(commandResult.connectionChanged,true);
+ assert.equal(posts,1);assert.equal(reads,2);
+ assert.deepEqual(f.timeline.filter(event=>event.type==='render').map(event=>event.revision),[2],'the old response is never rendered into the new connection');
+ assert.equal(h.context.renderedWorld.generation,1);assert.equal(h.element('revision').textContent,'REV 2');
+ assert.deepEqual(JSON.parse(h.run('JSON.stringify([...objectData.keys()])')),['new-object']);
+ assert.equal(f.confirmations.some(event=>event.message==='Shape removed.'||event.message.includes('accepted removal')),false);
+ assert.equal(h.context.pendingWorldCommand,null);
 });
 
 test('box selection uses projected object centers and includes occluded objects',()=>{

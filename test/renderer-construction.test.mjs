@@ -216,8 +216,9 @@ test('viewer owner can manage interactive access without editing object geometry
 
 test('interactive controls send explicit state and button versions without client positions',async()=>{
  const h=rendererHarness(),sent=[];
- h.context.request=async(path,method,body)=>{sent.push(JSON.parse(JSON.stringify(body)));return body.type==='use'?{object:{id:'door-1',type:'door',state:'open',version:5},button:{id:'button-1',type:'button',targetId:'door-1',version:4}}:{object:{id:body.id,type:'door',state:body.state??'open',version:body.expectedVersion+1}};};
- h.context.poll=async()=>{};h.context.feedback=()=>{};h.context.editing=false;
+ let revision=0;
+ h.context.request=async(path,method,body)=>{sent.push(JSON.parse(JSON.stringify(body)));return body.type==='use'?{revision:++revision,object:{id:'door-1',type:'door',state:'open',version:5},button:{id:'button-1',type:'button',targetId:'door-1',version:4}}:{revision:++revision,object:{id:body.id,type:'door',state:body.state??'open',version:body.expectedVersion+1}};};
+ h.context.poll=async()=>{h.context.renderedWorld={generation:h.context.settingsGeneration,revision};};h.context.feedback=()=>{};h.context.editing=false;
  h.context.inspectorBase={id:'door-1',type:'door',version:4};
  h.context.worldState={objects:[{id:'button-1',type:'button',version:3,targetId:'door-1'},{id:'door-1',type:'door',version:4}]};
  h.context.selectedId='door-1';h.context.objectData=new Map([['door-1',{id:'door-1',type:'door',version:4}],['button-1',{id:'button-1',type:'button',version:3,targetId:'door-1'}]]);h.context.fillInspector=()=>{};
