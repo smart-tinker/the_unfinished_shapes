@@ -239,7 +239,7 @@ try {
  if(process.env.TUS_TEST_REPORT) await writeFile(path.resolve(process.env.TUS_TEST_REPORT),JSON.stringify(evidence,null,2)+'\n');
 } catch(error) {
  failure=error;
- const result={
+ const evidence={
   status:'failed',
   model,
   modelDigest,
