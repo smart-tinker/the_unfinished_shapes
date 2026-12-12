@@ -35,7 +35,9 @@ jobs:
       - run: npm ci
       - run: npm version 0.1.0-rc.1 --no-git-tag-version --ignore-scripts
       - id: package
-        run: npm run package:linux
+        run: |
+          npm run package:linux
+          node scripts/verify-packaged-dependencies.mjs dist/TheUnfinishedShapes-linux-x64/resources/app.asar
       - name: Packaged client lifecycle
         env:
           TUS_SMOKE_EXECUTABLE: dist/TheUnfinishedShapes-linux-x64/TheUnfinishedShapes
@@ -82,7 +84,9 @@ jobs:
       - run: npm ci
       - run: npm run check
       - run: npm version 0.1.0-rc.1 --no-git-tag-version --ignore-scripts
-      - run: node scripts/package-macos.mjs
+      - run: |
+          node scripts/package-macos.mjs
+          node scripts/verify-packaged-dependencies.mjs dist/TheUnfinishedShapes-darwin-arm64/TheUnfinishedShapes.app/Contents/Resources/app.asar
       - name: Launch the native packaged application
         env:
           TUS_SMOKE_EXECUTABLE: dist/TheUnfinishedShapes-darwin-arm64/TheUnfinishedShapes.app/Contents/MacOS/TheUnfinishedShapes
@@ -140,6 +144,11 @@ jobs:
             throw 'Installed tar package manifest is missing before packaging'
           }
           $sourceTarManifest = Get-Content -Raw -LiteralPath $sourceTarManifestPath | ConvertFrom-Json
+          $sourceTarLock = Get-Content -Raw -LiteralPath 'package-lock.json' | ConvertFrom-Json -AsHashtable
+          $sourceTarLockVersion = $sourceTarLock['packages']['node_modules/tar']['version']
+          if (($sourceTarLockVersion -ne '8.1.7') -or ($sourceTarManifest.version -ne $sourceTarLockVersion)) {
+            throw 'Installed tar runtime version does not match the lockfile'
+          }
           $sourceTarEntry = $sourceTarManifest.exports.PSObject.Properties['.'].Value.import.default
           if (($sourceTarEntry -isnot [string]) -or (-not $sourceTarEntry.StartsWith('./'))) {
             throw 'Installed tar package has no declared ESM root entry'
@@ -148,7 +157,7 @@ jobs:
           if (-not (Test-Path -LiteralPath $sourceTarEntryPath -PathType Leaf)) {
             throw 'Installed tar ESM entry is missing before packaging'
           }
-          Write-Output 'TUS_TAR_PACKAGE stage=before packageJson=present esmEntry=present'
+          Write-Output 'TUS_TAR_PACKAGE stage=before runtimeTar=match packageJson=present esmEntry=present'
 
           $env:DEBUG = 'electron-packager'
           npm run package:win
@@ -156,47 +165,19 @@ jobs:
           Remove-Item Env:DEBUG -ErrorAction SilentlyContinue
           if ($packageExit -ne 0) { exit $packageExit }
 
-          $tarReadback = @'
-          import { existsSync } from 'node:fs';
-          import path from 'node:path';
-          import { extractFile } from '@electron/asar';
-
-          const archive = path.resolve('dist/TheUnfinishedShapes-win32-x64/resources/app.asar');
-          const container = existsSync(archive) ? 'present' : 'missing';
-          const packageJsonPath = path.join('node_modules', 'tar', 'package.json');
-          let packageJson = 'unknown';
-          let esmEntry = 'unknown';
-          if (container === 'present') {
-            try {
-              const manifest = JSON.parse(extractFile(archive, packageJsonPath).toString('utf8'));
-              packageJson = 'present';
-              const entry = manifest?.exports?.['.']?.import?.default;
-              if (typeof entry === 'string' && entry.startsWith('./')) {
-                const entryPath = path.join('node_modules', 'tar', entry.slice(2));
-                try {
-                  extractFile(archive, entryPath);
-                  esmEntry = 'present';
-                } catch (error) {
-                  esmEntry = error?.message === '"' + entryPath + '" was not found in this archive' ? 'missing' : 'unknown';
-                }
-              } else {
-                esmEntry = 'missing';
-              }
-            } catch (error) {
-              packageJson = error?.message === '"' + packageJsonPath + '" was not found in this archive' ? 'missing' : 'unknown';
-            }
-          } else {
-            packageJson = 'missing';
-          }
-          console.log(`TUS_TAR_PACKAGE stage=after container=${container} packageJson=${packageJson} esmEntry=${esmEntry}`);
-          '@
-          node --input-type=module -e $tarReadback 2>$null
-          if ($LASTEXITCODE -ne 0) {
-            Write-Output 'TUS_TAR_PACKAGE stage=after container=unknown packageJson=unknown esmEntry=unknown'
-          }
+          node scripts/verify-packaged-dependencies.mjs 'dist/TheUnfinishedShapes-win32-x64/resources/app.asar'
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Write-Output 'TUS_TAR_PACKAGE stage=after container=present packageJson=present esmEntry=present runtimeTar=match tar7Entries=zero'
       - id: installer
         if: ${{ !cancelled() && steps.package.conclusion == 'success' }}
         run: npm run installer:win
+      - name: Verify packaged minimatch 11.0.12 in app.asar
+        if: ${{ !cancelled() && steps.package.conclusion == 'success' }}
+        shell: pwsh
+        run: |
+          node scripts/verify-packaged-dependencies.mjs 'dist/TheUnfinishedShapes-win32-x64/resources/app.asar'
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Write-Output 'TUS_MINIMATCH_ASAR status=match'
       - name: Verify clean install, current-candidate lifecycle and retained data
         if: ${{ !cancelled() && steps.package.conclusion == 'success' && steps.installer.conclusion == 'success' }}
         env:

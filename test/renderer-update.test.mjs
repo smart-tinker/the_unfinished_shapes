@@ -5,7 +5,7 @@ import { rendererHarness } from './support/renderer-harness.mjs';
 test('cancel is enabled only while an update package is downloading', () => {
   const h = rendererHarness();
   h.run('let checkedUpdate = null, updateBusy = false, updateDownloaded = false, updateExtracted = false, updateDownloading = false;');
-  h.load('function updateButtons() {', 'async function saveUpdatePreference() {');
+  h.load('function updateButtons() {', "$('updates-check').addEventListener('click'");
 
   h.run('updateBusy = true; updateButtons()');
   assert.equal(h.element('updates-cancel').disabled, true, 'release checks cannot be cancelled as downloads');
@@ -29,7 +29,7 @@ test('structured IPC cancellation reports cancellation and restores retry contro
   };`);
   h.load('const updateStatus = text =>', 'function showStartupUpdateNotice(');
   h.load('let checkedUpdate = null', 'const toolRows = new Map(), itemRows');
-  h.run("checkedUpdate = { status: 'available', channel: 'prerelease', distribution: 'portable' }; updateButtons()");
+  h.run("checkedUpdate = { status: 'available', distribution: 'portable' }; updateButtons()");
 
   await h.element('updates-download').listeners.click();
 
@@ -76,4 +76,34 @@ test('launch click records only smoke-enabled bounded invoke state', async () =>
   await h.element('updates-launch').listeners.click();
   assert.equal(status.dataset.updateLaunchClickStatus, 'received');
   assert.equal(status.dataset.updateLaunchInvokeStatus, 'rejected');
+});
+
+
+test('startup notice exposes a Stable-only empty result and ignores legacy prerelease options', () => {
+  const h = rendererHarness();
+  h.run("const updateStatus = text => { $('updates-status').textContent = text; };");
+  h.load('function showStartupUpdateNotice(', 'let checkedUpdate = null,');
+  h.run('window.__tusUpdaterSmokeDiagnostic = true;');
+  h.run("showStartupUpdateNotice({ status: 'checked', options: { stable: null, prerelease: { relation: 'update', release: { tag_name: 'v9.9.9-rc.1' } } } })");
+  assert.equal(h.element('updates-notice').dataset.startupCheckState, 'checked');
+  assert.equal(h.element('updates-notice').hidden, false);
+  assert.equal(h.element('updates-notice').textContent, 'No stable release');
+  assert.match(h.element('updates-notice').title, /No stable release has been published/);
+  assert.doesNotMatch(h.element('updates-notice').title, /rc|prerelease/i);
+});
+
+test('manual updater check uses a fixed stable-only result without saving a channel', async () => {
+  const h = rendererHarness();
+  h.run("let checkedUpdate = null, updateDownloaded = false, updateExtracted = false, updateBusy = false, updateDownloading = false;");
+  h.run('window.__tusUpdaterSmokeDiagnostic = true;');
+  h.run("const updateStatus = text => { $('updates-status').textContent = text; };");
+  h.run("let calls = []; const bridge = { checkUpdates: async distribution => { calls.push(distribution); return { status: 'none', currentVersion: '0.1.0-rc.1' }; } };");
+  h.load('function updateButtons() {', "$('updates-check').addEventListener('click'");
+  h.load("$('updates-check').addEventListener('click', async () => {", "$('update-distribution').addEventListener('change'");
+  h.element('update-distribution').value = 'portable';
+  await h.element('updates-check').listeners.click();
+  assert.deepEqual(JSON.parse(h.run('JSON.stringify(calls)')), ['portable']);
+  assert.equal(h.element('updates-status').dataset.updateCheckState, 'none');
+  assert.equal(h.element('updates-status').textContent, 'No stable release has been published yet.');
+  assert.doesNotMatch(h.element('updates-status').textContent, /prerelease|rc/i);
 });

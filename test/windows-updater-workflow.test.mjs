@@ -46,21 +46,43 @@ test('Windows updater workflow runs after native smoke failure only when both pa
     assert.match(packageCondition, /steps\.dependencies\.conclusion\s*==\s*'success'/);
     assert.match(packageCondition, /steps\.metadata\.conclusion\s*==\s*'success'/);
 
-    assert.match(packageStep, /\$env:DEBUG\s*=\s*'electron-packager'/, 'the standard Packager debug reports its effective ignore regex');
+    assert.match(packageStep, /\$env:DEBUG\s*=\s*'electron-packager'/,
+      'the standard Packager debug reports its effective ignore regex');
     assert.match(packageStep, /TUS_TAR_PACKAGE stage=before/, 'the installed tar ESM entry is recorded before packaging');
-    assert.match(packageStep, /TUS_TAR_PACKAGE stage=after/, 'the bundled tar ESM entry is recorded after packaging');
-    assert.match(packageStep, /resources\/app\.asar/, 'the readback targets the actual packaged ASAR');
-    assert.match(packageStep, /@electron\/asar/, 'the readback uses the installed ASAR reader');
-    assert.match(packageStep, /extractFile/, 'the readback inspects files inside the ASAR');
-    assert.ok(packageStep.includes("path.join('node_modules', 'tar', 'package.json')"), 'the ASAR readback uses platform-native separators for the manifest');
-    assert.ok(packageStep.includes("path.join('node_modules', 'tar', entry.slice(2))"), 'the ASAR readback uses platform-native separators for the ESM entry');
-    assert.match(packageStep, /exports[\s\S]*import\.default/, 'the check follows tar exports[\".\"].import.default');
+    assert.ok(packageStep.indexOf('TUS_TAR_PACKAGE stage=before') < packageStep.indexOf('npm run package:win'),
+      'the source tar check runs before packaging');
+    assert.ok(packageStep.includes('ConvertFrom-Json -AsHashtable'), 'the Windows lockfile reader accepts its empty-name metadata property');
+    assert.ok(packageStep.includes("$sourceTarLock['packages']['node_modules/tar']['version']"), 'the installed tar version comes from the root lock entry');
+    assert.ok(packageStep.includes("$sourceTarLockVersion -ne '8.1.7'"), 'the installed runtime tar must match the pinned release');
+    assert.ok(packageStep.includes("$sourceTarManifest.version -ne $sourceTarLockVersion"), 'the installed tar manifest must match the lock entry');
+    assert.ok(packageStep.includes("$sourceTarEntry.StartsWith('./')"), 'the installed tar must declare an ESM root entry');
+    assert.ok(packageStep.includes("TUS_TAR_PACKAGE stage=before runtimeTar=match packageJson=present esmEntry=present"),
+      'the pre-package marker reports only checked safe enums');
+    const packagedReadback = "node scripts/verify-packaged-dependencies.mjs 'dist/TheUnfinishedShapes-win32-x64/resources/app.asar'";
+    assert.ok(packageStep.includes(packagedReadback), 'the shared verifier reads the packaged ASAR');
+    assert.ok(packageStep.indexOf('npm run package:win') < packageStep.indexOf(packagedReadback),
+      'the shared verifier runs after packaging');
+    assert.ok(packageStep.includes("if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }"),
+      'a failed packaged dependency check still fails the package step');
+    assert.ok(packageStep.includes("TUS_TAR_PACKAGE stage=after container=present packageJson=present esmEntry=present runtimeTar=match tar7Entries=zero"),
+      'a successful shared readback records the packaged tar proof');
     assert.doesNotMatch(packageStep, /PACKAGER_ARGV|electron-packager\.tus-real\.cmd/, 'the ordinary npm package command is not wrapped');
     const nativeStart = job.indexOf('      - name: Verify clean install, current-candidate lifecycle and retained data');
     const installerStep = job.slice(installerStart, nativeStart);
     assert.match(installerStep, /if:\s*\$\{\{[^}]*!\s*cancelled\(\)[^}]*steps\.package\.conclusion\s*==\s*'success'[^}]*\}\}/,
       'installer build runs only after a successful portable package and not after cancellation');
     assert.match(installerStep, /run: npm run installer:win/, 'the standard installer command remains');
+    const minimatchStart = job.indexOf('      - name: Verify packaged minimatch 11.0.12 in app.asar\n', installerStart);
+    assert.ok(minimatchStart > installerStart && minimatchStart < nativeStart,
+      'the minimatch proof remains after installer build and before lifecycle smoke');
+    const minimatchStep = step(minimatchStart);
+    assert.match(minimatchStep, /if:\s*\$\{\{[^}]*!\s*cancelled\(\)[^}]*steps\.package\.conclusion\s*==\s*'success'[^}]*\}\}/,
+      'the post-installer proof retains its package success guard');
+    assert.ok(minimatchStep.includes(packagedReadback), 'the post-installer proof reuses the shared ASAR verifier');
+    assert.ok(minimatchStep.includes("TUS_MINIMATCH_ASAR status=match"),
+      'the post-installer readback retains its safe success marker');
+    assert.ok(minimatchStep.includes("if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }"),
+      'a failed post-installer readback still fails Validate');
     const nativeCondition = native.match(/^\s*if:\s*\$\{\{([^}]+)\}\}/m)?.[1] || '';
     assert.match(nativeCondition, /steps\.package\.conclusion\s*==\s*'success'/);
     assert.match(nativeCondition, /steps\.installer\.conclusion\s*==\s*'success'/);

@@ -12,7 +12,7 @@ test('parses historical RC tags and compares RC numbers numerically',async()=>{
  assert.equal(parseReleaseTag('archive/v0.1.0-rc11'),null);
 });
 
-test('chooses latest published stable and prerelease independently of API order',async()=>{
+test('chooses only latest published stable and ignores prereleases and drafts',async()=>{
  const {selectReleaseCandidates}=await updater();
  const release=(tag_name,prerelease,draft=false)=>({tag_name,prerelease,draft,html_url:'https://github.com/smart-tinker/the_unfinished_shapes/releases/tag/'+tag_name});
  const result=selectReleaseCandidates([
@@ -23,10 +23,11 @@ test('chooses latest published stable and prerelease independently of API order'
   release('v9.0.0',false,true),
   release('archive/v8.0.0',false),
   release('v7.0.0-preview.1',true),
+  release('v0.2.0-rc.2',false),
   release('v2.0.0',true)
  ]);
  assert.equal(result.stable.tag_name,'v1.0.0');
- assert.equal(result.prerelease.tag_name,'v0.1.0-rc11');
+ assert.deepEqual(Object.keys(result),['stable']);
 });
 
 test('reports no candidate when every release is a draft or has an unsupported tag',async()=>{
@@ -34,7 +35,7 @@ test('reports no candidate when every release is a draft or has an unsupported t
  assert.deepEqual(selectReleaseCandidates([
   {tag_name:'v9.0.0',draft:true,prerelease:false},
   {tag_name:'archive/v8.0.0',draft:false,prerelease:false}
- ]),{stable:null,prerelease:null});
+  ]),{stable:null});
 });
 
 test('labels older candidates as downgrades and equal versions as current',async()=>{

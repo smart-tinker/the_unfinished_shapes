@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import { runInNewContext } from 'node:vm';
 import { test } from 'node:test';
-import { listPublishedReleases, safeReleaseCheckErrorCode, startupUpdateOptions } from '../src/update-release.mjs';
+import { listPublishedReleases, releaseRelation, safeReleaseCheckErrorCode, selectReleaseAsset, startupUpdateOptions } from '../src/update-release.mjs';
 import { safeMainDiagnostics } from '../scripts/updater-smoke-diagnostics.mjs';
 
 function startupHandlerSource(main) {
@@ -15,13 +15,17 @@ function startupHandlerSource(main) {
   return main.slice(observerStart, observerEnd) + '\n' + main.slice(handlerStart, handlerEnd);
 }
 
-test('registered startup IPC checks one published release and returns its proposed version', async () => {
-  const main = (await readFile(new URL('../src/main.mjs', import.meta.url), 'utf8')).replace(/\r\n?/g, '\n');
-  const importMatch = main.match(/^import \{([^}]+)\} from '\.\/update-release\.mjs';$/m);
-  assert.ok(importMatch, 'main imports its update release functions');
-  const imported = new Set(importMatch[1].split(',').map(name => name.trim()));
-  const handlerSource = startupHandlerSource(main);
+function manualHandlerSource(main) {
+  const handlerStart = main.indexOf("  handle('updates:check', async distribution => {");
+  const handlerEnd = main.indexOf("\n  if (updaterSmokeBoundary)", handlerStart);
+  assert.ok(handlerStart >= 0 && handlerEnd > handlerStart, 'the registered manual Stable-check IPC handler is present');
+  return main.slice(handlerStart, handlerEnd);
+}
 
+test('startup IPC selects only Stable even when release data includes prereleases', async () => {
+  const main = (await readFile(new URL('../src/main.mjs', import.meta.url), 'utf8')).replace(/\r\n?/g, '\n');
+  const handlerSource = startupHandlerSource(main);
+  const stable = { tag_name: 'v1.0.0', prerelease: false, draft: false };
   let releaseListCalls = 0;
   const registered = new Map();
   const context = {
@@ -29,26 +33,80 @@ test('registered startup IPC checks one published release and returns its propos
     updaterSmokeBoundary: null,
     URL,
     handle: (name, callback) => registered.set(name, callback),
-  };
-  if (imported.has('listPublishedReleases')) {
-    context.listPublishedReleases = async () => {
+    listPublishedReleases: async () => {
       releaseListCalls++;
-      return { stable: null, prerelease: { tag_name: 'v1.0.0-rc.2', prerelease: true, draft: false } };
-    };
-  }
-  if (imported.has('startupUpdateOptions')) context.startupUpdateOptions = startupUpdateOptions;
-  if (imported.has('safeReleaseCheckErrorCode')) context.safeReleaseCheckErrorCode = safeReleaseCheckErrorCode;
-
+      return { stable, prerelease: { tag_name: 'v9.0.0-rc.2', prerelease: true, draft: false } };
+    },
+    startupUpdateOptions,
+    safeReleaseCheckErrorCode,
+  };
   runInNewContext(handlerSource, context);
-  assert.equal(registered.size, 1);
-  const handler = registered.get('updates:startup-check');
-  assert.equal(typeof handler, 'function', 'the actual startup channel registers a callback');
-  const result = await handler();
-
+  const result = await registered.get('updates:startup-check')();
   assert.equal(releaseListCalls, 1, 'the handler lists published releases exactly once');
   assert.equal(result.status, 'checked');
-  assert.equal(result.options.prerelease.release.tag_name, 'v1.0.0-rc.2');
-  assert.equal(result.options.prerelease.relation, 'update');
+  assert.equal(result.options.stable.release.tag_name, 'v1.0.0');
+  assert.equal(result.options.stable.relation, 'update');
+  assert.equal(Object.hasOwn(result.options, 'prerelease'), false);
+});
+
+test('manual updater IPC selects an exact Stable package while ignoring legacy prerelease state', async () => {
+  const main = (await readFile(new URL('../src/main.mjs', import.meta.url), 'utf8')).replace(/\r\n?/g, '\n');
+  const handlerSource = manualHandlerSource(main);
+  const tag = 'v1.0.0';
+  const assetName = 'TheUnfinishedShapes-1.0.0-win32-x64.zip';
+  const asset = {
+    name: assetName, size: 42, digest: 'sha256:' + 'a'.repeat(64),
+    browser_download_url: 'https://github.com/smart-tinker/the_unfinished_shapes/releases/download/' + tag + '/' + assetName,
+  };
+  const stable = { tag_name: tag, draft: false, prerelease: false, assets: [asset] };
+  const releases = { stable, prerelease: { tag_name: 'v9.0.0-rc.2', draft: false, prerelease: true } };
+  const registered = new Map(), phases = [];
+  let settingsCalls = 0;
+  const context = {
+    handle: (name, callback) => registered.set(name, callback),
+    updateDownloadController: null,
+    availableUpdate: null, downloadedUpdate: null, extractedUpdate: null,
+    settings: async () => { settingsCalls++; return { updateChannel: 'prerelease' }; },
+    listPublishedReleasesForSmoke: async phase => { phases.push(phase); return releases; },
+    app: { getVersion: () => '0.1.0-rc.1' },
+    process: { platform: 'win32', arch: 'x64' },
+    releaseRelation,
+    selectReleaseAsset,
+  };
+  runInNewContext(handlerSource, context);
+  const result = await registered.get('updates:check')('portable');
+  assert.equal(result.status, 'available');
+  assert.equal(result.version, tag);
+  assert.equal(result.distribution, 'portable');
+  assert.equal(Object.hasOwn(result, 'channel'), false);
+  assert.equal(context.availableUpdate.release.tag_name, tag);
+  assert.equal(context.availableUpdate.asset.name, assetName);
+  assert.deepEqual(phases, ['manual']);
+  assert.equal(settingsCalls, 0, 'manual checks do not consult legacy channel settings');
+});
+
+test('manual updater IPC ignores RC-only releases despite a legacy prerelease preference', async () => {
+  const main = (await readFile(new URL('../src/main.mjs', import.meta.url), 'utf8')).replace(/\r\n?/g, '\n');
+  const handlerSource = manualHandlerSource(main);
+  const registered = new Map();
+  const context = {
+    handle: (name, callback) => registered.set(name, callback),
+    updateDownloadController: null,
+    availableUpdate: null, downloadedUpdate: null, extractedUpdate: null,
+    settings: async () => ({ updateChannel: 'prerelease' }),
+    listPublishedReleasesForSmoke: async () => ({
+      stable: null, prerelease: { tag_name: 'v9.0.0-rc.2', draft: false, prerelease: true },
+    }),
+    app: { getVersion: () => '0.1.0-rc.1' },
+    process: { platform: 'win32', arch: 'x64' },
+    releaseRelation,
+    selectReleaseAsset,
+  };
+  runInNewContext(handlerSource, context);
+  const result = await registered.get('updates:check')('portable');
+  assert.equal(result.status, 'none');
+  assert.equal(Object.hasOwn(result, 'channel'), false);
+  assert.equal(context.availableUpdate, null);
 });
 
 test('smoke startup fetch producer is sanitized with the release classifier semantics', async () => {

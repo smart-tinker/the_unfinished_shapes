@@ -1,11 +1,9 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import path from 'node:path';
-import { tmpdir } from 'node:os';
 import { EventEmitter } from 'node:events';
 import { Writable } from 'node:stream';
 import * as updatePackage from '../src/update-package.mjs';
-import { assertPortableExtractVerified, safeMainDiagnostics, safeZipBatcherComparison, updaterZipStreamSampleOffsetsMs } from '../scripts/updater-smoke-diagnostics.mjs';
+import { assertPortableExtractVerified, safeMainDiagnostics, updaterZipStreamSampleOffsetsMs } from '../scripts/updater-smoke-diagnostics.mjs';
 
 test('TUS Windows ZIP writer reports bounded finish-to-close time at the safe log boundary', async () => {
   const sink = new EventEmitter();
@@ -61,17 +59,32 @@ test('TUS Windows ZIP writer reports bounded finish-to-close time at the safe lo
   assert.equal(JSON.stringify([pendingSafe, closedSafe, bounded]).includes('C:/private/path'), false);
 });
 
-test('TUS Windows ZIP samples report capped main-process CPU deltas at the safe log boundary', async () => {
+test('TUS Windows ZIP samples report bounded pipeline CPU time at the safe log boundary', () => {
   const sink = new EventEmitter();
   sink._write = (_chunk, _encoding, callback) => callback();
-  const readSample = updatePackage.trackZipWriteCallback(sink);
-  readSample();
-  await new Promise(resolve => setTimeout(resolve, 20));
-  const sample = readSample();
-
-  for (const field of ['mainCpuUserMsDelta', 'mainCpuSystemMsDelta']) {
-    assert.ok(Number.isSafeInteger(sample[field]) && sample[field] >= 0 && sample[field] <= 120_000);
+  const originalCpuUsage = process.cpuUsage;
+  const cpuSamples = [
+    { user: 1_000, system: 2_000 },
+    { user: 5_000, system: 8_000 },
+    { user: 130_005_000, system: 8_000 },
+    { user: 1, system: 9_000 },
+  ];
+  let sample, capped, unavailable;
+  process.cpuUsage = () => cpuSamples.shift();
+  try {
+    const readSample = updatePackage.trackZipWriteCallback(sink);
+    sample = readSample();
+    capped = readSample();
+    unavailable = readSample();
+  } finally {
+    process.cpuUsage = originalCpuUsage;
   }
+  assert.deepEqual(
+    [sample.pipelineCpuMs, capped.pipelineCpuMs, unavailable.pipelineCpuMs],
+    [10, 120_000, null],
+  );
+  assert.equal(Object.hasOwn(sample, 'mainCpuUserMsDelta'), false);
+  assert.equal(Object.hasOwn(sample, 'mainCpuSystemMsDelta'), false);
 
   const manifestFile = { sha256: 'a'.repeat(64) };
   const raw = updatePackage.safeZipExtractionStreamSnapshot(
@@ -87,21 +100,29 @@ test('TUS Windows ZIP samples report capped main-process CPU deltas at the safe 
     status: 'starting',
     extractStreamSnapshot: { ...raw, privatePath: 'C:/private/path', privateError: 'raw error' },
   }], manifestFile, 'candidate.zip', 'v0.1.0-rc11');
-  assert.equal(diagnostic.streamSnapshot.mainCpuUserMsDelta, sample.mainCpuUserMsDelta);
-  assert.equal(diagnostic.streamSnapshot.mainCpuSystemMsDelta, sample.mainCpuSystemMsDelta);
+  assert.equal(diagnostic.streamSnapshot.pipelineCpuMs, 10);
+  assert.equal(Object.hasOwn(diagnostic.streamSnapshot, 'mainCpuUserMsDelta'), false);
 
   const [bounded] = safeMainDiagnostics([{
     stage: 'extract-archive',
     status: 'starting',
-    extractStreamSnapshot: {
-      ...raw,
-      mainCpuUserMsDelta: Number.MAX_SAFE_INTEGER,
-      mainCpuSystemMsDelta: 'C:/private/path',
-    },
+    extractStreamSnapshot: { ...raw, pipelineCpuMs: Number.MAX_SAFE_INTEGER },
   }], manifestFile, 'candidate.zip', 'v0.1.0-rc11');
-  assert.equal(bounded.streamSnapshot.mainCpuUserMsDelta, 120_000);
-  assert.equal(bounded.streamSnapshot.mainCpuSystemMsDelta, null);
-  assert.doesNotMatch(JSON.stringify([diagnostic, bounded]), /C:\/private\/path|raw error/);
+  const [invalid] = safeMainDiagnostics([{
+    stage: 'extract-archive',
+    status: 'starting',
+    extractStreamSnapshot: { ...raw, pipelineCpuMs: 'C:/private/path' },
+  }], manifestFile, 'candidate.zip', 'v0.1.0-rc11');
+  const [missing] = safeMainDiagnostics([{
+    stage: 'extract-archive',
+    status: 'starting',
+    extractStreamSnapshot: Object.fromEntries(Object.entries(raw).filter(([key]) => key !== 'pipelineCpuMs')),
+  }], manifestFile, 'candidate.zip', 'v0.1.0-rc11');
+  assert.deepEqual(
+    [bounded.streamSnapshot.pipelineCpuMs, invalid.streamSnapshot.pipelineCpuMs, missing.streamSnapshot.pipelineCpuMs],
+    [120_000, null, null],
+  );
+  assert.doesNotMatch(JSON.stringify([diagnostic, bounded, invalid, missing]), /C:\/private\/path|raw error/);
 });
 
 test('TUS main diagnostic preserves only safe verifier setup stages at the log boundary', () => {
@@ -440,10 +461,13 @@ test('TUS extraction timeline reports bounded monotonic phase intervals with saf
     extractTiming: {
       ipcEnteredAt: 1_000,
       extractCallAt: 1_025,
+      verifyStartedAt: 1_040,
+      firstReadAt: 1_055,
       digestVerifiedAt: 1_080,
       firstZipPipelineAt: 1_140,
       entry12At: 1_360,
       privatePath: 'C:/private/archive.zip',
+      bytesRead: 1234,
     },
     extractStreamSnapshot: {
       entrySequence: 12, compression: 'deflate',
@@ -457,10 +481,13 @@ test('TUS extraction timeline reports bounded monotonic phase intervals with saf
 
   assert.deepEqual(diagnostic.extractTiming, {
     ipcToExtractCallMs: 25,
+    extractCallToVerifyStartMs: 15,
+    verifyStartToFirstReadMs: 15,
     extractCallToDigestVerifiedMs: 55,
     digestVerifiedToFirstZipPipelineMs: 60,
     firstZipPipelineToEntry12Ms: 220,
     ipcToEntry12Ms: 360,
+    completedZipEntries: [],
   });
   assert.deepEqual([
     diagnostic.streamSnapshot.entrySequence,
@@ -475,6 +502,8 @@ test('TUS extraction timeline reports bounded monotonic phase intervals with saf
     extractTiming: {
       ipcEnteredAt: 100,
       extractCallAt: 90,
+      verifyStartedAt: 130_100,
+      firstReadAt: 130_099,
       digestVerifiedAt: 130_100,
       firstZipPipelineAt: 130_101,
       entry12At: 130_099,
@@ -483,12 +512,22 @@ test('TUS extraction timeline reports bounded monotonic phase intervals with saf
   }], { sha256: 'a'.repeat(64) }, 'candidate.zip', 'v0.1.0-rc11');
   assert.deepEqual(unsafe.extractTiming, {
     ipcToExtractCallMs: null,
+    extractCallToVerifyStartMs: null,
+    verifyStartToFirstReadMs: null,
     extractCallToDigestVerifiedMs: null,
     digestVerifiedToFirstZipPipelineMs: 1,
     firstZipPipelineToEntry12Ms: null,
     ipcToEntry12Ms: null,
+    completedZipEntries: [],
   });
-  assert.doesNotMatch(JSON.stringify([diagnostic, unsafe]), /C:\/private|private-entry|ipcEnteredAt|firstZipPipelineAt/);
+  const [unobserved] = safeMainDiagnostics([{
+    stage: 'extract-archive', status: 'starting', extractTiming: {},
+  }], { sha256: 'a'.repeat(64) }, 'candidate.zip', 'v0.1.0-rc11');
+  assert.deepEqual([
+    unobserved.extractTiming.extractCallToVerifyStartMs,
+    unobserved.extractTiming.verifyStartToFirstReadMs,
+  ], [null, null]);
+  assert.doesNotMatch(JSON.stringify([diagnostic, unsafe, unobserved]), /C:\/private|private-entry|ipcEnteredAt|verifyStartedAt|firstReadAt|bytesRead|firstZipPipelineAt/);
 });
 
 test('TUS extraction snapshots localize bounded read, decode and write throughput per ZIP entry', () => {
@@ -511,7 +550,7 @@ test('TUS extraction snapshots localize bounded read, decode and write throughpu
   assert.deepEqual(first, {
     entrySequence: 12, compression: 'deflate',
     entryCompressedSize: 111_522_616, entryUncompressedSize: 249_832_448,
-    compressedBytesRead: 100, decodedBytes: 1_000,
+    compressedBytesRead: 100, compressedReadBufferedBytes: null, decodedBytes: 1_000,
     sourceReadableEnded: false, sinkWritableFinished: false, sinkClosed: false,
     sinkBytesWritten: 900, sinkWritableLength: 100, byteProgress: 'baseline',
     intervalMs: null, compressedReadBytesPerSecond: null,
@@ -574,6 +613,58 @@ test('TUS extraction snapshots localize bounded read, decode and write throughpu
   assert.equal(JSON.stringify([first, second, nextEntry, bounded]).includes('C:/private'), false);
 });
 
+
+test('TUS compressed ZIP input queue is bounded at the producer and safe log boundary', () => {
+  const manifestFile = { sha256: 'a'.repeat(64) };
+  const sourceSnapshot = compressedSource => updatePackage.safeZipExtractionStreamSnapshot(
+    { readableEnded: false, actualByteCount: 0 },
+    { writableFinished: false, closed: false, bytesWritten: 0, writableLength: 0 },
+    12,
+    { compressionMethod: 8, compressedSize: 100, uncompressedSize: 200 },
+    compressedSource,
+  );
+  const cases = [
+    [{ start: 0, pos: 10, readableLength: 256 }, 256],
+    [{ start: 0, pos: 10, readableLength: 0 }, 0],
+    [null, null],
+    [{ start: 0, pos: 10, readableLength: -1 }, null],
+    [{ start: 0, pos: 10, readableLength: 'private' }, null],
+    [{ start: 0, pos: 10, readableLength: Number.MAX_SAFE_INTEGER }, 500_000_000],
+  ];
+
+  for (const [compressedSource, expected] of cases) {
+    const raw = sourceSnapshot(compressedSource);
+    assert.equal(raw.compressedReadBufferedBytes, expected);
+    const [diagnostic] = safeMainDiagnostics([{
+      stage: 'extract-archive', status: 'starting',
+      extractStreamSnapshot: { ...raw, privatePath: 'C:/private/path', entryName: 'private-entry' },
+    }], manifestFile, 'candidate.zip', 'v0.1.0-rc11');
+    assert.equal(diagnostic.streamSnapshot.compressedReadBufferedBytes, expected);
+    assert.equal(JSON.stringify(diagnostic).includes('C:/private/path'), false);
+    assert.equal(JSON.stringify(diagnostic).includes('private-entry'), false);
+  }
+
+  const [unsafe] = safeMainDiagnostics([{
+    stage: 'extract-archive', status: 'starting',
+    extractStreamSnapshot: {
+      entrySequence: 12, compression: 'deflate',
+      compressedReadBufferedBytes: Number.MAX_SAFE_INTEGER,
+      privatePath: 'C:/private/path',
+    },
+  }], manifestFile, 'candidate.zip', 'v0.1.0-rc11');
+  assert.equal(unsafe.streamSnapshot.compressedReadBufferedBytes, 0xffff_ffff);
+  assert.equal(JSON.stringify(unsafe).includes('C:/private/path'), false);
+  const [invalid] = safeMainDiagnostics([{
+    stage: 'extract-archive', status: 'starting',
+    extractStreamSnapshot: {
+      entrySequence: 12, compression: 'deflate',
+      compressedReadBufferedBytes: 'C:/private/path',
+      privatePath: 'C:/private/path',
+    },
+  }], manifestFile, 'candidate.zip', 'v0.1.0-rc11');
+  assert.equal(invalid.streamSnapshot.compressedReadBufferedBytes, null);
+  assert.equal(JSON.stringify(invalid).includes('C:/private/path'), false);
+});
 
 test('TUS ZIP stream sampler takes one late sample before the unchanged extraction deadline', () => {
   assert.ok(updaterZipStreamSampleOffsetsMs.at(-1) < 120_000);
@@ -706,16 +797,6 @@ test('TUS Windows ZIP sink totals completed write callback time at the safe log 
 });
 
 
-test('Windows ZIP comparison scratch prefix stays under the verified archive directory', async () => {
-  const diagnostics = await import('../scripts/updater-smoke-diagnostics.mjs');
-  const testRoot = path.join(tmpdir(), 'tus-update-e2e-scratch-test');
-  const archivePath = path.join(testRoot, 'downloads', 'candidate.zip');
-
-  const scratchPrefix = diagnostics.zipBatcherScratchPrefix?.(archivePath);
-  assert.equal(scratchPrefix, path.join(path.dirname(archivePath), 'tus-zip-batcher-'));
-  assert.equal(path.relative(testRoot, scratchPrefix).split(path.sep)[0], 'downloads');
-});
-
 test('TUS launch boundary preserves only allowlisted renderer and main phases', () => {
   const manifestFile = { sha256: 'a'.repeat(64) };
   const assetName = 'candidate.exe';
@@ -780,63 +861,6 @@ test('TUS launch snapshot keeps bounded file rehash read state', () => {
   ]);
   assert.equal(JSON.stringify(diagnostics).includes('C:/private/path'), false);
 });
-
-test('TUS verified ZIP comparison keeps counterbalanced memory Deflate sink arms safe', () => {
-  const sinkArm = (trial, arm, sink, decodedBytes, sinkBytesProcessed) => ({
-    trial, arm, sink, outcome: 'time-limit', batchBytes: 262_144,
-    wallMs: 15_000, cpuUserMs: 30, cpuSystemMs: 20,
-    compressedBytesRead: null, decodedBytes, sinkBytesProcessed,
-    sinkWritableLength: 16_384, sinkNeedDrain: true, writeCallbackWaitMs: 900,
-    sourceReadableEnded: false, sinkWritableFinished: false, sinkClosed: true,
-    cleanupStatus: sink === 'node-fs-file' ? 'removed' : 'not-created',
-    sourcePath: 'C:/private/archive.zip', entryName: 'private-entry',
-    error: 'private read error',
-  });
-  const comparison = safeZipBatcherComparison({
-    assetMatches: true, memorySourceVerified: true,
-    entrySequence: 12, compression: 'deflate', entryCompressedSize: 111_522_616,
-    entryUncompressedSize: 249_832_448, entryNonAsar: true, entryMatches: true,
-    batchBytes: 262_144, readHighWaterMarkBytes: 262_144, writeHighWaterMarkBytes: 16_384,
-    arms: [
-      sinkArm(1, 'memory-file', 'node-fs-file', 20_000, 19_000),
-      sinkArm(1, 'memory-discard', 'count-discard', 20_000, 20_000),
-      sinkArm(2, 'memory-discard', 'count-discard', 24_000, 24_000),
-      sinkArm(2, 'memory-file', 'node-fs-file', 24_000, 24_000),
-    ],
-  });
-  const [invalid] = safeZipBatcherComparison({
-    arms: [{
-      trial: 1, arm: 'C:/private/invalid-arm', sink: 'C:/private/sink',
-      batchBytes: 262_144, wallMs: 60_001, cpuUserMs: Number.MAX_SAFE_INTEGER,
-      cpuSystemMs: 'private', decodedBytes: 1_073_741_825,
-      sinkBytesProcessed: 1_073_741_825, sinkWritableLength: Number.MAX_SAFE_INTEGER,
-      sinkNeedDrain: 'private', writeCallbackWaitMs: 120_001,
-      cleanupStatus: 'private', sourcePath: 'C:/private/archive/entry.bin', error: 'private error',
-    }],
-  }).arms;
-  const serialized = JSON.stringify([comparison, invalid]);
-  for (const privateValue of [
-    'C:/private/archive.zip', 'C:/private/archive/entry.bin', 'C:/private/invalid-arm',
-    'C:/private/sink', 'private-entry', 'private read error', 'private error',
-  ]) assert.equal(serialized.includes(privateValue), false);
-  assert.deepEqual([invalid.arm, invalid.sink, invalid.batchBytes, invalid.wallMs, invalid.cpuUserMs,
-    invalid.cpuSystemMs, invalid.decodedBytes, invalid.sinkBytesProcessed, invalid.sinkWritableLength,
-    invalid.sinkNeedDrain, invalid.writeCallbackWaitMs, invalid.cleanupStatus, invalid.countersMatch], [
-    'unknown', 'unknown', null, null, null, null, null, null, null, null, null, 'unknown', null,
-  ]);
-  assert.equal(comparison.entryMatches, true);
-  assert.equal(comparison.memorySourceVerified, true);
-  assert.equal(comparison.measurementScope, 'verified-memory-deflate-file-vs-discard');
-  assert.equal(comparison.cacheCaveat, 'verified-buffer; filesystem-write-cache-not-reset');
-  assert.deepEqual(comparison.arms.map(({ trial, arm, batchBytes, sink, compressedBytesRead, decodedBytes, sinkBytesProcessed, sinkWritableLength, sinkNeedDrain, writeCallbackWaitMs, cleanupStatus }) =>
-    ({ trial, arm, batchBytes, sink, compressedBytesRead, decodedBytes, sinkBytesProcessed, sinkWritableLength, sinkNeedDrain, writeCallbackWaitMs, cleanupStatus })), [
-    { trial: 1, arm: 'memory-file', batchBytes: 262_144, sink: 'node-fs-file', compressedBytesRead: null, decodedBytes: 20_000, sinkBytesProcessed: 19_000, sinkWritableLength: 16_384, sinkNeedDrain: true, writeCallbackWaitMs: 900, cleanupStatus: 'removed' },
-    { trial: 1, arm: 'memory-discard', batchBytes: 262_144, sink: 'count-discard', compressedBytesRead: null, decodedBytes: 20_000, sinkBytesProcessed: 20_000, sinkWritableLength: 16_384, sinkNeedDrain: true, writeCallbackWaitMs: 900, cleanupStatus: 'not-created' },
-    { trial: 2, arm: 'memory-discard', batchBytes: 262_144, sink: 'count-discard', compressedBytesRead: null, decodedBytes: 24_000, sinkBytesProcessed: 24_000, sinkWritableLength: 16_384, sinkNeedDrain: true, writeCallbackWaitMs: 900, cleanupStatus: 'not-created' },
-    { trial: 2, arm: 'memory-file', batchBytes: 262_144, sink: 'node-fs-file', compressedBytesRead: null, decodedBytes: 24_000, sinkBytesProcessed: 24_000, sinkWritableLength: 16_384, sinkNeedDrain: true, writeCallbackWaitMs: 900, cleanupStatus: 'removed' },
-  ]);
-});
-
 
 test('portable smoke launches only after the ordinary Extract path is verified', async () => {
   const events = [];
