@@ -659,6 +659,58 @@ test('owner and captured prompt probes are bounded, safe, and diagnostic-only', 
   assert.match(automation, /outputLines\.map\(safeUiDiagnosticLine\)/);
 });
 
+test('native detail CPU evidence is bounded, private and best-effort', async () => {
+  const { safeQuitModalCpuLine, safeUiFailureOutcome } = await import('../scripts/quit-prompt-acceptance.mjs');
+  const line = safeQuitModalCpuLine([
+    { type: 'Browser', cpu: { percentCPUUsage: 12.34 }, pid: 123, name: 'private-browser' },
+    { type: 'Browser', cpu: { percentCPUUsage: 0.16 }, pid: 456, name: 'private-extra' },
+    { type: 'Tab', cpu: { percentCPUUsage: 1.2 }, pid: 789, name: 'private-tab' },
+    { type: 'GPU', cpu: { percentCPUUsage: 0.05 }, pid: 987, name: 'private-gpu' },
+    { type: 'Utility', cpu: { percentCPUUsage: 80 }, pid: 654, name: 'private-utility' },
+  ]);
+  assert.equal(line, 'TUS_QUIT_MODAL_CPU_TENTHS_PERCENT: browser=125,tab=12,gpu=1');
+  for (const privateValue of ['123', '456', '789', '987', '654', 'private-']) {
+    assert.equal(line.includes(privateValue), false);
+  }
+  assert.equal(
+    safeUiFailureOutcome([line, 'prompt-reader-timeout-phase-scan-complete']),
+    'prompt-reader-timeout-phase-scan-complete',
+    'CPU diagnostics never change a failed UIA outcome',
+  );
+  assert.equal(safeQuitModalCpuLine(null),
+    'TUS_QUIT_MODAL_CPU_TENTHS_PERCENT: browser=unknown,tab=unknown,gpu=unknown');
+  assert.equal(safeQuitModalCpuLine([
+    { type: 'Browser', cpu: { percentCPUUsage: Infinity } },
+    { type: 'Tab', cpu: { percentCPUUsage: 1000.1 } },
+    { type: 'GPU', cpu: { percentCPUUsage: 25 } },
+  ]), 'TUS_QUIT_MODAL_CPU_TENTHS_PERCENT: browser=unknown,tab=unknown,gpu=250');
+
+  const automation = await readFile(new URL('../scripts/quit-prompt-acceptance.mjs', import.meta.url), 'utf8');
+  const fixtureSetup = automation.slice(
+    automation.indexOf('export async function installSyntheticPromptFixture'),
+    automation.indexOf('export async function abortSyntheticPromptFixture'),
+  );
+  const mutationProbe = automation.slice(
+    automation.indexOf('async function assertModifiedPromptIsNotClicked'),
+    automation.indexOf('async function assertKnownStatusDetailIsRecognized'),
+  );
+  const startMetric = fixtureSetup.indexOf('app.getAppMetrics()');
+  const originalDialog = fixtureSetup.indexOf('state.original(window, actualOptions)');
+  const cleanup = mutationProbe.slice(mutationProbe.lastIndexOf('  } finally {'));
+  const endMetric = cleanup.indexOf('const metrics = app.getAppMetrics()');
+  const outputMetric = cleanup.indexOf('console.log(safeQuitModalCpuLine(cleanupSnapshot?.cpuMetrics))');
+  const dismissPrompt = cleanup.indexOf("ui('dismiss-test-prompt'");
+  assert.ok(startMetric >= 0 && startMetric < originalDialog,
+    'the baseline call sits immediately before the original native dialog');
+  assert.match(fixtureSetup, /expected\.fixtureKey === '__tusPromptTest' && expected\.modifiedField === 'detail'/);
+  assert.ok(endMetric >= 0 && endMetric < outputMetric && outputMetric < dismissPrompt,
+    'the final best-effort sample is emitted in cleanup before dismissing the pending prompt');
+  assert.match(cleanup, /if \(modifiedField === 'detail' && state\?\.cpuMetricsStarted === true\)[\s\S]*?try \{[\s\S]*?app\.getAppMetrics\(\)[\s\S]*?catch \{\}/);
+  assert.match(cleanup, /try \{ console\.log\(safeQuitModalCpuLine\(cleanupSnapshot\?\.cpuMetrics\)\); \} catch \{\}/);
+  assert.equal((automation.match(/app\.getAppMetrics\(\)/g) || []).length, 2,
+    'the detail probe uses one baseline and one final app metrics call');
+});
+
 test('UIA wrapper phases are flushed and safely reach mutation evidence', async () => {
   const windowsUI = await readFile(new URL('../scripts/windows-quit-prompt.ps1', import.meta.url), 'utf8');
   const automation = await readFile(new URL('../scripts/quit-prompt-acceptance.mjs', import.meta.url), 'utf8');
@@ -907,8 +959,10 @@ test('synthetic offline prompt abort is fail-closed for each body field and pres
         return originalPromise;
       },
     };
+    let appMetricsCalls = 0;
     const app = {
       isReady: () => true,
+      getAppMetrics: () => { appMetricsCalls++; throw new Error('private-metrics-error'); },
       evaluate: async (fn, args) => fn({ app, dialog, BrowserWindow }, args),
     };
 
@@ -933,6 +987,8 @@ test('synthetic offline prompt abort is fail-closed for each body field and pres
       const actualOptions = { ...passedOptions };
       delete actualOptions.signal;
       assert.equal(originalCalls, 1);
+      assert.equal(appMetricsCalls, modifiedField === 'detail' ? 1 : 0,
+        'a failed optional metrics read is attempted only for detail and does not block the native dialog');
       assert.strictEqual(fixturePromise, originalPromise, 'the fixture returns the original dialog Promise unchanged');
       assert.deepEqual(actualOptions, expectedOptions, 'the real offline quit state supplies the unmodified body field');
       assert.equal(passedOptions.signal instanceof AbortSignal, true);
