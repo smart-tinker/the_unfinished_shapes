@@ -652,7 +652,7 @@ test('owner and captured prompt probes are bounded, safe, and diagnostic-only', 
   assert.match(reader, /handle = \$WindowHandle\.ToInt64\(\)/);
   assert.match(reader, /promptWindowProbe\(expectedProcessId, expectedOwnerHandle, promptWindowHandle, timeout, out reason\)/);
   assert.match(reader, /PromptWindowProbeReason/);
-  assert.match(reader, /\$Apartment -eq 'MTA'[^\n]*PromptWindowProbeStatus -eq 'unknown'[^\n]*FromHandlePending/);
+  assert.match(reader, /\$Apartment -eq 'MTA'[^\n]*PromptWindowProbeStatus -eq 'unknown'\)\s*\{\s*\[Console\]::Out\.WriteLine\('TUS_UIA_DIAG: prompt-window-wm-null-reason=' \+ \$outputCapture\.PromptWindowProbeReason\)/);
   assert.match(reader, /ExpectedOwnerHandle, \$WindowHandle, \$ownerWindowProbe, \$promptWindowProbe/);
   assert.match(reader, /TUS_UIA_DIAG: owner-window-wm-null=/);
   assert.match(reader, /TUS_UIA_DIAG: prompt-window-wm-null=/);
