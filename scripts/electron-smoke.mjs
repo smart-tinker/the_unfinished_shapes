@@ -85,6 +85,7 @@ await withSmokeCleanup(async()=>{
  await page.locator('#find-codex').click();
  const disclosures=page.locator('#codex-results > details');
  const resultPaths=page.locator('#codex-results .codex-result-path');
+ await resultPaths.first().waitFor({state:'attached'});
  const pathMatches=await resultPaths.evaluateAll((nodes,expected)=>nodes.map(node=>node.textContent===expected),expectedCodexPath);
  assert.equal(pathMatches.filter(Boolean).length===1,true,'exactly one result matches the smoke fixture');
  const pathDisclosure=disclosures.nth(pathMatches.indexOf(true));
