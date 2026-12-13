@@ -37,7 +37,7 @@ export function rendererHarness() {
       addEventListener(name, listener) { this.listeners[name] = listener; },
       setAttribute(name, value) { this[name] = value; },
       replaceChildren(...children) { this.children = []; children.forEach(child => this.append(child)); },
-      append(child) { child.parent = this; this.children.push(child); },
+      append(...children) { children.forEach(child => { child.parent = this; this.children.push(child); }); },
       remove() { this.parent.children.splice(this.parent.children.indexOf(this), 1); },
       get firstElementChild() { return this.children[0]; },
     });
@@ -51,7 +51,7 @@ export function rendererHarness() {
     worldLightingPreview: null, lampLights: new Map(), previewLampLights: new Map(), updateWorldLighting: () => {}, updateLightingControls: () => {}, updateRemoveButton: () => {}, confirmPendingRemovals: () => {},
     agentBuildPreview: null, clearAgentBuildPreview: () => {}, updateAgentBuildPreviewControls: () => {}, poll: async () => {},
     window,
-    document: { createElement: () => element(`generated-${++sequence}`), activeElement: null, querySelector: () => null }, $: element,
+    document: { createElement: tag => { const node = element(`generated-${++sequence}`); node.tagName = String(tag).toUpperCase(); if (tag === 'details') node.open = false; return node; }, activeElement: null, querySelector: () => null }, $: element,
   });
   function run(code) { return vm.runInContext(code, context); }
   function load(start, end) {

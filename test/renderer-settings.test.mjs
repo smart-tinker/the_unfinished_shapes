@@ -292,3 +292,68 @@ test('Settings keeps update verification details in a native disclosure', async 
   const html = await readFile(new URL('../src/index.html', import.meta.url), 'utf8');
   assert.ok(html.includes('<details><summary>How update verification works</summary><p class="muted small">TUS checks published GitHub releases and verifies the package digest and build provenance before it can be opened.</p></details>'));
 });
+
+
+function codexSearchHarness(result, failure = null) {
+  const h = rendererHarness();
+  const calls = [];
+  h.context.window.tus = {
+    findCodex: async () => { calls.push('find'); if (failure) throw failure; return result; },
+    connectCodex: async () => { calls.push('connect'); },
+  };
+  h.context.bridge = h.context.window.tus;
+  h.load("$('find-codex').addEventListener('click', async () => {", "for(const [button,kind,input]");
+  return { h, calls };
+}
+
+test('Codex search distinguishes a complete empty result from an incomplete search', async () => {
+  for (const [incomplete, expected] of [
+    [false, 'No candidate was found in the searched locations. Choose a file manually.'],
+    [true, 'Search incomplete; no candidate was confirmed. Choose a file manually.'],
+  ]) {
+    const { h } = codexSearchHarness({ candidates: [], hints: [], incomplete });
+    await h.element('find-codex').listeners.click();
+    assert.equal(h.element('codex-search-status').textContent, expected);
+    assert.equal(h.element('codex-results').children.length, 0);
+    assert.equal(h.element('find-codex').disabled, false);
+  }
+});
+
+test('multiple Codex results keep paths collapsed and selecting a candidate does not connect', async () => {
+  const candidates = [
+    { label: 'Codex CLI', path: 'C:\\Users\\Player\\AppData\\Local\\OpenAI\\codex.exe' },
+    { label: 'Codex Desktop', path: 'C:\\Users\\Player\\AppData\\Local\\Programs\\Codex\\resources\\codex.exe' },
+  ];
+  const { h, calls } = codexSearchHarness({ candidates, hints: ['Windows warning'], incomplete: true });
+  await h.element('find-codex').listeners.click();
+  const results = h.element('codex-results');
+  const buttons = results.children.filter(node => node.tagName === 'BUTTON');
+  const disclosures = results.children.filter(node => node.tagName === 'DETAILS');
+  assert.equal(h.element('codex-search-status').textContent, 'Some locations could not be checked; results may be incomplete. Select a candidate or choose a file manually.');
+  assert.deepEqual(buttons.map(node => node.textContent), ['Select Codex CLI', 'Select Codex Desktop']);
+  assert.ok(buttons.every(node => node.type === 'button'));
+  assert.equal(disclosures.length, 2);
+  for (let i = 0; i < disclosures.length; i++) {
+    assert.equal(disclosures[i].open, false);
+    assert.equal(disclosures[i].children[0].tagName, 'SUMMARY');
+    assert.equal(disclosures[i].children[0].textContent, 'Show full local path');
+    assert.equal(disclosures[i].children[1].textContent, candidates[i].path);
+    assert.equal(buttons[i].textContent.includes(candidates[i].path), false);
+  }
+  buttons[1].listeners.click();
+  assert.equal(h.element('codex').value, candidates[1].path);
+  assert.equal(h.element('settings-message').textContent, 'Selected Codex Desktop. Connect to use it.');
+  assert.deepEqual(calls, ['find']);
+  assert.equal(results.children.some(node => node.textContent === 'Windows warning'), true);
+});
+
+test('Codex search errors show a short recovery action without exposing raw error paths', async () => {
+  const privatePath = 'C:\\Users\\Player\\Private\\codex.exe';
+  const { h, calls } = codexSearchHarness(null, new Error(privatePath));
+  await h.element('find-codex').listeners.click();
+  assert.equal(h.element('codex-search-status').textContent, 'Search could not finish. Choose a file manually or try again.');
+  assert.equal(h.element('codex-search-status').textContent.includes(privatePath), false);
+  assert.equal(h.element('codex-results').children.length, 0);
+  assert.equal(h.element('find-codex').disabled, false);
+  assert.deepEqual(calls, ['find']);
+});

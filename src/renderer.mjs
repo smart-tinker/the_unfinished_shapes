@@ -1307,14 +1307,19 @@ window.addEventListener('keydown', event => {
 });
 window.addEventListener('keyup', event => keys.delete(event.key.toLowerCase())); window.addEventListener('blur', () => keys.clear());
 $('find-codex').addEventListener('click', async () => {
-  const button=$('find-codex'),results=$('codex-results');button.disabled=true;results.textContent='Looking in known installation locations…';
+  const button=$('find-codex'),results=$('codex-results'),status=$('codex-search-status');button.disabled=true;results.replaceChildren();status.textContent='Searching known locations…';
   try {
-    const found=await bridge.findCodex();results.replaceChildren();
-    if(!found.candidates.length){const note=document.createElement('p');note.textContent='No native Codex executable found. You can choose its file manually.';results.append(note);}
-    for(const candidate of found.candidates){const choice=document.createElement('button');choice.type='button';choice.className='codex-candidate';const label=document.createElement('strong');label.textContent=candidate.label;const location=document.createElement('small');location.textContent=candidate.path;choice.append(label,location);choice.addEventListener('click',()=>{$('codex').value=candidate.path;$('settings-message').textContent='Selected '+candidate.label+'. Connect to use it.';});results.append(choice);}
+    const found=await bridge.findCodex(),candidates=found.candidates;results.replaceChildren();
+    status.textContent=found.incomplete
+      ? (candidates.length?'Some locations could not be checked; results may be incomplete. Select a candidate or choose a file manually.':'Search incomplete; no candidate was confirmed. Choose a file manually.')
+      : (candidates.length?candidates.length+' Codex candidate'+(candidates.length===1?'':'s')+' found. Select one or choose a file manually.':'No candidate was found in the searched locations. Choose a file manually.');
+    for(const candidate of candidates){
+      const choice=document.createElement('button');choice.type='button';choice.className='codex-candidate';const label=document.createElement('strong');label.textContent='Select '+candidate.label;choice.append(label);
+      choice.addEventListener('click',()=>{$('codex').value=candidate.path;$('settings-message').textContent='Selected '+candidate.label+'. Connect to use it.';});results.append(choice);
+      const disclosure=document.createElement('details'),summary=document.createElement('summary'),location=document.createElement('small');summary.textContent='Show full local path';location.className='codex-result-path';location.textContent=candidate.path;disclosure.append(summary,location);results.append(disclosure);
+    }
     for(const tip of found.hints||[]){const note=document.createElement('p');note.className='muted small';note.textContent=tip;results.append(note);}
-    if(found.incomplete){const note=document.createElement('p');note.textContent='Some locations could not be inspected. Manual selection is still available.';results.append(note);}
-  }catch(error){results.textContent=error.message;}finally{button.disabled=false;}
+  }catch{results.replaceChildren();status.textContent='Search could not finish. Choose a file manually or try again.';}finally{button.disabled=false;}
 });
 for(const [button,kind,input] of [['browse-codex','codex','codex'],['browse-workspace','workspace','workspace']])$(button).addEventListener('click',async()=>{try{const selected=await bridge.choosePath(kind);if(selected)$(input).value=selected;}catch(error){$('settings-message').textContent=error.message;}});
 function openSettings() {

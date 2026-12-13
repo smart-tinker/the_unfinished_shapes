@@ -29,7 +29,7 @@ test('finds PATH binary, deduplicates results and never executes it',async()=>{
     const ours=result.candidates.filter(c=>c.path===canonicalBinary);
     assert.equal(ours.length,1,`Expected one canonical candidate ${canonicalBinary}; found ${JSON.stringify(result.candidates)}`);assert.equal(ours[0].source,'path');
     await assert.rejects(fs.stat(path.join(root,'was-executed')),{code:'ENOENT'});
-    assert.ok(result.hints.some(h=>h.includes('does not verify')));
+    assert.equal(result.hints.some(h=>h.startsWith('No Codex executable found.')),false);
   } finally {await fs.rm(root,{recursive:true,force:true});}
 });
 
@@ -41,6 +41,7 @@ test('Windows npm shim resolves native optional package and never returns or rea
   assert.equal(result.candidates[0].source,'npm');
   assert.equal(fixture.reads.some(p=>p.endsWith('.cmd')),false);
   assert.equal(fixture.reads.some(p=>p.toLowerCase().includes('\\.codex\\')),false);
+  assert.ok(result.hints.some(h=>h.includes('Store apps are not searched')));
 });
 
 test('Windows nested optional package and legacy vendor layout are supported',async()=>{
@@ -71,7 +72,7 @@ test('search rejects relative PATH entries and bounds directory enumeration',asy
   const fixture=windowsFs([],{[root]:entries});
   const result=await findCodex({platform:'win32',arch:'x64',env:{PATH:'relative;;.;C:\\safe',LOCALAPPDATA:local},home:'C:\\User',fs:fixture.fs});
   assert.equal(result.incomplete,true);assert.equal(result.candidates.length,0);
-  assert.ok(result.hints.some(h=>h.includes('No Codex executable')));
+  assert.equal(result.hints.some(h=>h.startsWith('No Codex executable found.')),false);
   assert.ok(fixture.reads.every(p=>path.win32.isAbsolute(p)));
   assert.ok(fixture.reads.filter(p=>p.startsWith(root)&&p.endsWith('codex.exe')).length<=13);
 });
