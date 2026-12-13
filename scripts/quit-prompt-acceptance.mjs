@@ -39,6 +39,30 @@ export function safeUiTimingLine(line) {
   return typeof line === 'string' && (safeUiTimingPattern.test(line) || safeUiPhaseReceiptTimingPattern.test(line)) ? line : null;
 }
 
+export function safeQuitModalCpuLine(metrics) {
+  const valueFor = type => {
+    if (!Array.isArray(metrics)) return 'unknown';
+    const samples = metrics.filter(sample => sample?.type === type);
+    if (!samples.length) return 'unknown';
+    let total = 0;
+    for (const sample of samples) {
+      const value = sample?.cpu?.percentCPUUsage;
+      if (!Number.isFinite(value) || value < 0 || value > 1000) return 'unknown';
+      total += value;
+      if (!Number.isFinite(total) || total > 1000) return 'unknown';
+    }
+    const tenths = Math.round(total * 10);
+    return Number.isSafeInteger(tenths) && tenths >= 0 && tenths <= 10000 ? String(tenths) : 'unknown';
+  };
+  let browser = 'unknown', tab = 'unknown', gpu = 'unknown';
+  try {
+    browser = valueFor('Browser');
+    tab = valueFor('Tab');
+    gpu = valueFor('GPU');
+  } catch {}
+  return 'TUS_QUIT_MODAL_CPU_TENTHS_PERCENT: browser=' + browser + ',tab=' + tab + ',gpu=' + gpu;
+}
+
 const safeUiDiagnosticPattern = /^TUS_UIA_DIAG: (?:(?:owner-window-wm-null|prompt-window-wm-null)=(?:responsive|timeout|unknown)|prompt-window-wm-null-reason=(?:not-run-no-budget|identity-mismatch|ambiguous-native-result)|matcher-result=(?:received-before-deadline|unknown))$/;
 export function safeUiDiagnosticLine(line) {
   return typeof line === 'string' && safeUiDiagnosticPattern.test(line) ? line : null;
@@ -247,6 +271,7 @@ export async function installSyntheticPromptFixture(app, pid, ownerWindow, fixtu
       detail: null,
       buttons: null,
       response: null,
+      cpuMetricsStarted: false,
     };
     globalThis[expected.fixtureKey] = state;
     dialog.showMessageBox = (window, options) => {
@@ -281,6 +306,14 @@ export async function installSyntheticPromptFixture(app, pid, ownerWindow, fixtu
       state.originalCallCount++;
       let originalPromise;
       try {
+        if (expected.fixtureKey === '__tusPromptTest' && expected.modifiedField === 'detail') {
+          try {
+            if (typeof app.getAppMetrics === 'function') {
+              app.getAppMetrics();
+              state.cpuMetricsStarted = true;
+            }
+          } catch {}
+        }
         originalPromise = state.original(window, actualOptions);
       } catch (error) {
         if (invocation === 1) state.rejected = true;
@@ -533,11 +566,32 @@ async function assertModifiedPromptIsNotClicked(app, pid, modifiedField, ownerWi
     await cancelSyntheticPromptFixture(app, pid, '__tusPromptTest', ownerWindow, modifiedField);
     assert.equal(await app.evaluate(({ app }, expectedPid) => app.isReady() && process.pid === expectedPid, pid), true, 'rejecting a modified prompt leaves the same TUS main process running');
   } finally {
-    const pending = await app.evaluate(() => {
-      const state = globalThis.__tusPromptTest;
-      return state ? { invoked: state.invoked === true, processMatches: state.processMatches === true,
-        ownerWindowMatches: state.ownerWindowMatches === true, resolved: state.resolved === true } : null;
-    }).catch(() => null);
+    let cleanupSnapshot = null;
+    try {
+      cleanupSnapshot = await app.evaluate(({ app }, modifiedField) => {
+        const state = globalThis.__tusPromptTest;
+        let cpuMetrics = null;
+        if (modifiedField === 'detail' && state?.cpuMetricsStarted === true) {
+          try {
+            const metrics = app.getAppMetrics();
+            if (Array.isArray(metrics)) {
+              cpuMetrics = metrics
+                .filter(metric => ['Browser', 'Tab', 'GPU'].includes(metric?.type))
+                .map(metric => ({ type: metric.type, cpu: { percentCPUUsage: metric?.cpu?.percentCPUUsage } }));
+            }
+          } catch {}
+        }
+        return {
+          pending: state ? { invoked: state.invoked === true, processMatches: state.processMatches === true,
+            ownerWindowMatches: state.ownerWindowMatches === true, resolved: state.resolved === true } : null,
+          cpuMetrics,
+        };
+      }, modifiedField);
+    } catch {}
+    if (modifiedField === 'detail') {
+      try { console.log(safeQuitModalCpuLine(cleanupSnapshot?.cpuMetrics)); } catch {}
+    }
+    const pending = cleanupSnapshot?.pending ?? null;
     if (pending?.invoked && pending.processMatches && pending.ownerWindowMatches && !pending.resolved) {
       try { await ui('dismiss-test-prompt', pid, undefined, 'MTA', ownerWindow.handleHex); } catch {}
     }
