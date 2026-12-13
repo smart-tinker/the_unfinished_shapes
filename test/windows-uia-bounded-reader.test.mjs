@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
+import { performance } from 'node:perf_hooks';
 import { fileURLToPath } from 'node:url';
 import { safeUiTimingLine } from '../scripts/quit-prompt-acceptance.mjs';
 
@@ -47,6 +48,7 @@ const safeControlMarkers = new Set([
 ]);
 
 const safeDiagnosticMarkers = new Set([
+  'TUS_UIA_TEST: script-start',
   'TUS_UIA_TEST: result=timeout-phase-child-start',
   'TUS_UIA_TEST: result=timeout-phase-fromhandle-start',
   'TUS_UIA_TEST: result=timeout-phase-next-sibling-done-63',
@@ -99,10 +101,52 @@ const safeDiagnosticMarkers = new Set([
   'TUS_UIA_PAYLOAD_TEST: malformed-sentinel=absent',
 ]);
 
+const safePreReaderTimingPattern = /^TUS_UIA_TEST: pre-reader-ms=(?:0|[1-9]\d{0,5})$/;
+
 function safeDiagnosticOutput(output) {
   return output.split(/\r?\n/).map(line =>
-    safeDiagnosticMarkers.has(line) ? line : safeUiTimingLine(line)
+    safeDiagnosticMarkers.has(line) || safePreReaderTimingPattern.test(line) ? line : safeUiTimingLine(line)
   ).filter(Boolean).join('\n');
+}
+
+function preReaderMilliseconds(output) {
+  const matches = [...output.matchAll(/^TUS_UIA_TEST: pre-reader-ms=(0|[1-9]\d{0,5})$/gm)];
+  return matches.length === 1 ? Number(matches[0][1]) : null;
+}
+
+function formatSafeMilliseconds(value) {
+  return Number.isSafeInteger(value) && value >= 0 && value <= 999999 ? String(value) : 'unknown';
+}
+
+function execFileWithTiming(file, args, options) {
+  const startedAt = performance.now();
+  const timings = { spawnMs: null, stdoutFirstLineMs: null, closeMs: null, nodeReturnMs: null };
+  const elapsed = () => {
+    const value = Math.round(performance.now() - startedAt);
+    return Number.isSafeInteger(value) && value >= 0 && value <= 999999 ? value : null;
+  };
+
+  return new Promise(resolve => {
+    const child = execFile(file, args, options, (error, stdout, stderr) => {
+      timings.nodeReturnMs = elapsed();
+      resolve({ error, stdout: String(stdout ?? ''), stderr: String(stderr ?? ''), timings });
+    });
+    child.once('spawn', () => { timings.spawnMs = elapsed(); });
+    child.stdout?.on('data', chunk => {
+      if (timings.stdoutFirstLineMs === null && String(chunk).includes('\n')) {
+        timings.stdoutFirstLineMs = elapsed();
+      }
+    });
+    child.once('close', () => { timings.closeMs = elapsed(); });
+  });
+}
+
+function formatEmitMatcherTimingLine({ spawnMs, stdoutFirstLineMs, closeMs, nodeReturnMs }, preReaderMs) {
+  return 'TUS_UIA_TEST_TIMING: spawn-ms=' + formatSafeMilliseconds(spawnMs) +
+    ',stdout-first-line-ms=' + formatSafeMilliseconds(stdoutFirstLineMs) +
+    ',pre-reader-ms=' + formatSafeMilliseconds(preReaderMs) +
+    ',close-ms=' + formatSafeMilliseconds(closeMs) +
+    ',node-return-ms=' + formatSafeMilliseconds(nodeReturnMs);
 }
 
 test('safe UI timing output retains only bounded phase labels and durations', () => {
@@ -135,6 +179,27 @@ test('safe UI timing output retains only bounded phase labels and durations', ()
     'TUS_UIA_TIMING: reader-wait-ms=12 C:\\\\private',
     'C:\\\\private\\\\path',
   ]) assert.equal(safeUiTimingLine(line), null);
+});
+
+test('UIA timing diagnostics stay bounded and private', () => {
+  const valid = 'TUS_UIA_TEST: pre-reader-ms=999999';
+  assert.equal(safeDiagnosticOutput('TUS_UIA_TEST: pre-reader-ms=0'), 'TUS_UIA_TEST: pre-reader-ms=0');
+  assert.equal(safeDiagnosticOutput(valid), valid);
+  assert.equal(preReaderMilliseconds(valid), 999999);
+  assert.equal(preReaderMilliseconds(valid + '\n' + valid), null);
+  assert.equal(preReaderMilliseconds(''), null);
+  for (const line of [
+    'TUS_UIA_TEST: pre-reader-ms=00',
+    'TUS_UIA_TEST: pre-reader-ms=1000000',
+    'TUS_UIA_TEST: pre-reader-ms=-1',
+    'TUS_UIA_TEST: pre-reader-ms=1 C:\\private',
+    'C:\\private\\payload',
+  ]) assert.equal(safeDiagnosticOutput(line), '');
+  const timingLine = formatEmitMatcherTimingLine({
+    spawnMs: 0, stdoutFirstLineMs: 999999, closeMs: null, nodeReturnMs: 1000000, raw: 'C:\\private\\payload',
+  }, null);
+  assert.equal(timingLine, 'TUS_UIA_TEST_TIMING: spawn-ms=0,stdout-first-line-ms=999999,pre-reader-ms=unknown,close-ms=unknown,node-return-ms=unknown');
+  assert.equal(timingLine.includes('private'), false);
 });
 
 test('allowlist output drops an unapproved sentinel', () => {
@@ -252,12 +317,15 @@ test('allowlisted matcher result receipt does not turn a hung UIA child into suc
   const startedAt = Date.now();
   let stdout = '';
   let stderr = '';
+  let timings = { spawnMs: null, stdoutFirstLineMs: null, closeMs: null, nodeReturnMs: null };
   let processFailed = false;
   try {
-    ({ stdout, stderr } = await run('powershell.exe', [
+    const result = await execFileWithTiming('powershell.exe', [
       '-NoLogo', '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass',
       '-File', readerTest, '-EmitMatcherResult',
-    ], { timeout: 35000, windowsHide: true }));
+    ], { timeout: 35000, windowsHide: true });
+    ({ stdout, stderr, timings } = result);
+    processFailed = Boolean(result.error);
   } catch (error) {
     processFailed = true;
     stdout = String(error?.stdout ?? '');
@@ -265,13 +333,24 @@ test('allowlisted matcher result receipt does not turn a hung UIA child into suc
   }
   const safeOutput = safeDiagnosticOutput(stdout);
   console.log(safeOutput || 'TUS_UIA_DIAG: no-safe-markers');
+  console.log(formatEmitMatcherTimingLine(timings, preReaderMilliseconds(safeOutput)));
 
   assert.ok(Date.now() - startedAt < 8000, 'the 6.5-second timeout and cleanup stay bounded');
   assert.equal(processFailed, false, 'the production reader fixture exits successfully');
+  assert.match(safeOutput, /^TUS_UIA_TEST: script-start$/m,
+    'the Node first-line timestamp is anchored to the bounded fixture marker');
+  assert.match(safeOutput, /^TUS_UIA_TEST: pre-reader-ms=(?:0|[1-9]\d{0,5})$/m,
+    'PowerShell records bounded setup time before entering the reader');
   assert.match(safeOutput, /^TUS_UIA_TEST: result=timeout-phase-scan-complete$/m,
     'an unfinished child remains a timeout even after its matcher result is observed');
   assert.match(safeOutput, /^TUS_UIA_DIAG: matcher-result=received-before-deadline$/m,
     'the callback records only timely receipt of an allowlisted matcher result');
+  assert.match(safeOutput, /^TUS_UIA_DIAG: kill-returned$/m, 'the timed-out fixture child is killed');
+  assert.match(safeOutput, /^TUS_UIA_DIAG: reap-completed$/m, 'the timed-out fixture child is reaped');
+  assert.match(safeOutput, /^TUS_UIA_DIAG: process-exited$/m, 'the fixture process exits before return');
+  assert.match(safeOutput, /^TUS_UIA_DIAG: stdout-eof-completed$/m, 'the redirected output reaches EOF');
+  const readerWait = safeOutput.match(/^TUS_UIA_TIMING: reader-wait-ms=(\d{1,6})$/m);
+  assert.ok(readerWait && Number(readerWait[1]) <= 6500, 'the production reader wait stays within 6500ms');
   assert.equal(stdout.includes('TUS_UIA_CHILD: mismatch'), false,
     'the actual matcher result is never printed by the parent diagnostic');
 });

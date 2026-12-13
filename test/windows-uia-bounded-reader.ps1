@@ -1,5 +1,10 @@
 param([switch]$EmitMatcherResult)
 $ErrorActionPreference = 'Stop'
+if ($EmitMatcherResult) {
+  $preReaderWatch = [Diagnostics.Stopwatch]::StartNew()
+  [Console]::Out.WriteLine('TUS_UIA_TEST: script-start')
+  [Console]::Out.Flush()
+}
 Add-Type -TypeDefinition @'
 public static class TusWindowLookup {
   public static string ProbeExpectedOwnerWindow(int expectedProcessId, string expectedOwnerHandle, uint timeoutMilliseconds) {
@@ -49,6 +54,14 @@ Start-Sleep -Seconds 30
 [Console]::Out.Flush()
 Start-Sleep -Seconds 30
 '@
+}
+if ($EmitMatcherResult) {
+  $preReaderWatch.Stop()
+  $preReaderMilliseconds = $preReaderWatch.ElapsedMilliseconds
+  if ($preReaderMilliseconds -ge 0 -and $preReaderMilliseconds -le 999999) {
+    [Console]::Out.WriteLine("TUS_UIA_TEST: pre-reader-ms=$preReaderMilliseconds")
+    [Console]::Out.Flush()
+  }
 }
 $watch = [Diagnostics.Stopwatch]::StartNew()
 $result = Get-UiaPromptBodyResult -WindowHandle ([IntPtr]::Zero) -ExpectedMessages @('fixture-message') -ExpectedDetails @('fixture-detail') -GoalStatusPrefix 'fixture-prefix' -ExpectedProcessId 0 -ExpectedOwnerHandle '0' -ChildScriptOverride $testChildScript
