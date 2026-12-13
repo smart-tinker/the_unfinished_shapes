@@ -1,12 +1,13 @@
-param([switch]$EmitMatcherResult)
+param([switch]$EmitMatcherResult, [switch]$EmitFromHandleDoneUnknown)
 $ErrorActionPreference = 'Stop'
 Add-Type -TypeDefinition @'
 public static class TusWindowLookup {
   public static string ProbeExpectedOwnerWindow(int expectedProcessId, string expectedOwnerHandle, uint timeoutMilliseconds) {
     return "unknown";
   }
+  public static string PromptWindowProbeReason = "not-run-no-budget";
   public static string ProbeExpectedPromptWindow(int expectedProcessId, string expectedOwnerHandle, System.IntPtr promptWindowHandle, uint timeoutMilliseconds, out string reason) {
-    reason = "not-run-no-budget";
+    reason = PromptWindowProbeReason;
     return "unknown";
   }
 }
@@ -21,6 +22,7 @@ function Write-UiaPhaseMarker {
   }
 }
 . (Join-Path $PSScriptRoot '..\scripts\windows-uia-child-reader.ps1')
+if ($EmitFromHandleDoneUnknown) { [TusWindowLookup]::PromptWindowProbeReason = 'identity-mismatch' }
 if ($EmitMatcherResult) {
   $testChildScript = @'
 [Console]::Out.WriteLine('TUS_UIA_CHILD: phase-child-start')
@@ -32,6 +34,24 @@ if ($EmitMatcherResult) {
 [Console]::Out.WriteLine('TUS_UIA_CHILD: mismatch')
 [Console]::Out.Flush()
 Start-Sleep -Seconds 30
+'@
+} elseif ($EmitFromHandleDoneUnknown) {
+  $testChildScript = @'
+[Console]::Out.WriteLine('TUS_UIA_CHILD: phase-child-start')
+[Console]::Out.Flush()
+[Console]::Out.WriteLine('TUS_UIA_CHILD: phase-fromhandle-start')
+[Console]::Out.Flush()
+Start-Sleep -Milliseconds 250
+[Console]::Out.WriteLine('TUS_UIA_CHILD: phase-fromhandle-done')
+[Console]::Out.Flush()
+[Console]::Out.WriteLine('TUS_UIA_CHILD: phase-first-child-start')
+[Console]::Out.Flush()
+[Console]::Out.WriteLine('TUS_UIA_CHILD: phase-first-child-done')
+[Console]::Out.Flush()
+[Console]::Out.WriteLine('TUS_UIA_CHILD: phase-scan-complete')
+[Console]::Out.Flush()
+[Console]::Out.WriteLine('TUS_UIA_CHILD: mismatch')
+[Console]::Out.Flush()
 '@
 } else {
   $testChildScript = @'
