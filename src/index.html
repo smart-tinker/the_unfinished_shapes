@@ -26,7 +26,7 @@
 <form id="settings-form">
 <div class="eyebrow">WORKSHOP SETTINGS</div>
 <h2>Settings</h2>
-<p class="muted">Codex runs on this computer and sends gameplay actions to the world server.</p>
+<p class="muted">Codex runs on this device. Game actions use your player permissions.</p>
 <section id="settings-codex" class="settings-section" aria-labelledby="settings-codex-heading">
 <h3 id="settings-codex-heading">Codex</h3>
 <p id="settings-codex-status" class="muted small" role="status" aria-live="polite">Codex is not connected</p>
@@ -35,11 +35,12 @@
 <button id="browse-workspace" type="button" class="quiet">Choose folder…</button>
 <label>Codex executable<input id="codex" placeholder="C:\…\codex.exe" autocomplete="off"></label>
 <div class="path-actions"><button id="find-codex" type="button" class="quiet">Find installed Codex</button><button id="browse-codex" type="button" class="quiet">Choose file…</button></div>
-<div id="codex-results" class="codex-results" role="status" aria-live="polite"></div>
-<details><summary>Codex details</summary><p class="muted small">Search checks PATH and common Codex, npm and editor installation folders. It does not run discovered files. Select a candidate, then Connect to check compatibility.</p></details>
+<p id="codex-search-status" class="muted small" role="status" aria-live="polite"></p>
+<div id="codex-results" class="codex-results" role="group" aria-label="Codex search results"></div>
+<details><summary>Search and connection details</summary><p class="muted small">Search checks PATH and common install locations; it never runs files or reads credentials, configuration, or conversations. Select a candidate, then Connect to check compatibility.</p></details>
 <label class="check-label"><input id="new-game-thread" type="checkbox" aria-describedby="conversation-tools-note"> Create a new game conversation</label>
-<p id="conversation-tools-note" class="muted small">Use this only to start a separate conversation with current game tools.</p>
-<details><summary>Conversation history</summary><p class="muted small">Existing conversations retain the tools registered when they were created. To use updated game tools, explicitly select “Create a new game conversation”. Otherwise the saved conversation resumes by ID. Creating a new conversation preserves the old conversation and its history.</p></details>
+<p id="conversation-tools-note" class="muted small">Starts separately; your saved conversation is kept.</p>
+<details><summary>Conversation history</summary><p class="muted small">Leave unchecked to resume by ID. New conversations use current tools; the saved conversation keeps its original tools and history.</p></details>
 <div class="settings-actions"><button id="connect" type="submit" class="primary">Connect Codex</button></div>
 <div id="settings-message" class="feedback" role="status" aria-live="polite"></div>
 </section>

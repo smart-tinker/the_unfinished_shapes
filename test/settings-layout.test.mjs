@@ -3,6 +3,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 
 const html = readFileSync(new URL('../src/index.html', import.meta.url), 'utf8');
+const css = readFileSync(new URL('../src/style.css', import.meta.url), 'utf8');
 
 function section(id) {
   const start = html.indexOf(`<section id="${id}"`);
@@ -22,6 +23,10 @@ test('Settings keeps Codex, world, and graphics controls in separate labelled se
   assert.match(codex, /id="workspace"/);
   assert.match(codex, /id="codex"/);
   assert.match(codex, /id="connect"/);
+  assert.match(html, /Codex runs on this device\. Game actions use your player permissions\./);
+  assert.match(codex, /id="codex-search-status"[^>]*role="status"[^>]*aria-live="polite"/);
+  assert.match(codex, /id="codex-results"[^>]*role="group"[^>]*aria-label="Codex search results"/);
+  assert.doesNotMatch(codex, /id="codex-results"[^>]*aria-live=/);
 
   assert.match(world, /aria-labelledby="settings-world-heading"/);
   assert.match(world, /<h3 id="settings-world-heading">World<\/h3>/);
@@ -36,8 +41,15 @@ test('Settings keeps Codex, world, and graphics controls in separate labelled se
 
 test('long Codex instructions are available in a native keyboard-accessible disclosure', () => {
   const codex = section('settings-codex');
-  assert.match(codex, /<details>[\s\S]*?<summary>Codex details<\/summary>[\s\S]*?Search checks PATH[\s\S]*?<\/details>/);
-  assert.match(codex, /<details>[\s\S]*?<summary>Conversation history<\/summary>[\s\S]*?preserves the old conversation[\s\S]*?<\/details>/);
+  assert.match(codex, /<details>[\s\S]*?<summary>Search and connection details<\/summary>[\s\S]*?never runs files or reads credentials[\s\S]*?check compatibility[\s\S]*?<\/details>/);
+  assert.match(codex, /aria-describedby="conversation-tools-note"/);
+  assert.match(codex, /Starts separately; your saved conversation is kept\./);
+  assert.match(codex, /<details>[\s\S]*?<summary>Conversation history<\/summary>[\s\S]*?resume by ID[\s\S]*?keeps its original tools and history[\s\S]*?<\/details>/);
+});
+
+test('full local path can wrap when its disclosure is opened without creating inner scrolling', () => {
+  assert.ok(css.includes('.codex-result-path{display:block;overflow-wrap:anywhere;'));
+  assert.ok(css.includes('#settings .codex-results{max-height:none;margin:0;overflow:visible}'));
 });
 
 test('Codex status and recovery guidance are clearly announced in Settings', () => {

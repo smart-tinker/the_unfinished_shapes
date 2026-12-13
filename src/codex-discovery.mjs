@@ -114,12 +114,7 @@ export async function findCodex({platform = process.platform, arch = process.arc
       for (const binaryFolder of binaryFolders) await add(p.join(root,extension,'bin',binaryFolder,executable),'vscode','Codex · VS Code extension CLI');
     }
   }
-  const hints = [
-    'Search only checks PATH and common installation folders. It does not run Codex or access credentials, configuration or conversations.',
-    'Choose a candidate explicitly. Finding a file does not verify its version or app-server compatibility; Connect performs the protocol check.',
-  ];
-  if (!candidates.length) hints.push('No Codex executable found. Install Codex CLI/Desktop, then search again, or browse to its executable manually.');
-  if (platform === 'win32') hints.push('For npm installations choose the native codex.exe, not codex.cmd or the Desktop launcher. Microsoft Store package discovery is not included; browse to the bundled CLI if it is not found.');
-  if (incomplete) hints.push('Some paths were inaccessible or search limits were reached. Results may be incomplete; you can choose a path manually.');
+  const hints = [];
+  if (platform === 'win32') hints.push('Windows search finds native codex.exe, not npm or Desktop launchers. Store apps are not searched; browse to the bundled CLI if needed.');
   return {candidates,hints,incomplete};
 }
