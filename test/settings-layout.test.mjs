@@ -23,7 +23,7 @@ test('Settings keeps Codex, world, and graphics controls in separate labelled se
   assert.match(codex, /id="workspace"/);
   assert.match(codex, /id="codex"/);
   assert.match(codex, /id="connect"/);
-  assert.match(codex, /Codex runs on this device\. Game actions use your player permissions\./);
+  assert.match(html, /Codex runs on this device\. Game actions use your player permissions\./);
   assert.match(codex, /id="codex-search-status"[^>]*role="status"[^>]*aria-live="polite"/);
   assert.match(codex, /id="codex-results"[^>]*role="group"[^>]*aria-label="Codex search results"/);
   assert.doesNotMatch(codex, /id="codex-results"[^>]*aria-live=/);

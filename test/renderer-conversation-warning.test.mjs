@@ -24,10 +24,11 @@ test('settings explains creation-time tool schemas and history preservation besi
   assert.ok(checkbox); assert.doesNotMatch(checkbox, /\bchecked\b/);
   assert.match(checkbox, /aria-describedby="conversation-tools-note"/);
   const note = html.match(/<p id="conversation-tools-note"[^>]*>(.*?)<\/p>/)?.[1];
-  assert.match(note, /current game tools/);
+  assert.match(note, /Starts separately; your saved conversation is kept\./);
   const history = html.match(/<details><summary>Conversation history<\/summary>(.*?)<\/details>/)?.[1];
-  assert.match(history, /retain the tools registered when they were created/);
-  assert.match(history, /explicitly select/); assert.match(history, /preserves the old conversation and its history/);
+  assert.match(history, /Leave unchecked to resume by ID/);
+  assert.match(history, /New conversations use current tools/);
+  assert.match(history, /saved conversation keeps its original tools and history/);
 });
 
 test('successful resume warns once without changing thread or opting into a new conversation', async () => {
