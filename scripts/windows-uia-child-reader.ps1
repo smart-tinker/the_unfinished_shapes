@@ -615,7 +615,7 @@ public sealed class TusUiaOutputCapture
       if ($outputCapture.FromHandleObserved) {
         [Console]::Out.WriteLine('TUS_UIA_DIAG: owner-window-wm-null=' + $outputCapture.OwnerWindowProbeStatus)
         [Console]::Out.WriteLine('TUS_UIA_DIAG: prompt-window-wm-null=' + $outputCapture.PromptWindowProbeStatus)
-        if ($Apartment -eq 'MTA' -and $outputCapture.PromptWindowProbeStatus -eq 'unknown' -and $outputCapture.FromHandlePending) {
+        if ($Apartment -eq 'MTA' -and $outputCapture.PromptWindowProbeStatus -eq 'unknown') {
           [Console]::Out.WriteLine('TUS_UIA_DIAG: prompt-window-wm-null-reason=' + $outputCapture.PromptWindowProbeReason)
         }
         [Console]::Out.Flush()

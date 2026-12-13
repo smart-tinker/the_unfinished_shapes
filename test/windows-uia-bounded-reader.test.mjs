@@ -51,6 +51,7 @@ const safeDiagnosticMarkers = new Set([
   'TUS_UIA_TEST: result=timeout-phase-fromhandle-start',
   'TUS_UIA_TEST: result=timeout-phase-next-sibling-done-63',
   'TUS_UIA_TEST: result=timeout-phase-scan-complete',
+  'TUS_UIA_TEST: result=mismatch',
   'TUS_UIA_DIAG: matcher-result=received-before-deadline',
   'TUS_UIA_DIAG: matcher-result=unknown',
   'TUS_UIA: ui-child-killing',
@@ -84,6 +85,9 @@ const safeDiagnosticMarkers = new Set([
   'TUS_UIA_DIAG: prompt-window-wm-null=responsive',
   'TUS_UIA_DIAG: prompt-window-wm-null=timeout',
   'TUS_UIA_DIAG: prompt-window-wm-null=unknown',
+  'TUS_UIA_DIAG: prompt-window-wm-null-reason=identity-mismatch',
+  'TUS_UIA_DIAG: prompt-window-wm-null-reason=ambiguous-native-result',
+  'TUS_UIA_DIAG: prompt-window-wm-null-reason=not-run-no-budget',
   'TUS_UIA_PROBE_TEST: owner-responsive',
   'TUS_UIA_PROBE_TEST: blocked-prompt-entered',
   'TUS_UIA_PROBE_TEST: stale-zero-unknown',
@@ -246,6 +250,37 @@ test('bounded UIA child preserves only a complete safe phase after kill and reap
     'the production reader emits both safe payload timing components');
   assert.equal(/UNAPPROVED_PROMPT_TEST_PAYLOAD|phase-unapproved-test-output|phase-payload-read-start-partial/.test(stdout + stderr), false,
     'arbitrary and unterminated child output is never surfaced');
+});
+
+
+test('MTA UIA reader reports a safe unknown prompt reason after FromHandle completes', { skip: process.platform !== 'win32' }, async () => {
+  let stdout = '';
+  let stderr = '';
+  let processFailed = false;
+  try {
+    ({ stdout, stderr } = await run('powershell.exe', [
+      '-NoLogo', '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass',
+      '-File', readerTest, '-EmitFromHandleDoneUnknown',
+    ], { timeout: 15000, windowsHide: true }));
+  } catch (error) {
+    processFailed = true;
+    stdout = String(error?.stdout ?? '');
+    stderr = String(error?.stderr ?? '');
+  }
+  const safeOutput = safeDiagnosticOutput(stdout);
+  console.log(safeOutput || 'TUS_UIA_DIAG: no-safe-markers');
+
+  assert.equal(processFailed, false, 'the controlled MTA reader fixture exits successfully');
+  assert.match(safeOutput, /^TUS_UIA_TEST: result=mismatch$/m,
+    'the diagnostic does not change the child matcher result');
+  assert.match(safeOutput, /^TUS_UIA_TIMING: fromhandle-ms=\d{1,6}$/m,
+    'FromHandle completion is observed before the final diagnostic');
+  assert.match(safeOutput, /^TUS_UIA_DIAG: prompt-window-wm-null=unknown$/m,
+    'the controlled prompt probe remains unknown');
+  assert.match(safeOutput, /^TUS_UIA_DIAG: prompt-window-wm-null-reason=identity-mismatch$/m,
+    'the safe reason is emitted after FromHandle has completed');
+  assert.equal(/UNAPPROVED_PROMPT_TEST_PAYLOAD|[A-Z]:\\/i.test(stdout + stderr), false,
+    'the fixture does not expose raw values or paths');
 });
 
 test('allowlisted matcher result receipt does not turn a hung UIA child into success or a click', { skip: process.platform !== 'win32' }, async () => {
