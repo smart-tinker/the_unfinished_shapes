@@ -1,6 +1,6 @@
 import { _electron as electron } from 'playwright-core';
 import assert from 'node:assert/strict';
-import { access, mkdir, mkdtemp, readFile, readdir, rm } from 'node:fs/promises';
+import { access, mkdir, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
 import { observeGraphics, closeSmokeApp, withSmokeCleanup } from './graphics-smoke.mjs';
 import { waitForUninstall } from './windows-uninstall.mjs';
 import { execFile } from 'node:child_process';
@@ -59,6 +59,15 @@ const settingsFixture = {
   serverUrl: '', threadId: 'saved-game-thread-fixture', agentControlThreadId: 'saved-game-thread-fixture', agentModelId: 'qwen3-local-cpu', agentEffort: 'medium', token: 'test-value-that-must-not-be-saved'
 };
 if (!handoffMode) await mkdir(settingsFixture.workspacePath, { recursive: true });
+const codexSearchBin = path.join(work, 'codex-search');
+const codexSearchExecutable = path.join(codexSearchBin, 'codex.exe');
+if (!handoffMode) {
+  await mkdir(codexSearchBin, { recursive: true });
+  await writeFile(codexSearchExecutable, '');
+}
+// Repeated fixture paths trigger the existing 64-entry incomplete-search warning.
+const systemPath = Object.entries(process.env).find(([key]) => key.toLowerCase() === 'path')?.[1] || '';
+const codexSearchPath = [codexSearchBin, ...Array(64).fill(codexSearchBin), systemPath].join(path.delimiter);
 let instance, graphics, gpu;
 function checkHandoff(name, matches, message) {
   if (handoffMode) console.log('TUS_INSTALLER_HANDOFF check=' + name + ':' + (matches ? 'match' : 'mismatch'));
@@ -66,12 +75,17 @@ function checkHandoff(name, matches, message) {
   catch (error) { error.tusHandoffCheck = name; throw error; }
 }
 if (handoffMode) assert.equal(installDir.toLowerCase(), path.resolve(windowsInstallerHandoffInstallDir(process.env.LOCALAPPDATA)).toLowerCase(), 'installer handoff uses the pinned product install directory');
-async function launch(executablePath, label, { realQuitPrompt = false } = {}) {
+async function launch(executablePath, label, { realQuitPrompt = false, codexSearchFixture = false } = {}) {
   let handoffCheck = 'startup-health';
   try {
     gpu = await createGpuDiagnostics(label);
     // Use an explicit software renderer on the GPU-less runner, as in Linux CI.
-    instance = await electron.launch({ executablePath, args: ['--no-sandbox', '--use-gl=angle', '--use-angle=swiftshader', ...(realQuitPrompt ? [] : ['--tus-smoke-confirm-quit']), ...gpu.args], env: { ...process.env, TUS_DATA_DIR: handoffMode ? dataDir : '' }, timeout: 45000 });
+    const appEnv = { ...process.env, TUS_DATA_DIR: handoffMode ? dataDir : '' };
+    if (codexSearchFixture) {
+      const pathKey = Object.keys(appEnv).find(key => key.toLowerCase() === 'path') || 'PATH';
+      appEnv[pathKey] = codexSearchPath;
+    }
+    instance = await electron.launch({ executablePath, args: ['--no-sandbox', '--use-gl=angle', '--use-angle=swiftshader', ...(realQuitPrompt ? [] : ['--tus-smoke-confirm-quit']), ...gpu.args], env: appEnv, timeout: 45000 });
     await gpu.attach(instance);
     const page = await instance.firstWindow();
     graphics = await observeGraphics(page, { label });
@@ -173,7 +187,7 @@ if (handoffMode) {
   await withSmokeCleanup(async () => {
   // A genuinely clean first install must launch before any profile directory exists.
   await run(installer, ['/S', `/D=${installDir}`], { timeout: 180000 });
-  let page = await launch(path.join(installDir, 'TheUnfinishedShapes.exe'), 'clean install');
+  let page = await launch(path.join(installDir, 'TheUnfinishedShapes.exe'), 'clean install', { codexSearchFixture: !handoffMode });
   graphics.phase('clean settings and world');
   const cleanSettings = await page.evaluate(() => window.tus.loadSettings());
   assert.equal(cleanSettings.workspacePath || '', '');
@@ -235,6 +249,49 @@ if (handoffMode) {
   });
   assert.deepEqual(testWindowSize, [1000, 700], 'the minimum supported window size is applied');
   await page.waitForFunction(() => innerWidth <= 1000 && innerHeight <= 700);
+  if (!handoffMode) {
+    graphics.phase('Codex focus outline after incomplete search');
+    await page.locator('#settings-open').click();
+    await page.locator('#find-codex').click();
+    const resultPaths = page.locator('#codex-results .codex-result-path');
+    await resultPaths.first().waitFor({ state: 'attached' });
+    await page.waitForFunction(() => /incomplete/i.test(document.querySelector('#codex-search-status')?.textContent || ''));
+    const candidate = page.locator('#codex-results > button.codex-candidate').first();
+    await candidate.waitFor({ state: 'visible' });
+    await page.locator('#settings-close').click();
+    await page.locator('#settings-open').click();
+    assert.equal(await candidate.isVisible(), true, 'the Codex result remains available after Cancel and reopen');
+    assert.match(await page.locator('#codex-search-status').innerText(), /incomplete/i, 'the incomplete-search warning remains visible after reopen');
+    const resultsOverflow = await page.locator('#codex-results').evaluate(element => {
+      const style = getComputedStyle(element);
+      return { x: style.overflowX, y: style.overflowY };
+    });
+    assert.deepEqual(resultsOverflow, { x: 'visible', y: 'visible' }, 'Codex results do not clip the focus outline');
+    await page.locator('#settings').evaluate(dialog => { dialog.scrollTop = 0; });
+    await page.locator('#workspace').focus();
+    for (let tab = 0; tab < 5; tab++) await page.keyboard.press('Tab');
+    const focusOutlineVisible = () => candidate.evaluate(button => {
+      const style = getComputedStyle(button);
+      const extent = parseFloat(style.outlineWidth) + parseFloat(style.outlineOffset);
+      const bounds = button.getBoundingClientRect();
+      const dialog = document.querySelector('#settings');
+      const rect = dialog.getBoundingClientRect();
+      const top = rect.top + dialog.clientTop;
+      const left = rect.left + dialog.clientLeft;
+      const bottom = top + dialog.clientHeight;
+      const right = left + dialog.clientWidth;
+      return document.activeElement === button && button.matches(':focus-visible') && style.outlineStyle !== 'none' && extent > 0 &&
+        bounds.top - extent >= top && bounds.left - extent >= left && bounds.bottom + extent <= bottom && bounds.right + extent <= right;
+    });
+    assert.equal(await focusOutlineVisible(), true, 'Tab keeps the complete focus outline inside the Settings scrollport');
+    await page.keyboard.press('Tab');
+    await page.keyboard.press('Shift+Tab');
+    assert.equal(await focusOutlineVisible(), true, 'Shift+Tab keeps the complete focus outline inside the Settings scrollport');
+    assert.equal(await page.locator('#settings-codex-status').innerText(), 'Codex disconnected', 'finding a candidate does not connect Codex');
+    assert.equal(await page.locator('#codex').inputValue(), '', 'keyboard focus does not select a candidate');
+    await page.keyboard.press('Escape');
+    await page.locator('#settings').waitFor({ state: 'hidden' });
+  }
   // shortcut: CDP emulates display scale, so verify OS DPI on real high-DPI hardware separately.
   const dpiSession = await page.context().newCDPSession(page);
   await dpiSession.send('Emulation.setDeviceMetricsOverride', { width: 1000, height: 700, deviceScaleFactor: 1.5, mobile: false });
