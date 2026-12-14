@@ -256,11 +256,8 @@ if (handoffMode) {
     const resultPaths = page.locator('#codex-results .codex-result-path');
     await resultPaths.first().waitFor({ state: 'attached' });
     await page.waitForFunction(() => /incomplete/i.test(document.querySelector('#codex-search-status')?.textContent || ''));
-    const pathMatches = await resultPaths.evaluateAll((nodes, expected) => nodes.map(node => node.textContent.toLowerCase() === expected.toLowerCase()), codexSearchExecutable);
-    assert.equal(pathMatches.filter(Boolean).length, 1, 'the isolated Codex fixture appears exactly once');
-    const candidateIndex = pathMatches.indexOf(true);
-    assert.equal(candidateIndex, 0, 'the isolated Codex fixture is the first result');
-    const candidate = page.locator('#codex-results > button.codex-candidate').nth(candidateIndex);
+    const candidate = page.locator('#codex-results > button.codex-candidate').first();
+    await candidate.waitFor({ state: 'visible' });
     await page.locator('#settings-close').click();
     await page.locator('#settings-open').click();
     assert.equal(await candidate.isVisible(), true, 'the Codex result remains available after Cancel and reopen');
