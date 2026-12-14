@@ -13,7 +13,7 @@ import { createWorldServer } from '../src/server.mjs';
 import { createGameToolSession } from '../src/game-tools.mjs';
 import { createCpuEvidence } from './cpu-evidence.mjs';
 import { createModelDiagnostics } from './model-diagnostics.mjs';
-import { buildFailureEvidence, snapshotModelTurn } from './model-turn-snapshot.mjs';
+import { buildFailureEvidence, createPreFilterToolCounts, recordPreFilterToolCall, snapshotModelTurn, snapshotPreFilterToolCalls } from './model-turn-snapshot.mjs';
 
 const codexPath=process.env.TUS_TEST_CODEX;
 const model='qwen3-local-cpu';
@@ -60,6 +60,8 @@ let proxy,stage='initializing';
 const events=[];const started=Date.now();let failure;
 let turnStatus='not_started',goalUpdates=[],goalCleared=false,historyEvents=[],turnStartedCount=0;
 let firstTurnSnapshot=null,afterPauseSnapshot=null,followupTurnInterrupted=false;
+const toolGateCounts={beforePause:createPreFilterToolCounts(),followup:createPreFilterToolCounts()};
+let toolGatePhase='beforePause',beforePauseToolGateSnapshot=null,followupToolGateSnapshot=null;
 try {
  modelProcess=spawn(llamaPath,['--model',modelPath,'--alias',model,'--host','127.0.0.1','--port','11445','--n-gpu-layers','0','--ctx-size','16384','--threads','4','--parallel','1','--jinja','--reasoning-budget','0','--temp','0','--seed','42','--log-verbosity','4','--log-colors','off'],{stdio:['ignore','pipe','pipe']});
  let modelExit;
@@ -101,7 +103,7 @@ try {
  const address=await server.start();
  const connection={url:`http://127.0.0.1:${address.port}`,token,connectionId:randomBytes(16).toString('hex')};
  gameToolSession=createGameToolSession(connection);
- bridge=new CodexBridge({clientVersion,timeoutMs:30000,spawnProcess:(exe,args,options)=>(codexProcess=spawn(exe,args,{...options,env:{PATH:process.env.PATH,HOME:dir,USERPROFILE:dir,TMPDIR:dir,TEMP:dir,TMP:dir,CODEX_HOME:home,NO_PROXY:'127.0.0.1,localhost',no_proxy:'127.0.0.1,localhost'}}))});
+ bridge=new CodexBridge({clientVersion,timeoutMs:30000,onToolCallGate:event=>recordPreFilterToolCall(toolGateCounts[toolGatePhase],event),spawnProcess:(exe,args,options)=>(codexProcess=spawn(exe,args,{...options,env:{PATH:process.env.PATH,HOME:dir,USERPROFILE:dir,TMPDIR:dir,TEMP:dir,TMP:dir,CODEX_HOME:home,NO_PROXY:'127.0.0.1,localhost',no_proxy:'127.0.0.1,localhost'}}))});
  let resolveDone,rejectDone;
  const done=new Promise((resolve,reject)=>{resolveDone=resolve;rejectDone=reject;});
  // A handler is attached before any operation can reject the completion promise.
@@ -148,7 +150,9 @@ try {
  stage='turn_completed';
  assert.equal(turnStatus,'completed');
  firstTurnSnapshot=snapshotModelTurn({events,turnStatus,turnStartedCount});
+ beforePauseToolGateSnapshot=snapshotPreFilterToolCalls(toolGateCounts).beforePause;
  assert.ok(goalUpdates.some(update=>update.threadId===initialControls.threadId&&update.status==='active'),'native Goal updates must be emitted for the active thread');
+ toolGatePhase='followup';
  await bridge.pauseGoal();
  const followupTurnId=bridge.turnId;
  if(followupTurnId) {
@@ -157,6 +161,7 @@ try {
  }
  const pausedState=await bridge.readControlState();
  afterPauseSnapshot=snapshotModelTurn({events,turnStatus,turnStartedCount,followupTurnInterrupted});
+ followupToolGateSnapshot=snapshotPreFilterToolCalls(toolGateCounts).followup;
  assert.equal(pausedState.goal.status,'paused');
  assert.equal(pausedState.thread.status.type,'idle','pause plus stopping the current turn must leave the conversation idle');
  assert.equal(bridge.turnId,null,'no native turn may remain active before clearing the Goal');
@@ -243,7 +248,11 @@ try {
   error,model,modelDigest,cpuEvidence,requestedGpuLayers:0,elapsedMs:Date.now()-started,
   turnStatus,stage,
   goalTurnTrace:{beforePause:firstTurnSnapshot,afterPause:afterPauseSnapshot,followupTurnInterrupted},
-  diagnostics
+  diagnostics,
+  toolGateCounts:{
+   beforePause:beforePauseToolGateSnapshot??toolGateCounts.beforePause,
+   followup:followupToolGateSnapshot??toolGateCounts.followup,
+  }
  });
  console.error(JSON.stringify(evidence));
  if(process.env.TUS_TEST_REPORT) await writeFile(path.resolve(process.env.TUS_TEST_REPORT),JSON.stringify(evidence,null,2)+'\n');
