@@ -262,6 +262,11 @@ if (handoffMode) {
     await page.locator('#settings-open').click();
     assert.equal(await candidate.isVisible(), true, 'the Codex result remains available after Cancel and reopen');
     assert.match(await page.locator('#codex-search-status').innerText(), /incomplete/i, 'the incomplete-search warning remains visible after reopen');
+    const resultsOverflow = await page.locator('#codex-results').evaluate(element => {
+      const style = getComputedStyle(element);
+      return { x: style.overflowX, y: style.overflowY };
+    });
+    assert.deepEqual(resultsOverflow, { x: 'visible', y: 'visible' }, 'Codex results do not clip the focus outline');
     await page.locator('#settings').evaluate(dialog => { dialog.scrollTop = 0; });
     await page.locator('#workspace').focus();
     for (let tab = 0; tab < 5; tab++) await page.keyboard.press('Tab');
@@ -282,7 +287,7 @@ if (handoffMode) {
     await page.keyboard.press('Tab');
     await page.keyboard.press('Shift+Tab');
     assert.equal(await focusOutlineVisible(), true, 'Shift+Tab keeps the complete focus outline inside the Settings scrollport');
-    assert.match(await page.locator('#settings-codex-status').innerText(), /not connected/i, 'finding a candidate does not connect Codex');
+    assert.equal(await page.locator('#settings-codex-status').innerText(), 'Codex disconnected', 'finding a candidate does not connect Codex');
     assert.equal(await page.locator('#codex').inputValue(), '', 'keyboard focus does not select a candidate');
     await page.keyboard.press('Escape');
     await page.locator('#settings').waitFor({ state: 'hidden' });
