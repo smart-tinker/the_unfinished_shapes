@@ -14,7 +14,9 @@ test('empty update-frame windows pair one bounded midpoint pulse per event loop 
   const source = await readFile(new URL('../scripts/performance-benchmark.mjs', import.meta.url), 'utf8');
   const measure = source.split('async function measureFrames(')[1]?.split('\nasync function waitForRevision')[0] ?? '';
   assert.ok(measure.length > 0, 'measureFrames source must be present');
-  assert.match(measure, /context\.phase==='update'&&durationMs===1200/);
+  assert.match(measure, /context\.objects===100&&context\.clients===2&&context\.measuredClient==='alice'&&context\.phase==='update'&&durationMs===1200/);
+  assert.match(measure, /JSON\.stringify\(\{\.\.\.context,durationMs,\.\.\.result\.diagnostic/);
+  assert.match(source, /phase:'update',iteration:i\+1/);
   assert.match(measure, /nodePulseTimer=capturePulse\?setTimeout\([\s\S]*?durationMs\/2\):null/);
   assert.match(measure, /pulseTimer=setTimeout\([\s\S]*?durationMs\/2\)/);
   assert.match(measure, /pagePulseOffsetMs/);

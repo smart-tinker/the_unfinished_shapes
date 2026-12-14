@@ -47,7 +47,7 @@ function seedWorld(objectCount, clientCount) {
 }
 function sleep(ms) { return new Promise(resolve=>setTimeout(resolve,ms)); }
 async function measureFrames(page,durationMs,context) {
-  const nodeStarted=performance.now(),capturePulse=context.phase==='update'&&durationMs===1200;
+  const nodeStarted=performance.now(),capturePulse=context.objects===100&&context.clients===2&&context.measuredClient==='alice'&&context.phase==='update'&&durationMs===1200;
   let nodePulseOffsetMs=null;
   const nodePulseTimer=capturePulse?setTimeout(()=>{nodePulseOffsetMs=Math.round(Math.min(120000,Math.max(0,performance.now()-nodeStarted)));},durationMs/2):null;
   let result;
