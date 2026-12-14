@@ -3,24 +3,34 @@ import { spawn } from 'node:child_process';
 import { access, realpath, stat } from 'node:fs/promises';
 import { constants } from 'node:fs';
 import { isAbsolute } from 'node:path';
+import { buildInputSchema, mechanics } from './world.mjs';
 
 const MAX_LINE = 8 * 1024 * 1024;
 const active = (thread) => thread?.status?.type === 'active';
 
 const positionSchema = { type: 'object', properties: { x: { type: 'number' }, y: { type: 'number' }, z: { type: 'number' } }, required: ['x', 'y', 'z'], additionalProperties: false };
+const bindingProperties = {
+  worldId: { type: 'string', description: 'Exact world ID returned by world_catalog.' },
+  catalogVersion: { type: 'integer', minimum: 1, description: 'Exact catalog version returned by world_catalog.' },
+  capabilityId: { type: 'string', description: 'Capability ID from world_catalog.' },
+  action: { type: 'string', enum: ['build'] },
+};
 export const WORLD_TOOLS = [
   { type: 'function', name: 'world_state', description: 'Read the connected game world, supported mechanics, player identity and role. Never returns credentials.', inputSchema: { type: 'object', properties: {}, additionalProperties: false } },
-  { type: 'function', name: 'world_build', description: 'Build one new object requested by the user. Specify every design field explicitly, including size and color. This creates an object; it never moves the player. Server validates the mechanic, role and coordinates.', inputSchema: {
+  { type: 'function', name: 'world_catalog', description: 'Read current capabilities and catalogVersion for this specific world. Re-read after a catalog change; this never mutates the world.', inputSchema: { type: 'object', properties: {}, additionalProperties: false } },
+  { type: 'function', name: 'world_schema', description: 'Read the input schema for one current capability action using its exact world ID and catalog version. This never mutates the world.', inputSchema: { type: 'object', properties: bindingProperties, required: ['worldId', 'catalogVersion', 'capabilityId', 'action'], additionalProperties: false } },
+  { type: 'function', name: 'world_action', description: 'Prepare a local construction preview for a catalog capability. This never writes to the server. The player must click Apply in the client to build.', inputSchema: { type: 'object', properties: { ...bindingProperties, input: buildInputSchema }, required: ['worldId', 'catalogVersion', 'capabilityId', 'action', 'input'], additionalProperties: false } },
+  { type: 'function', name: 'world_build', description: 'Legacy construction tool: prepare a preview only. It never writes to the server; the player must click Apply in the client to build. Specify every design field explicitly.', inputSchema: {
     type: 'object', properties: {
-      objectType: { type: 'string', enum: ['block', 'bridge', 'port'] },
+      objectType: { type: 'string', enum: mechanics },
       position: positionSchema,
       size: positionSchema,
       color: { type: 'string', description: 'Required hex color, e.g. #6c8cff. Preserve the color requested by the user.', pattern: '^#[a-fA-F0-9]{6}$' },
     }, required: ['objectType', 'position', 'size', 'color'], additionalProperties: false,
   } },
-  { type: 'function', name: 'world_command', description: 'Move the player or update/remove an existing object. To create an object use world_build. Server checks identity, role, ownership and coordinates. Unknown mechanics require repository development and CI, not a bypass.', inputSchema: {
+  { type: 'function', name: 'world_command', description: 'Move the player or update/remove an existing object. Legacy build variants are preview-only. Server checks identity, role, ownership and coordinates.', inputSchema: {
     type: 'object', properties: { command: {
-      type: 'object', description: 'Choose one operation. Move changes only the player position and never builds anything. Use world_build to create an object. Operation-specific fields are validated by the game server.',
+      type: 'object', description: 'Choose one operation. Move changes only the player position and never builds anything. Update and remove are checked by the server. Any legacy build variant only returns a preview; the player must use the client Apply button to build.',
       properties: {
         type: { type: 'string', enum: ['move', 'update', 'remove'], description: 'move: move the player only. update: edit an existing object. remove: delete an existing object.' },
         position: { ...positionSchema, description: 'Required for move; optional new object position for update.' },

@@ -2,7 +2,10 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { rendererHarness } from './support/renderer-harness.mjs';
 function activityHarness() {
-  const h = rendererHarness(); h.context.busy = true; h.load('const toolRows =', 'let streamMessage ='); h.run("activityThread('thread-1');startActivity()");
+  const h = rendererHarness(); h.context.busy = true; h.context.settingsGeneration = 0; h.context.calls = []; h.context.pollCount = 0;
+  h.context.request = async (...args) => { h.context.calls.push(args); if (h.context.applyFailure) throw new Error('request outcome unknown'); return h.context.applyResponse || { revision: 10, object: { id: 'port-1', type: 'port', position: { x: 12, y: 0.5, z: -8 } } }; };
+  h.context.poll = async () => { h.context.pollCount++; };
+  h.load('const toolRows =', 'let streamMessage ='); h.run("activityThread('thread-1');startActivity()");
   h.tool = event => { h.context.event = {id:'tool-1',threadId:'thread-1',turnId:'turn-1',...event}; h.run('toolActivity(event)'); };
   h.notify = (method, params) => { Object.assign(h.context, { method, params }); h.run('notificationActivity(method,params)'); };
   return h;
@@ -80,19 +83,24 @@ test('late prior-turn and foreign-thread results cannot enter a new request acti
   assert.equal(h.element('agent-actions').children[0].dataset.status,'running');
 });
 
-test('flat world_build shows requested construction type/position, then server-confirmed object', () => {
+test('flat world_build shows a non-mutating preview and offers a separate Apply button', () => {
   const h = activityHarness(), design = { objectType: 'port', position: { x: 12, y: 0.5, z: -8 }, size: { x: 12, y: 1, z: 8 }, color: '#c8a570' };
   h.tool({ type: 'tool-start', name: 'world_build', arguments: design });
   assert.equal(h.element('agent-intent').textContent, 'Build port at (12, 0.5, -8) requested.');
   assert.equal(h.element('agent-actions').children[0].dataset.status, 'running');
   assert.doesNotMatch(h.element('agent-actions').children[0].textContent, /confirmed|Built/);
-  h.tool({ type: 'tool-result', name: 'world_build', arguments: design, result: { success: true, contentItems: [{ type: 'inputText', text: JSON.stringify({ revision: 9, object: { id: 'port-1', type: 'port', position: { x: 12, y: 0.5, z: -8 } } }) }] } });
-  assert.equal(h.element('agent-actions').children[0].textContent, 'Built port at (12, 0.5, -8) · server confirmed · revision 9');
+  const apply = { worldId: 'world-1', catalogVersion: 1, capabilityId: 'port', action: 'build', input: { position: design.position, size: design.size, color: design.color } };
+  const preview = { preview: { objectType: 'port', position: design.position, size: design.size, color: design.color }, apply };
+  h.tool({ type: 'tool-result', name: 'world_build', arguments: design, result: { success: true, contentItems: [{ type: 'inputText', text: JSON.stringify(preview) }] } });
+  const row = h.element('agent-actions').children[0];
+  assert.equal(row.textContent, 'Preview port at (12, 0.5, -8) · ready to apply'); assert.equal(row.dataset.status, 'preview');
+  assert.deepEqual(row.children.map(button => button.textContent), ['Apply build', 'Cancel preview']); assert.equal(h.context.calls.length, 0);
 });
-test('world_build result uses returned object coordinates, not the proposed design', () => {
+test('world_build preview uses returned design coordinates, not requested text', () => {
   const h = activityHarness();
-  h.tool({ type: 'tool-result', name: 'world_build', arguments: { objectType: 'block', position: { x: 1, y: 2, z: 3 } }, result: { success: true, contentItems: [{ type: 'inputText', text: JSON.stringify({ revision: 10, object: { id: 'block-1', type: 'block', position: { x: 4, y: 5, z: 6 } } }) }] } });
-  assert.match(h.element('agent-actions').children[0].textContent, /Built block at \(4, 5, 6\)/);
+  const input = { position: { x: 4, y: 5, z: 6 }, size: { x: 2, y: 2, z: 2 }, color: '#123456' }, apply = { worldId: 'w', catalogVersion: 1, capabilityId: 'block', action: 'build', input };
+  h.tool({ type: 'tool-result', name: 'world_build', arguments: { objectType: 'block', position: { x: 1, y: 2, z: 3 } }, result: { success: true, contentItems: [{ type: 'inputText', text: JSON.stringify({ preview: { objectType: 'block', ...input }, apply }) }] } });
+  assert.match(h.element('agent-actions').children[0].textContent, /Preview block at \(4, 5, 6\)/);
 });
 test('world_build never confirms a move-like success, malformed output, or failed build', () => {
   for (const result of [
@@ -105,6 +113,35 @@ test('world_build never confirms a move-like success, malformed output, or faile
     assert.doesNotMatch(h.element('agent-actions').children[0].textContent, /server confirmed|Built port/);
   }
 });
+
+test('only an explicit Apply click sends the bound action and confirmed response', async () => {
+  const h = activityHarness(), design = { objectType: 'port', position: { x: 12, y: 0.5, z: -8 }, size: { x: 12, y: 1, z: 8 }, color: '#c8a570' };
+  const apply = { worldId: 'world-1', catalogVersion: 4, capabilityId: 'port', action: 'build', input: { position: design.position, size: design.size, color: design.color } };
+  h.tool({ type: 'tool-result', name: 'world_action', arguments: {}, result: { success: true, contentItems: [{ type: 'inputText', text: JSON.stringify({ preview: { objectType: 'port', position: design.position, size: design.size, color: design.color }, apply }) }] } });
+  const row = h.element('agent-actions').children[0], button = row.children[0];
+  assert.equal(h.context.calls.length, 0); await button.listeners.click();
+  assert.deepEqual(JSON.parse(JSON.stringify(h.context.calls)), [['/action', 'POST', apply]]);
+  assert.equal(row.dataset.status, 'completed'); assert.match(row.textContent, /server confirmed · revision 10/); assert.equal(h.context.pollCount, 1); assert.equal(button.disabled, true);
+});
+test('cancel and unknown Apply results never issue an automatic retry', async () => {
+  const make = () => {
+    const h = activityHarness(), input = { position: { x: 0, y: 1, z: 0 }, size: { x: 2, y: 2, z: 2 }, color: '#123456' }, apply = { worldId: 'world-1', catalogVersion: 1, capabilityId: 'block', action: 'build', input };
+    h.tool({ type: 'tool-result', name: 'world_build', arguments: { objectType: 'block', ...input }, result: { success: true, contentItems: [{ type: 'inputText', text: JSON.stringify({ preview: { objectType: 'block', ...input }, apply }) }] } });
+    return h;
+  };
+  const cancelled = make(), cancelRow = cancelled.element('agent-actions').children[0]; cancelRow.children[1].listeners.click();
+  assert.equal(cancelRow.dataset.status, 'cancelled'); assert.equal(cancelled.context.calls.length, 0);
+  const unknown = make(); unknown.context.applyFailure = true; const row = unknown.element('agent-actions').children[0], button = row.children[0];
+  await button.listeners.click(); assert.equal(row.dataset.status, 'unknown'); assert.equal(button.disabled, true);
+  await button.listeners.click(); assert.equal(unknown.context.calls.length, 1);
+  const stale = make(), staleButton = stale.element('agent-actions').children[0].children[0]; stale.context.settingsGeneration = 1; await staleButton.listeners.click(); assert.equal(stale.context.calls.length, 0); assert.equal(stale.element('agent-actions').children[0].dataset.status, 'expired');
+});
+test('legacy world_command build is also preview-only in the UI', () => {
+ const h=activityHarness(), input={position:{x:1,y:1,z:2},size:{x:2,y:2,z:2},color:'#abcdef'},apply={worldId:'w',catalogVersion:1,capabilityId:'block',action:'build',input};
+ h.tool({type:'tool-result',name:'world_command',arguments:{command:{type:'build',objectType:'block',position:input.position}},result:{success:true,contentItems:[{type:'inputText',text:JSON.stringify({preview:{objectType:'block',...input},apply})}]}});
+ assert.equal(h.element('agent-actions').children[0].dataset.status,'preview');assert.equal(h.context.calls.length,0);
+});
+
 test('world_build formats allowlisted type and finite position without exposing arbitrary arguments', () => {
   const h = activityHarness(); h.tool({ type: 'tool-start', name: 'world_build', arguments: { objectType: 'SECRET', position: { x: 'SECRET', y: 0, z: 0 }, color: 'SECRET' } });
   assert.equal(h.element('agent-intent').textContent, 'Build shape (invalid design) requested.');
@@ -114,9 +151,8 @@ test('world_build formats allowlisted type and finite position without exposing 
 test('game guide supports legacy resumed tools without automatic conversation replacement', async () => {
   const { readFileSync } = await import('node:fs');
   const main = readFileSync(new URL('../src/main.mjs', import.meta.url), 'utf8');
-  assert.match(main, /When world_build is available/);
-  assert.match(main, /flat arguments \{objectType,position,size,color\}/);
-  assert.match(main, /resumed conversation only has the legacy world_command schema, use its existing build variant/);
-  assert.match(main, /Never invoke an unavailable tool or create a new conversation automatically/);
-  assert.match(main, /Confirm construction only from a successful server result containing the created object/);
+  assert.match(main, /If a resumed conversation lacks those tools, use its existing world_build or build variant of world_command/);
+  assert.match(main, /Never invoke an unavailable tool or write around the Apply button/);
+  assert.match(main, /Never create a new conversation automatically/);
+  assert.match(main, /the player clicks Apply in the client/);
 });
