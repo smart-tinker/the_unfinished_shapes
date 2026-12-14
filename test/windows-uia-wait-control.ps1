@@ -1,4 +1,18 @@
 $ErrorActionPreference = 'Stop'
+$preludeWatch = [Diagnostics.Stopwatch]::StartNew()
+$preludeMs = $null
+$addTypeMs = $null
+$controlMs = $null
+$waitMs = $null
+$cleanupEofMs = $null
+
+function Format-ControlTimingValue {
+  param($Value)
+  if ($null -eq $Value) { return 'unknown' }
+  $duration = [long]$Value
+  if ($duration -lt 0 -or $duration -gt 15000) { return 'unknown' }
+  return $duration.ToString([System.Globalization.CultureInfo]::InvariantCulture)
+}
 function Write-ControlMarker {
   param([Parameter(Mandatory=$true)][string]$Marker)
   try {
@@ -21,6 +35,9 @@ $startInfo.RedirectStandardOutput = $true
 $startInfo.RedirectStandardError = $true
 $process = New-Object System.Diagnostics.Process
 $process.StartInfo = $startInfo
+$preludeWatch.Stop()
+$preludeMs = $preludeWatch.ElapsedMilliseconds
+$addTypeWatch = [Diagnostics.Stopwatch]::StartNew()
 Add-Type -TypeDefinition @'
 using System;
 using System.Diagnostics;
@@ -44,6 +61,9 @@ public sealed class TusUiaWaitControlOutputCapture
     }
 }
 '@
+$addTypeWatch.Stop()
+$addTypeMs = $addTypeWatch.ElapsedMilliseconds
+$controlWatch = [Diagnostics.Stopwatch]::StartNew()
 $outputCapture = New-Object TusUiaWaitControlOutputCapture
 $process.add_OutputDataReceived($outputCapture.Handler)
 $processStarted = $false
@@ -64,10 +84,13 @@ try {
     $process.StandardInput.WriteLine('control')
     $process.StandardInput.Close()
     Write-ControlMarker 'wait-started'
+    $controlWatch.Stop()
+    $controlMs = $controlWatch.ElapsedMilliseconds
     $waitWatch = [Diagnostics.Stopwatch]::StartNew()
     try {
       $childExited = $process.WaitForExit(1000)
       $waitWatch.Stop()
+      $waitMs = $waitWatch.ElapsedMilliseconds
       $waitCallReturned = $true
       Write-ControlMarker 'wait-returned'
       if ($waitWatch.ElapsedMilliseconds -lt 2500) {
@@ -83,7 +106,7 @@ try {
         Write-ControlMarker 'wait-timed-out'
       }
     } catch {
-      try { $waitWatch.Stop() } catch {}
+      try { $waitWatch.Stop(); $waitMs = $waitWatch.ElapsedMilliseconds } catch {}
       Write-ControlMarker 'wait-threw'
       throw
     }
@@ -93,6 +116,10 @@ try {
 } catch {
   Write-ControlMarker 'control-failed'
 } finally {
+  if ($null -eq $controlMs) {
+    try { $controlWatch.Stop(); $controlMs = $controlWatch.ElapsedMilliseconds } catch {}
+  }
+  $cleanupWatch = [Diagnostics.Stopwatch]::StartNew()
   try {
     if ($processStarted -and -not $process.HasExited) {
       Write-ControlMarker 'kill-started'
@@ -135,7 +162,16 @@ try {
   try { $process.remove_OutputDataReceived($outputCapture.Handler) } catch {}
   try { if ($drainComplete) { $outputCapture.OutputReadComplete.Dispose() } } catch {}
   try { $process.Dispose() } catch {}
+  $cleanupWatch.Stop()
+  $cleanupEofMs = $cleanupWatch.ElapsedMilliseconds
 }
+$preludeText = Format-ControlTimingValue $preludeMs
+$addTypeText = Format-ControlTimingValue $addTypeMs
+$controlText = Format-ControlTimingValue $controlMs
+$waitText = Format-ControlTimingValue $waitMs
+$cleanupEofText = Format-ControlTimingValue $cleanupEofMs
+$timingLine = 'TUS_UIA_CONTROL_TIMING: prelude-ms=' + $preludeText + ',add-type-ms=' + $addTypeText + ',control-ms=' + $controlText + ',wait-ms=' + $waitText + ',cleanup-eof-ms=' + $cleanupEofText
+try { [Console]::Out.WriteLine($timingLine); [Console]::Out.Flush() } catch {}
 if ($waitCallReturned -and $waitTimedOut -and $waitWithinBound -and
     $killReturned -and $reapCompleted -and $processExited -and $drainObserved) {
   Write-ControlMarker 'control-passed'
