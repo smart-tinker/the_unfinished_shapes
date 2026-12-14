@@ -357,3 +357,30 @@ test('Codex search errors show a short recovery action without exposing raw erro
   assert.equal(h.element('find-codex').disabled, false);
   assert.deepEqual(calls, ['find']);
 });
+
+
+test('failed Codex connection reveals safe feedback without moving focus or starting a conversation', async () => {
+  const friendly = 'Could not access Codex. Check the executable path and permissions, then select Connect again.';
+  const cases = [
+    ["Error invoking remote method 'codex:connect': Error: Codex executable could not be accessed. Check the selected path and permissions.", friendly],
+    ['Workspace connection failed for another reason', 'Workspace connection failed for another reason'],
+  ];
+  for (const [errorMessage, expected] of cases) {
+    const h = settingsHarness({ connected: false, threadId: 'game-thread', threadStatus: 'idle', turnId: null, pendingApprovals: 0, goalSupported: true, goal: null });
+    h.run('connected = false');
+    h.element('workspace').value = '/old-workspace';
+    h.element('codex').value = '/missing/codex.exe';
+    const message = h.element('settings-message');
+    let scrollOptions = null;
+    message.scrollIntoView = options => { scrollOptions = options; };
+    h.context.document.activeElement = h.element('connect');
+    h.run("bridge.connectCodex = async () => { calls.push('connect'); throw new Error(" + JSON.stringify(errorMessage) + "); }");
+    await h.element('settings-form').listeners.submit({ preventDefault() {} });
+    assert.equal(message.textContent, expected);
+    assert.equal(scrollOptions?.block, 'nearest');
+    assert.equal(h.context.document.activeElement, h.element('connect'));
+    assert.equal(h.element('connect').disabled, false);
+    assert.equal(h.run("calls.filter(call => call === 'connect').length"), 1);
+    assert.equal(h.run('settings.threadId'), 'game-thread');
+  }
+});

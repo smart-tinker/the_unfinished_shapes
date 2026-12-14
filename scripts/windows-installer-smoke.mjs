@@ -381,7 +381,60 @@ if (handoffMode) {
   assert.equal(await readFile(path.join(dataDir, 'settings.json'), 'utf8'), beforeUninstall, 'uninstall retains settings');
   assert.equal(JSON.parse(await readFile(path.join(dataDir, 'world.json'), 'utf8')).objects.length, 1, 'uninstall retains world');
   await run(installer, ['/S', `/D=${installDir}`], { timeout: 180000 });
-  page = await launch(installedExe, 'reinstall after uninstall'); await verifyRestored(page); await close();
+  page = await launch(installedExe, 'reinstall after uninstall'); await verifyRestored(page);
+
+  const settingsPath = path.join(dataDir, 'settings.json');
+  const settingsBeforeCodexFailure = await readFile(settingsPath, 'utf8');
+  const missingCodexExecutable = path.join(work, 'missing-codex-for-connect.exe');
+  let missingCodexIsAbsent = false;
+  try { await access(missingCodexExecutable); }
+  catch (error) { if (error.code === 'ENOENT') missingCodexIsAbsent = true; else throw error; }
+  assert.equal(missingCodexIsAbsent, true, 'the Codex executable fixture is absent');
+
+  graphics.phase('Codex connection failure feedback stays visible');
+  await page.locator('#settings-open').click();
+  assert.equal(await page.locator('#workspace').inputValue(), settingsFixture.workspacePath, 'the Connect failure uses the temporary workspace fixture');
+  await page.locator('#codex').fill(missingCodexExecutable);
+  assert.equal(await page.locator('#new-game-thread').isChecked(), false, 'the fixture does not request a new conversation');
+  await page.locator('#workspace').focus();
+  let connectFocused = false;
+  for (let tab = 0; tab < 12; tab++) {
+    await page.keyboard.press('Tab');
+    if (await page.locator('#connect').evaluate(element => document.activeElement === element)) { connectFocused = true; break; }
+  }
+  assert.equal(connectFocused, true, 'Tab reaches Connect Codex');
+  await page.keyboard.press('Enter');
+  const expectedFeedback = 'Could not access Codex. Check the executable path and permissions, then select Connect again.';
+  await page.waitForFunction(expected => document.querySelector('#settings-message')?.textContent === expected, expectedFeedback);
+  const feedback = await page.locator('#settings-message').evaluate((element, expected) => {
+    const bounds = element.getBoundingClientRect();
+    const dialog = element.closest('#settings');
+    const dialogBounds = dialog.getBoundingClientRect();
+    const top = dialogBounds.top + dialog.clientTop;
+    const left = dialogBounds.left + dialog.clientLeft;
+    return {
+      exact: element.textContent === expected,
+      noElectronPrefix: !/Error invoking remote method|ENOENT/i.test(element.textContent),
+      accessible: element.getAttribute('role') === 'status' && element.getAttribute('aria-live') === 'polite',
+      visible: bounds.width > 0 && bounds.height > 0 && getComputedStyle(element).visibility === 'visible',
+      insideScrollport: bounds.top >= top && bounds.left >= left && bounds.bottom <= top + dialog.clientHeight && bounds.right <= left + dialog.clientWidth,
+      focusRemainsOnConnect: document.activeElement?.id === 'connect',
+      connectEnabled: !document.querySelector('#connect').disabled,
+      noNewConversation: !document.querySelector('#new-game-thread').checked,
+      settingsOpen: dialog.open,
+    };
+  }, expectedFeedback);
+  assert.deepEqual(feedback, {
+    exact: true, noElectronPrefix: true, accessible: true, visible: true, insideScrollport: true,
+    focusRemainsOnConnect: true, connectEnabled: true, noNewConversation: true, settingsOpen: true,
+  }, 'the safe Codex connection result is visible and accessible without moving focus');
+  const failedConnectSettings = await page.evaluate(() => window.tus.loadSettings());
+  assert.equal(failedConnectSettings.workspacePath, settingsFixture.workspacePath, 'the temporary workspace remains selected');
+  assert.equal(failedConnectSettings.threadId, settingsFixture.threadId, 'the saved conversation is not replaced by a failed connection');
+  await close('Codex connection feedback verified');
+  await writeFile(settingsPath, settingsBeforeCodexFailure);
+  assert.equal(await readFile(settingsPath, 'utf8'), settingsBeforeCodexFailure, 'the isolated fixture settings are restored after the check');
+
   await uninstall();
 }, () => close('final cleanup'),
   // These paths were proved absent before the test and belong to this disposable fixture.
