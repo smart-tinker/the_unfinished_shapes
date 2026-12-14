@@ -287,7 +287,7 @@ function offerPreview(row, label, response) {
   });
   const cancel = document.createElement('button'); cancel.type = 'button'; cancel.textContent = 'Cancel preview';
   cancel.addEventListener('click', () => { apply.disabled = true; row.textContent = label + ' · preview cancelled'; row.dataset.status = 'cancelled'; });
-  row.append(apply, cancel);
+  row.append(apply); row.append(cancel);
   return true;
 }
 function toolActivity(event) {
