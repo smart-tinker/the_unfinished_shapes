@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {emptyWorld,applyCommand,validateWorld} from '../src/world.mjs';
+import {emptyWorld,applyCommand,validateWorld,migrateWorld} from '../src/world.mjs';
 const builder={id:'alice',role:'builder'};
 const build={type:'build',objectType:'block',position:{x:0,y:1,z:0}};
 test('build is immutable and ownership is server-derived',()=>{
@@ -20,6 +20,18 @@ test('vectors, colors and corrupt saved data are rejected',()=>{
  assert.throws(()=>applyCommand(emptyWorld(),builder,{...build,color:'red<script>'}));
  assert.throws(()=>validateWorld({version:2,revision:0,objects:[],players:[]}));
 });
+
+test('new worlds get separate IDs and catalog versions, and legacy migration preserves game state',()=>{
+ const first=emptyWorld(),second=emptyWorld();
+ assert.equal(first.version,2);assert.equal(first.catalogVersion,1);assert.notEqual(first.worldId,second.worldId);
+ assert.deepEqual(first.catalog.map(item=>item.id),['block','bridge','port']);
+ const old={version:1,revision:4,objects:[{id:'old-object',type:'port',position:{x:1,y:2,z:3},size:{x:12,y:1,z:8},color:'#abcdef',ownerId:'alice'}],players:[{id:'alice',position:{x:7,y:0,z:9}}],legacyMarker:'preserve'};
+ const migrated=migrateWorld(old);
+ assert.equal(migrated.version,2);assert.equal(migrated.catalogVersion,1);assert.match(migrated.worldId,/^[0-9a-f-]{36}$/i);
+ assert.equal(migrated.revision,4);assert.deepEqual(migrated.objects,old.objects);assert.deepEqual(migrated.players,old.players);assert.equal(migrated.legacyMarker,'preserve');
+ assert.equal(migrateWorld(migrated).worldId,migrated.worldId);validateWorld(migrated);
+});
+
 test('move updates only authenticated player',()=>{
  const state=applyCommand(emptyWorld(),builder,{type:'move',id:'bob',position:{x:1,y:2,z:3}}).state;
  assert.deepEqual(state.players,[{id:'alice',position:{x:1,y:2,z:3}}]);

@@ -243,12 +243,52 @@ function toolArguments(event) {
 }
 function toolLabel(event) {
   if (event.name === 'world_state') return 'Read world state';
-  if (!['world_command', 'world_build'].includes(event.name)) return 'Requested tool';
+  if (event.name === 'world_catalog') return 'Read world catalog';
+  if (event.name === 'world_schema') return 'Read action schema';
+  if (!['world_command', 'world_build', 'world_action'].includes(event.name)) return 'Requested tool';
   const args = toolArguments(event);
-  if (!args) return event.name === 'world_build' ? 'Build shape (invalid design)' : 'World command';
+  if (!args) return ['world_build', 'world_action'].includes(event.name) ? 'Build shape (invalid design)' : 'World command';
   if (event.name === 'world_build') return constructionLabel(args) || 'Build shape (invalid design)';
+  if (event.name === 'world_action') return constructionLabel({ objectType: args.capabilityId, position: args.input?.position }) || 'Build shape';
   const labels = { build: 'Build shape', update: 'Edit shape', remove: 'Remove shape', move: 'Move player' };
-  return labels[args?.command?.type] || labels[args?.type] || 'World command';
+  return args?.command?.type === 'build' ? constructionLabel(args.command) || 'Build shape' : labels[args?.command?.type] || labels[args?.type] || 'World command';
+}
+function previewAction(response) {
+  const action = response?.apply, preview = response?.preview;
+  const keys = (value, expected) => value && typeof value === 'object' && !Array.isArray(value) && Object.keys(value).length === expected.length && expected.every(key => Object.hasOwn(value, key));
+  const vector = (value, size = false) => keys(value, ['x', 'y', 'z']) && ['x', 'y', 'z'].every(axis => Number.isFinite(value[axis]) && (size ? value[axis] >= .25 && value[axis] <= 50 : Math.abs(value[axis]) <= 1000));
+  if (!keys(action, ['worldId', 'catalogVersion', 'capabilityId', 'action', 'input']) || typeof action.worldId !== 'string' || !Number.isSafeInteger(action.catalogVersion) || action.catalogVersion < 1 || !['block', 'bridge', 'port'].includes(action.capabilityId) || action.action !== 'build') return null;
+  if (!keys(action.input, ['position', 'size', 'color']) || !keys(preview, ['objectType', 'position', 'size', 'color']) || preview.objectType !== action.capabilityId || !vector(action.input.position) || !vector(action.input.size, true) || typeof action.input.color !== 'string' || !/^#[a-fA-F0-9]{6}$/.test(action.input.color)) return null;
+  if (JSON.stringify(preview.position) !== JSON.stringify(action.input.position) || JSON.stringify(preview.size) !== JSON.stringify(action.input.size) || preview.color !== action.input.color) return null;
+  return action;
+}
+function offerPreview(row, label, response) {
+  const action = previewAction(response);
+  if (!action) return false;
+  const generation = settingsGeneration;
+  row.textContent = (constructionLabel(response.preview, 'Preview') || label) + ' · ready to apply';
+  row.dataset.status = 'preview';
+  const apply = document.createElement('button'); apply.type = 'button'; apply.textContent = 'Apply build';
+  apply.addEventListener('click', async () => {
+    if (apply.disabled) return;
+    apply.disabled = true; cancel.disabled = true;
+    if (generation !== settingsGeneration) { row.textContent = label + ' · preview expired after settings changed'; row.dataset.status = 'expired'; return; }
+    row.dataset.status = 'applying'; apply.textContent = 'Applying…';
+    try {
+      const result = await request('/action', 'POST', action);
+      if (generation !== settingsGeneration) { row.textContent = label + ' · Apply outcome unknown after settings changed'; row.dataset.status = 'unknown'; return; }
+      if (!Number.isSafeInteger(result?.revision) || typeof result.object?.id !== 'string' || result.object.type !== action.capabilityId) throw new Error('unconfirmed');
+      row.textContent = (constructionLabel(result.object, 'Built') || label) + ' · server confirmed · revision ' + result.revision;
+      row.dataset.status = 'completed';
+      await poll();
+    } catch {
+      if (generation === settingsGeneration) { row.textContent = label + ' · Apply was not confirmed. Refresh the world before retrying.'; row.dataset.status = 'unknown'; }
+    }
+  });
+  const cancel = document.createElement('button'); cancel.type = 'button'; cancel.textContent = 'Cancel preview';
+  cancel.addEventListener('click', () => { apply.disabled = true; row.textContent = label + ' · preview cancelled'; row.dataset.status = 'cancelled'; });
+  row.append(apply); row.append(cancel);
+  return true;
 }
 function toolActivity(event) {
   if (!busy || event.threadId !== acceptedThreadId || !event.turnId || event.id == null || retiredTurns.has(event.turnId)) return;
@@ -273,11 +313,11 @@ function toolActivity(event) {
     }
   }
   const revision = Number.isSafeInteger(response?.revision) && response.revision >= 0 ? ` · revision ${response.revision}` : '';
-  if (event.name === 'world_build') {
-    const created = response?.object;
-    const confirmedLabel = success && typeof created?.id === 'string' && created.id.length > 0 && revision ? constructionLabel(created, 'Built') : null;
-    row.textContent = confirmedLabel ? confirmedLabel + ' · server confirmed' + revision : label + (success ? ' · construction not confirmed by a created object' : ' · failed');
-    row.dataset.status = confirmedLabel ? 'completed' : success ? 'unconfirmed' : 'failed';
+  const constructionRequest = event.name === 'world_action' || event.name === 'world_build' || (event.name === 'world_command' && toolArguments(event)?.command?.type === 'build');
+  if (constructionRequest) {
+    if (success && offerPreview(row, label, response)) return;
+    row.textContent = label + (success ? ' · preview not confirmed' : ' · failed');
+    row.dataset.status = success ? 'unconfirmed' : 'failed';
   } else {
     row.textContent = label + (success ? ' · completed' : ' · failed') + revision; row.dataset.status = success ? 'completed' : 'failed';
   }

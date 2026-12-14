@@ -130,7 +130,7 @@ test('fresh game thread registers dynamic tools without selecting arbitrary hist
   assert.equal(f.requests.some(m=>m.method==='thread/list'),false);
   const init=f.requests.find(m=>m.method==='initialize'); assert.equal(init.params.capabilities.experimentalApi,true);
   const start=f.requests.find(m=>m.method==='thread/start');
-  assert.deepEqual(start.params.dynamicTools.map(t=>t.name),['world_state','world_build','world_command']);
+  assert.deepEqual(start.params.dynamicTools.map(t=>t.name),['world_state','world_catalog','world_schema','world_action','world_build','world_command']);
   assert.ok(start.params.dynamicTools.every(t=>t.type==='function' && t.inputSchema.type==='object'));
   f.bridge.stop();
 });
@@ -169,6 +169,14 @@ test('world tool schema exposes explicit flat operations without ownership mutat
  assert.equal(command.properties.expected.additionalProperties,false);
  assert.match(command.properties.expected.description,/Required for update/);
  assert.equal(command.properties.objectType,undefined);
+});
+
+
+test('catalog action tools are stable, version-bound previews with no Apply tool',async()=>{
+ const names=WORLD_TOOLS.map(tool=>tool.name);assert.ok(names.includes('world_catalog'));assert.ok(names.includes('world_schema'));assert.ok(names.includes('world_action'));assert.equal(names.includes('world_apply'),false);
+ const schema=WORLD_TOOLS.find(tool=>tool.name==='world_schema').inputSchema;assert.deepEqual(schema.required,['worldId','catalogVersion','capabilityId','action']);
+ const action=WORLD_TOOLS.find(tool=>tool.name==='world_action');assert.deepEqual(action.inputSchema.required,['worldId','catalogVersion','capabilityId','action','input']);assert.match(action.description,/never writes to the server/);
+ const resumed=fixture();await resumed.start({threadId:'saved'});const request=resumed.requests.find(m=>m.method==='thread/resume');assert.equal(Object.hasOwn(request.params,'dynamicTools'),false);resumed.bridge.stop();
 });
 
 test('world_build requires every design field and general command cannot advertise build',()=>{

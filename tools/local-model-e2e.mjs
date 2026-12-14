@@ -39,6 +39,7 @@ const cpuEvidence=createCpuEvidence();
 const diagnostics=createModelDiagnostics();
 let proxy,stage='initializing';
 const events=[];const started=Date.now();let failure;
+const pendingApplies=[];
 let assistantText='',turnStatus='not_started';
 try {
  modelProcess=spawn(llamaPath,['--model',modelPath,'--alias',model,'--host','127.0.0.1','--port','11445','--n-gpu-layers','0','--ctx-size','16384','--threads','4','--parallel','1','--jinja','--reasoning-budget','0','--temp','0','--seed','42','--log-verbosity','4','--log-colors','off'],{stdio:['ignore','pipe','pipe']});
@@ -90,6 +91,14 @@ try {
    const record={name:event.name,arguments:event.arguments}; events.push(record);
    executeGameTool(event,connection).then(result=>{
     record.success=result.success;
+    if(event.name==='world_build' && result.success) {
+     try {
+      const text=result.contentItems?.find(item=>item.type==='inputText')?.text;
+      const preview=JSON.parse(text);
+      assert.ok(preview?.preview && preview?.apply, 'world_build must return a preview and a bound Apply payload');
+      pendingApplies.push(preview.apply);
+     } catch(error) { rejectDone(error); return; }
+    }
     try {bridge.respond(event.id,result);}catch(error){rejectDone(error);}
    },rejectDone);
   } else if(event.type==='approval') {
@@ -109,10 +118,22 @@ try {
  stage='codex_connected';
  timer=setTimeout(()=>rejectDone(new Error('Local model E2E exceeded its time budget.')),timeoutMs);
  const design={objectType:'block',position:{x:3,y:1,z:4},size:{x:2,y:2,z:2},color:'#3366cc'};
- await bridge.send(`First call world_state to inspect the shared world. Then build this supplied design in the game. Call world_build exactly once with these exact JSON arguments: ${JSON.stringify(design)}. Use world_build, not world_command; the latter moves players or edits existing objects. Do not call shell tools, write code, or change the design. After world_build succeeds, say done. /no_think`);
+ await bridge.send(`First call world_state to inspect the shared world. Then build this supplied design in the game. Call world_build exactly once with these exact JSON arguments: ${JSON.stringify(design)}. Use world_build, not world_command; the latter moves players or edits existing objects. Do not call shell tools, write code, or change the design. After world_build returns, say the preview is waiting for the player's separate Apply click; the tool call itself does not build the object. /no_think`);
  stage='turn_request_accepted';
  await done;
  stage='turn_completed';
+ const beforeApplyResponse=await fetch(connection.url+'/state',{headers:{Authorization:'Bearer '+token},signal:AbortSignal.timeout(5000)});
+ assert.equal(beforeApplyResponse.status,200);
+ const beforeApply=await beforeApplyResponse.json();
+ assert.equal(beforeApply.revision,0,'preview must not update the world before Apply');
+ assert.deepEqual(beforeApply.objects,[],'preview must not persist an object before Apply');
+ assert.ok(pendingApplies.length>0,'real agent must return a construction preview before player Apply');
+ assert.equal(pendingApplies.length,events.filter(event=>event.name==='world_build' && event.success).length,'each successful preview must have one bound Apply action');
+ for(const action of pendingApplies) {
+  const response=await fetch(connection.url+'/action',{method:'POST',headers:{Authorization:'Bearer '+token,'Content-Type':'application/json'},body:JSON.stringify(action),signal:AbortSignal.timeout(5000)});
+  assert.equal(response.status,200,'synthetic player Apply must be accepted by the authoritative server');
+  assert.ok(typeof (await response.json()).object?.id==='string','Apply must return the persisted object');
+ }
  let savedWorld;
  try {savedWorld=await readFile(path.join(dir,'world.json'),'utf8');}
  catch(error){if(error.code!=='ENOENT')throw error;}
@@ -126,7 +147,7 @@ try {
  assert.equal(observerState.me.id,'other-player');
  assert.deepEqual(observerState.objects,state.objects,'independent player sees the real agent construction');
  assert.equal(cpuEvidence.result().cpuOnly,true,'Positive CPU allocation was not observed, or GPU allocation contradicts CPU-only execution.');
- const evidence={status:'passed',acceptance,transport:'real Codex app-server → local llama.cpp Responses API → world dynamic tool → persisted server state',model,modelDigest,cpuOnly:cpuEvidence.result().cpuOnly,requestedGpuLayers:0,cpuEvidence:cpuEvidence.result(),elapsedMs:Date.now()-started,toolCalls:events,turnStatus,stage,diagnostics:diagnostics.result(),assistantText,worldRevision:state.revision,object:{type:state.objects[0].type,position:state.objects[0].position,ownerId:state.objects[0].ownerId}};
+ const evidence={status:'passed',acceptance,transport:'real Codex app-server → local llama.cpp Responses API → read-only preview → explicit synthetic player Apply → persisted server state',model,modelDigest,cpuOnly:cpuEvidence.result().cpuOnly,requestedGpuLayers:0,cpuEvidence:cpuEvidence.result(),elapsedMs:Date.now()-started,toolCalls:events,turnStatus,stage,diagnostics:diagnostics.result(),assistantText,worldRevision:state.revision,object:{type:state.objects[0].type,position:state.objects[0].position,ownerId:state.objects[0].ownerId}};
  console.log(JSON.stringify(evidence,null,2));
  if(process.env.TUS_TEST_REPORT) await writeFile(path.resolve(process.env.TUS_TEST_REPORT),JSON.stringify(evidence,null,2)+'\n');
 } catch(error) {
