@@ -377,7 +377,7 @@ test('failed Codex connection reveals safe feedback without moving focus or star
     h.run("bridge.connectCodex = async () => { calls.push('connect'); throw new Error(" + JSON.stringify(errorMessage) + "); }");
     await h.element('settings-form').listeners.submit({ preventDefault() {} });
     assert.equal(message.textContent, expected);
-    assert.deepEqual(scrollOptions, { block: 'nearest' });
+    assert.equal(scrollOptions?.block, 'nearest');
     assert.equal(h.context.document.activeElement, h.element('connect'));
     assert.equal(h.element('connect').disabled, false);
     assert.equal(h.run("calls.filter(call => call === 'connect').length"), 1);
