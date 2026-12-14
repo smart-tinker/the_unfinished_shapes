@@ -47,41 +47,51 @@ function seedWorld(objectCount, clientCount) {
 }
 function sleep(ms) { return new Promise(resolve=>setTimeout(resolve,ms)); }
 async function measureFrames(page,durationMs,context) {
-  const nodeStarted=performance.now();
-  const result=await page.evaluate(duration=>new Promise(resolve=>{
-    const samples=[];let previous=null,done=false,firstCallbackOffsetMs=null,safety;
-    const pageState=()=>({
-      hidden:document.hidden,
-      visibilityState:document.visibilityState,
-      focused:document.hasFocus(),
-      readyState:document.readyState,
-      canvasPresent:Boolean(document.querySelector('#viewport canvas')),
-      contextLost:typeof window.__smokeContextLost==='boolean'?window.__smokeContextLost:null,
-    });
-    const startState=pageState(),started=performance.now();
-    const finish=reason=>{
-      if(done)return;
-      done=true;
-      clearTimeout(safety);
-      const endState=pageState(),pageElapsedMs=performance.now()-started;
-      resolve({samples,diagnostic:{
-        rafCallbacks:samples.length+Number(previous!==null),
-        callbackOffsetsMs:firstCallbackOffsetMs===null?[]:[firstCallbackOffsetMs],
-        finishReason:reason,pageElapsedMs,pageState:{start:startState,end:endState},
-      }});
-    };
-    safety=setTimeout(()=>finish('safety-timeout'),duration+2500);
-    const frame=now=>{
-      if(done)return;
-      if(previous!==null)samples.push(now-previous);else firstCallbackOffsetMs=now-started;
-      previous=now;
-      if(now-started>=duration)finish('duration-reached');else requestAnimationFrame(frame);
-    };
-    requestAnimationFrame(frame);
-  }),durationMs);
+  const nodeStarted=performance.now(),capturePulse=context.objects===100&&context.clients===2&&context.measuredClient==='alice'&&context.phase==='update'&&durationMs===1200;
+  let nodePulseOffsetMs=null;
+  const nodePulseTimer=capturePulse?setTimeout(()=>{nodePulseOffsetMs=Math.round(Math.min(120000,Math.max(0,performance.now()-nodeStarted)));},durationMs/2):null;
+  let result;
+  try {
+    result=await page.evaluate(({durationMs,capturePulse})=>new Promise(resolve=>{
+      const samples=[];let previous=null,done=false,firstCallbackOffsetMs=null,safety,pulseTimer,pagePulseOffsetMs=null;
+      const pageState=()=>({
+        hidden:document.hidden,
+        visibilityState:document.visibilityState,
+        focused:document.hasFocus(),
+        readyState:document.readyState,
+        canvasPresent:Boolean(document.querySelector('#viewport canvas')),
+        contextLost:typeof window.__smokeContextLost==='boolean'?window.__smokeContextLost:null,
+      });
+      const startState=pageState(),started=performance.now();
+      const finish=reason=>{
+        if(done)return;
+        done=true;
+        clearTimeout(safety);clearTimeout(pulseTimer);
+        const endState=pageState(),pageElapsedMs=performance.now()-started;
+        resolve({samples,diagnostic:{
+          rafCallbacks:samples.length+Number(previous!==null),
+          callbackOffsetsMs:firstCallbackOffsetMs===null?[]:[firstCallbackOffsetMs],
+          finishReason:reason,pageElapsedMs,pageState:{start:startState,end:endState},
+          pagePulseOffsetMs,
+        }});
+      };
+      if(capturePulse)pulseTimer=setTimeout(()=>{pagePulseOffsetMs=Math.round(Math.min(120000,Math.max(0,performance.now()-started)));},durationMs/2);
+      safety=setTimeout(()=>finish('safety-timeout'),durationMs+2500);
+      const frame=now=>{
+        if(done)return;
+        if(previous!==null)samples.push(now-previous);else firstCallbackOffsetMs=now-started;
+        previous=now;
+        if(now-started>=durationMs)finish('duration-reached');else requestAnimationFrame(frame);
+      };
+      requestAnimationFrame(frame);
+    }),{durationMs,capturePulse});
+  } finally {
+    if(nodePulseTimer)clearTimeout(nodePulseTimer);
+  }
   const nodeWaitMs=performance.now()-nodeStarted;
   if (!result.samples.length) {
-    console.log('TUS_BENCHMARK_EMPTY_FRAME_WINDOW '+JSON.stringify({...context,durationMs,...result.diagnostic,nodeWaitMs}));
+    console.log('TUS_BENCHMARK_EMPTY_FRAME_WINDOW '+JSON.stringify({...context,durationMs,...result.diagnostic,
+      nodePulseOffsetMs,nodeWaitMs}));
     assert.fail('the packaged renderer produced no animation-frame samples; page='+JSON.stringify(result.diagnostic.pageState.end));
   }
   assert.ok(result.samples.every(value=>Number.isFinite(value)&&value>0),'renderer frame samples must be finite and positive');
