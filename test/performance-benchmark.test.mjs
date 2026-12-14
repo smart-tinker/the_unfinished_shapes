@@ -10,3 +10,17 @@ test('the packaged Linux CI runs the bounded benchmark without artifact or cache
   assert.match(linux, /xvfb-run --auto-servernum node scripts\/performance-benchmark\.mjs/);
   assert.doesNotMatch(workflow, /upload-artifact|actions\/cache/);
 });
+test('empty update-frame windows pair one bounded midpoint pulse per event loop and still reject missing RAF samples', async () => {
+  const source = await readFile(new URL('../scripts/performance-benchmark.mjs', import.meta.url), 'utf8');
+  const measure = source.split('async function measureFrames(')[1]?.split('\nasync function waitForRevision')[0] ?? '';
+  assert.ok(measure.length > 0, 'measureFrames source must be present');
+  assert.match(measure, /context\.phase==='update'&&durationMs===1200/);
+  assert.match(measure, /nodePulseTimer=capturePulse\?setTimeout\([\s\S]*?durationMs\/2\):null/);
+  assert.match(measure, /pulseTimer=setTimeout\([\s\S]*?durationMs\/2\)/);
+  assert.match(measure, /pagePulseOffsetMs/);
+  assert.match(measure, /nodePulseOffsetMs/);
+  assert.equal((measure.match(/setInterval\(/g) ?? []).length, 0, 'the diagnostic must not add a recurring interval');
+  assert.equal((measure.match(/Math\.min\(120000,Math\.max\(0,/g) ?? []).length, 2, 'both offsets must stay bounded');
+  assert.match(measure, /if \(!result\.samples\.length\)\s*\{[\s\S]*?assert\.fail\('the packaged renderer produced no animation-frame samples/);
+  assert.match(measure, /finally\s*\{\s*if\(nodePulseTimer\)clearTimeout\(nodePulseTimer\);/);
+});
