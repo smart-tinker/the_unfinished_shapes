@@ -75,12 +75,12 @@ function checkHandoff(name, matches, message) {
   catch (error) { error.tusHandoffCheck = name; throw error; }
 }
 if (handoffMode) assert.equal(installDir.toLowerCase(), path.resolve(windowsInstallerHandoffInstallDir(process.env.LOCALAPPDATA)).toLowerCase(), 'installer handoff uses the pinned product install directory');
-async function launch(executablePath, label, { realQuitPrompt = false, codexSearchFixture = false } = {}) {
+async function launch(executablePath, label, { realQuitPrompt = false, codexSearchFixture = false, dataDirOverride = null } = {}) {
   let handoffCheck = 'startup-health';
   try {
     gpu = await createGpuDiagnostics(label);
     // Use an explicit software renderer on the GPU-less runner, as in Linux CI.
-    const appEnv = { ...process.env, TUS_DATA_DIR: handoffMode ? dataDir : '' };
+    const appEnv = { ...process.env, TUS_DATA_DIR: dataDirOverride || (handoffMode ? dataDir : '') };
     if (codexSearchFixture) {
       const pathKey = Object.keys(appEnv).find(key => key.toLowerCase() === 'path') || 'PATH';
       appEnv[pathKey] = codexSearchPath;
@@ -105,7 +105,7 @@ async function launch(executablePath, label, { realQuitPrompt = false, codexSear
 
     handoffCheck = 'user-data';
     const actualDataDir = await instance.evaluate(({ app }) => app.getPath('userData'));
-    checkHandoff('user-data', path.resolve(actualDataDir).toLowerCase() === path.resolve(dataDir).toLowerCase(), 'isolated profile user-data path matches');
+    checkHandoff('user-data', path.resolve(actualDataDir).toLowerCase() === path.resolve(dataDirOverride || dataDir).toLowerCase(), 'isolated profile user-data path matches');
 
     handoffCheck = 'startup-health';
     graphics.phase('world connection');
@@ -382,6 +382,61 @@ if (handoffMode) {
   assert.equal(JSON.parse(await readFile(path.join(dataDir, 'world.json'), 'utf8')).objects.length, 1, 'uninstall retains world');
   await run(installer, ['/S', `/D=${installDir}`], { timeout: 180000 });
   page = await launch(installedExe, 'reinstall after uninstall'); await verifyRestored(page); await close();
+
+  const settingsBeforeCodexFailure = await readFile(path.join(dataDir, 'settings.json'), 'utf8');
+  const codexFailureProfile = path.join(work, 'codex-connect-error-profile');
+  const codexFailureWorkspace = path.join(work, 'codex-connect-error-workspace');
+  const missingCodexExecutable = path.join(work, 'missing-codex-for-connect.exe');
+  await mkdir(codexFailureProfile, { recursive: true });
+  await mkdir(codexFailureWorkspace, { recursive: true });
+  let missingCodexIsAbsent = false;
+  try { await access(missingCodexExecutable); }
+  catch (error) { if (error.code === 'ENOENT') missingCodexIsAbsent = true; else throw error; }
+  assert.equal(missingCodexIsAbsent, true, 'the Codex executable fixture is absent');
+
+  page = await launch(installedExe, 'missing Codex executable connection feedback', { dataDirOverride: codexFailureProfile });
+  graphics.phase('Codex connection failure feedback stays visible');
+  await page.locator('#settings-open').click();
+  await page.locator('#workspace').fill(codexFailureWorkspace);
+  await page.locator('#codex').fill(missingCodexExecutable);
+  assert.equal(await page.locator('#new-game-thread').isChecked(), false, 'the fixture does not request a new conversation');
+  await page.locator('#workspace').focus();
+  let connectFocused = false;
+  for (let tab = 0; tab < 12; tab++) {
+    await page.keyboard.press('Tab');
+    if (await page.locator('#connect').evaluate(element => document.activeElement === element)) { connectFocused = true; break; }
+  }
+  assert.equal(connectFocused, true, 'Tab reaches Connect Codex');
+  await page.keyboard.press('Enter');
+  const expectedFeedback = 'Could not access Codex. Check the executable path and permissions, then select Connect again.';
+  await page.waitForFunction(expected => document.querySelector('#settings-message')?.textContent === expected, expectedFeedback);
+  const feedback = await page.locator('#settings-message').evaluate((element, expected) => {
+    const bounds = element.getBoundingClientRect();
+    const dialog = element.closest('#settings');
+    const dialogBounds = dialog.getBoundingClientRect();
+    const top = dialogBounds.top + dialog.clientTop;
+    const left = dialogBounds.left + dialog.clientLeft;
+    return {
+      exact: element.textContent === expected,
+      noElectronPrefix: !/Error invoking remote method|ENOENT/i.test(element.textContent),
+      accessible: element.getAttribute('role') === 'status' && element.getAttribute('aria-live') === 'polite',
+      visible: bounds.width > 0 && bounds.height > 0 && getComputedStyle(element).visibility === 'visible',
+      insideScrollport: bounds.top >= top && bounds.left >= left && bounds.bottom <= top + dialog.clientHeight && bounds.right <= left + dialog.clientWidth,
+      focusRemainsOnConnect: document.activeElement?.id === 'connect',
+      connectEnabled: !document.querySelector('#connect').disabled,
+      noNewConversation: !document.querySelector('#new-game-thread').checked,
+      settingsOpen: dialog.open,
+    };
+  }, expectedFeedback);
+  assert.deepEqual(feedback, {
+    exact: true, noElectronPrefix: true, accessible: true, visible: true, insideScrollport: true,
+    focusRemainsOnConnect: true, connectEnabled: true, noNewConversation: true, settingsOpen: true,
+  }, 'the safe Codex connection result is visible and accessible without moving focus');
+  const failedConnectSettings = await page.evaluate(() => window.tus.loadSettings());
+  assert.equal(failedConnectSettings.threadId || '', '', 'a failed connection does not start or resume a conversation');
+  await close('Codex connection feedback verified');
+  assert.equal(await readFile(path.join(dataDir, 'settings.json'), 'utf8'), settingsBeforeCodexFailure, 'the isolated fixture leaves the installer profile unchanged');
+
   await uninstall();
 }, () => close('final cleanup'),
   // These paths were proved absent before the test and belong to this disposable fixture.
