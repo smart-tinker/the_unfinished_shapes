@@ -5,10 +5,11 @@ import { PassThrough } from 'node:stream';
 import { readFile, realpath } from 'node:fs/promises';
 import { resolve } from 'node:path';
 import { CodexBridge, WORLD_TOOLS } from '../src/codex.mjs';
+import { buildFailureEvidence, createPreFilterToolCounts, recordPreFilterToolCall, snapshotPreFilterToolCalls } from '../tools/model-turn-snapshot.mjs';
 
 const clientVersion = JSON.parse(await readFile(new URL('../package.json', import.meta.url), 'utf8')).version;
 const cwd = await realpath(process.cwd());
-function fixture(handler = () => undefined, timeoutMs = 500) {
+function fixture(handler = () => undefined, timeoutMs = 500, onToolCallGate) {
   const child = new EventEmitter();
   child.stdin = new PassThrough(); child.stdout = new PassThrough(); child.stderr = new PassThrough();
   child.kill = () => { child.killed = true; };
@@ -31,7 +32,7 @@ function fixture(handler = () => undefined, timeoutMs = 500) {
     }
   });
   let spawnOptions;
-  const bridge = new CodexBridge({timeoutMs, clientVersion, spawnProcess: (executable,args,options) => {
+  const bridge = new CodexBridge({timeoutMs, clientVersion, onToolCallGate, spawnProcess: (executable,args,options) => {
     assert.equal(executable, process.execPath); assert.deepEqual(args,['app-server']);
     spawnOptions = options; return child;
   }});
@@ -249,6 +250,67 @@ test('dynamic tools route separately with exact arguments and structured respons
   assert.deepEqual(events[0],{type:'tool',id:88,name:'world_preview',arguments:args,threadId:'new-thread',turnId:'turn1'});
   f.bridge.respond(88,{success:true,contentItems:[{type:'inputText',text:'{"revision":1}'}]});
   assert.equal(f.requests.at(-1).result.success,true); f.bridge.stop();
+});
+
+test('pre-filter tool diagnostics count safe buckets without changing authorization or exposing payloads',async()=>{
+  const marker='synthetic-private-prefilter-value';
+  const observed=[],dispatched=[],counts={beforePause:createPreFilterToolCounts(),followup:createPreFilterToolCounts()};
+  let phase='beforePause',turnStarts=0;
+  const f=fixture(
+    message=>message.method==='turn/start'?{turn:{id:'turn'+(++turnStarts),status:'inProgress'}}:undefined,
+    500,
+    event=>{
+      observed.push(event);
+      recordPreFilterToolCall(counts[phase],event);
+      if(event.rejection==='namespace_present')throw new Error(marker);
+    },
+  );
+  await f.start({newGameThread:true});
+  f.bridge.on('event',event=>{if(event.type==='tool')dispatched.push(event);});
+  const call=(id,params)=>{
+    f.reply({id,method:'item/tool/call',params:{arguments:{private:marker},...params}});
+    return f.requests.findLast(request=>request.id===id);
+  };
+  assert.equal(call(71,{threadId:'new-thread',turnId:'turn1',tool:'world_state'}).result.success,false);
+  await f.bridge.send('Synthetic initial turn');
+  assert.equal(call(72,{threadId:'new-thread',turnId:'turn1',tool:'world_state'}),undefined);
+  f.bridge.respond(72,{success:true,contentItems:[]});
+  assert.equal(call(73,{threadId:'new-thread',turnId:'turn1',namespace:marker,tool:'world_preview'}).result.success,false);
+  assert.equal(call(74,{threadId:'other-thread',turnId:'turn1',tool:'world_state'}).result.success,false);
+  assert.equal(call(75,{threadId:'new-thread',turnId:'other-turn',tool:'world_apply'}).result.success,false);
+  assert.equal(call(76,{threadId:'new-thread',turnId:'turn1',tool:'private-tool'}).result.success,false);
+  f.reply({method:'turn/completed',params:{threadId:'new-thread',turn:{id:'turn1',status:'completed'}}});
+  phase='followup';
+  await f.bridge.send('Synthetic follow-up');
+  assert.equal(call(77,{threadId:'new-thread',turnId:'turn2',tool:'world_apply'}),undefined);
+  f.bridge.respond(77,{success:true,contentItems:[]});
+  assert.deepEqual(dispatched.map(event=>event.name),['world_state','world_apply']);
+  assert.deepEqual(observed,[
+    {tool:'world_state',rejection:'turn_not_active'},
+    {tool:'world_state',rejection:null},
+    {tool:'world_preview',rejection:'namespace_present'},
+    {tool:'world_state',rejection:'thread_mismatch'},
+    {tool:'world_apply',rejection:'turn_mismatch'},
+    {tool:'other',rejection:'tool_not_allowlisted'},
+    {tool:'world_apply',rejection:null},
+  ]);
+  const snapshot=snapshotPreFilterToolCalls(counts);
+  assert.deepEqual(snapshot.beforePause.rejections,{tool_not_allowlisted:1,namespace_present:1,thread_mismatch:1,turn_not_active:1,turn_mismatch:1,unknown:0});
+  assert.equal(snapshot.beforePause.tools.world_state.calls,3);
+  assert.equal(snapshot.beforePause.tools.world_state.accepted,1);
+  assert.equal(snapshot.beforePause.tools.world_state.rejected,2);
+  assert.equal(snapshot.followup.tools.world_apply.accepted,1);
+  const failure=buildFailureEvidence({
+    error:new Error(marker),model:'fixture-model',modelDigest:'fixture-digest',
+    cpuEvidence:{result:()=>({cpuOnly:true})},requestedGpuLayers:0,elapsedMs:1,
+    turnStatus:'failed',stage:'followup',goalTurnTrace:{},diagnostics:{result:()=>({})},toolGateCounts:counts,
+  });
+  assert.deepEqual(failure.preFilterToolCalls,snapshot);
+  assert.doesNotMatch(JSON.stringify({observed,failure}),/synthetic-private-prefilter-value|other-thread|private-tool|turnId|arguments/);
+  const saturated=createPreFilterToolCounts();
+  for(let i=0;i<300;i++)recordPreFilterToolCall(saturated,{tool:'other',rejection:null});
+  assert.equal(snapshotPreFilterToolCalls({beforePause:saturated}).beforePause.tools.other.calls,255);
+  f.bridge.stop();
 });
 
 test('tool calls cannot run outside an explicit turn, from another thread or namespace',async()=>{

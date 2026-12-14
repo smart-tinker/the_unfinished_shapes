@@ -60,8 +60,9 @@ export function toolResult(success, value) {
 
 /** Local Codex transport only: no model loop, credentials, or session-file access. */
 export class CodexBridge extends EventEmitter {
-  constructor({ spawnProcess = spawn, timeoutMs = 30_000, clientVersion } = {}) {
+  constructor({ spawnProcess = spawn, timeoutMs = 30_000, clientVersion, onToolCallGate } = {}) {
     super();
+    this.onToolCallGate = onToolCallGate;
     this.spawnProcess = spawnProcess;
     this.timeoutMs = timeoutMs;
     this.clientVersion = clientVersion;
@@ -394,7 +395,18 @@ export class CodexBridge extends EventEmitter {
         this.approvals.add(message.id);
         if (message.method === 'item/tool/call') {
           const params = message.params ?? {};
-          if (!WORLD_TOOLS.some(tool => tool.name === params.tool) || params.namespace || params.threadId !== this.threadId || (!this.turnId && !this.sending) || (this.turnId && params.turnId !== this.turnId)) {
+          const rejection = !WORLD_TOOLS.some(tool => tool.name === params.tool) ? 'tool_not_allowlisted'
+            : params.namespace ? 'namespace_present'
+              : params.threadId !== this.threadId ? 'thread_mismatch'
+                : !this.turnId && !this.sending ? 'turn_not_active'
+                  : this.turnId && params.turnId !== this.turnId ? 'turn_mismatch' : null;
+          try {
+            this.onToolCallGate?.({
+              tool: ['world_state', 'world_preview', 'world_apply'].includes(params.tool) ? params.tool : 'other',
+              rejection,
+            });
+          } catch {}
+          if (rejection !== null) {
             this.respond(message.id, toolResult(false, 'Tool call is not authorized for the active game turn.'));
           } else {
             this.emit('event', { type: 'tool', id: message.id, name: params.tool, arguments: params.arguments, threadId: params.threadId, turnId: params.turnId });
