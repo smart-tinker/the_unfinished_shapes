@@ -102,6 +102,19 @@ test('world_build preview uses returned design coordinates, not requested text',
   h.tool({ type: 'tool-result', name: 'world_build', arguments: { objectType: 'block', position: { x: 1, y: 2, z: 3 } }, result: { success: true, contentItems: [{ type: 'inputText', text: JSON.stringify({ preview: { objectType: 'block', ...input }, apply }) }] } });
   assert.match(h.element('agent-actions').children[0].textContent, /Preview block at \(4, 5, 6\)/);
 });
+test('world_build rejects a preview that differs from its Apply input', () => {
+  const h = activityHarness();
+  const input = { position: { x: 4, y: 5, z: 6 }, size: { x: 2, y: 2, z: 2 }, color: '#123456' };
+  const apply = { worldId: 'w', catalogVersion: 1, capabilityId: 'block', action: 'build', input };
+  const preview = { objectType: 'block', ...input, position: { ...input.position, x: 4.5 } };
+  h.tool({ type: 'tool-result', name: 'world_build', arguments: { objectType: 'block', ...input }, result: { success: true, contentItems: [{ type: 'inputText', text: JSON.stringify({ preview, apply }) }] } });
+  const row = h.element('agent-actions').children[0];
+  assert.equal(row.dataset.status, 'unconfirmed');
+  assert.equal(row.children.some(button => button.textContent === 'Apply build'), false);
+  assert.deepEqual(h.context.calls, []);
+  assert.equal(h.context.pollCount, 0);
+});
+
 test('world_build never confirms a move-like success, malformed output, or failed build', () => {
   for (const result of [
     { success: true, contentItems: [{ type: 'inputText', text: '{"revision":11}' }] },
