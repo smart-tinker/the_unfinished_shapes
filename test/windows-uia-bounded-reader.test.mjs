@@ -16,6 +16,38 @@ function filterAllowlistedOutput(output, allowedLines) {
 }
 
 const waitControlTest = fileURLToPath(new URL('./windows-uia-wait-control.ps1', import.meta.url));
+const controlTimingPrefix = 'TUS_UIA_CONTROL_TIMING: ';
+const controlTimingFields = ['prelude-ms', 'add-type-ms', 'control-ms', 'wait-ms', 'cleanup-eof-ms'];
+const nodeTimingPrefix = 'TUS_UIA_NODE_TIMING: ';
+const nodeTimingFields = ['spawn-ms', 'receipt-ms', 'close-ms'];
+const maxControlTimingMs = 15000;
+
+function parseControlTimingLine(output, prefix, fields) {
+  const unknown = Object.fromEntries(fields.map(field => [field, 'unknown']));
+  if (typeof output !== 'string') return unknown;
+  const lines = output.split(/\r?\n/).filter(line => line.startsWith(prefix));
+  if (lines.length !== 1) return unknown;
+  const values = lines[0].slice(prefix.length).split(',');
+  if (values.length !== fields.length) return unknown;
+  const parsed = {};
+  for (let index = 0; index < fields.length; index++) {
+    const pair = values[index].split('=');
+    if (pair.length !== 2 || pair[0] !== fields[index]) return unknown;
+    if (pair[1] === 'unknown') { parsed[fields[index]] = 'unknown'; continue; }
+    if (!/^(?:0|[1-9]\d{0,4})$/.test(pair[1]) || Number(pair[1]) > maxControlTimingMs) return unknown;
+    parsed[fields[index]] = Number(pair[1]);
+  }
+  return parsed;
+}
+
+function formatControlTimingLine(prefix, fields, values) {
+  return prefix + fields.map(field => {
+    const value = values[field];
+    return field + '=' + (value === 'unknown' ? 'unknown'
+      : Number.isSafeInteger(value) && value >= 0 && value <= maxControlTimingMs ? value : 'unknown');
+  }).join(',');
+}
+
 const safeControlMarkers = new Set([
   'TUS_UIA_CONTROL: control-start',
   'TUS_UIA_CONTROL: child-started',
@@ -150,16 +182,58 @@ test('synthetic wait control uses a .NET output delegate', () => {
   assert.doesNotMatch(source, /GetNewClosure|\$outputHandler/);
 });
 
+test('wait-control timing parser bounds exact phases and normalizes missing data', () => {
+  const phaseLine = 'TUS_UIA_CONTROL_TIMING: prelude-ms=12,add-type-ms=140,control-ms=35,wait-ms=1000,cleanup-eof-ms=8';
+  assert.deepEqual(parseControlTimingLine(phaseLine, controlTimingPrefix, controlTimingFields), {
+    'prelude-ms': 12, 'add-type-ms': 140, 'control-ms': 35, 'wait-ms': 1000, 'cleanup-eof-ms': 8,
+  });
+  assert.deepEqual(parseControlTimingLine('', controlTimingPrefix, controlTimingFields),
+    Object.fromEntries(controlTimingFields.map(field => [field, 'unknown'])));
+  assert.deepEqual(parseControlTimingLine(phaseLine.replace('add-type-ms=140', 'add-type-ms=unknown'),
+    controlTimingPrefix, controlTimingFields), {
+    'prelude-ms': 12, 'add-type-ms': 'unknown', 'control-ms': 35, 'wait-ms': 1000, 'cleanup-eof-ms': 8,
+  });
+  assert.deepEqual(parseControlTimingLine(phaseLine.replace('wait-ms=1000', 'wait-ms=15001'),
+    controlTimingPrefix, controlTimingFields),
+    Object.fromEntries(controlTimingFields.map(field => [field, 'unknown'])));
+  assert.deepEqual(parseControlTimingLine(phaseLine + ' C:\\private',
+    controlTimingPrefix, controlTimingFields),
+    Object.fromEntries(controlTimingFields.map(field => [field, 'unknown'])));
+  assert.deepEqual(parseControlTimingLine('TUS_UIA_NODE_TIMING: spawn-ms=2,receipt-ms=unknown,close-ms=1400',
+    nodeTimingPrefix, nodeTimingFields), { 'spawn-ms': 2, 'receipt-ms': 'unknown', 'close-ms': 1400 });
+  assert.deepEqual(parseControlTimingLine('', nodeTimingPrefix, nodeTimingFields),
+    Object.fromEntries(nodeTimingFields.map(field => [field, 'unknown'])));
+});
+
 test('bounded WaitForExit control honors 1000ms with redirected streams and async stdout drain', { skip: process.platform !== 'win32' }, async () => {
   const startedAt = Date.now();
   let stdout = '';
   let processFailed = false;
   let processOutcome = 'success';
+  const nodeStartedAt = process.hrtime.bigint();
+  let nodeSpawnMs = null;
+  let nodeReceiptMs = null;
+  let nodeCloseMs = null;
+  let markerTail = '';
+  const nodeElapsedMs = () => {
+    const milliseconds = Number((process.hrtime.bigint() - nodeStartedAt) / 1000000n);
+    return Number.isSafeInteger(milliseconds) && milliseconds <= maxControlTimingMs ? milliseconds : null;
+  };
   try {
-    ({ stdout } = await run('powershell.exe', [
+    const pending = run('powershell.exe', [
       '-NoLogo', '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass',
       '-File', waitControlTest,
-    ], { timeout: 15000, windowsHide: true }));
+    ], { timeout: 15000, windowsHide: true });
+    const child = pending.child;
+    child?.once('spawn', () => { nodeSpawnMs = nodeElapsedMs(); });
+    child?.once('close', () => { nodeCloseMs = nodeElapsedMs(); });
+    child?.stdout?.on('data', chunk => {
+      if (nodeReceiptMs !== null) return;
+      const text = markerTail + chunk.toString('utf8');
+      if (text.includes('TUS_UIA_CONTROL: control-start')) nodeReceiptMs = nodeElapsedMs();
+      else markerTail = text.slice(-'TUS_UIA_CONTROL: control-start'.length + 1);
+    });
+    ({ stdout } = await pending);
   } catch (error) {
     processFailed = true;
     const status = Number.isInteger(error?.code) ? 'exit-' + error.code
@@ -173,15 +247,27 @@ test('bounded WaitForExit control honors 1000ms with redirected streams and asyn
   const safeOutput = filterAllowlistedOutput(stdout, safeControlMarkers);
   console.log(safeOutput || 'TUS_UIA_CONTROL: no-safe-markers');
   const elapsed = Date.now() - startedAt;
-
-  assert.ok(elapsed < 6000, 'the bounded WaitForExit control completes within six seconds');
-  assert.equal(processFailed, false, 'the control PowerShell process exits successfully (' + processOutcome + ')');
-  for (const marker of [
+  const controlMarkersRequired = [
     'control-start', 'child-started', 'wait-started',
     'wait-returned', 'wait-timed-out', 'wait-within-bound',
     'kill-returned', 'reap-completed', 'process-exited',
     'stdout-eof-started', 'control-passed',
-  ]) {
+  ];
+  const safeLines = new Set(safeOutput.split(/\r?\n/));
+  const eofObserved = [...safeLines].some(line => /^TUS_UIA_CONTROL: stdout-eof-(?:completed|pending)$/.test(line));
+  const controlFailed = processFailed || elapsed >= 6000 ||
+    controlMarkersRequired.some(marker => !safeLines.has('TUS_UIA_CONTROL: ' + marker)) || !eofObserved;
+  if (controlFailed) {
+    const phaseTiming = parseControlTimingLine(stdout, controlTimingPrefix, controlTimingFields);
+    console.log(formatControlTimingLine(controlTimingPrefix, controlTimingFields, phaseTiming));
+    console.log(formatControlTimingLine(nodeTimingPrefix, nodeTimingFields, {
+      'spawn-ms': nodeSpawnMs, 'receipt-ms': nodeReceiptMs, 'close-ms': nodeCloseMs,
+    }));
+  }
+
+  assert.ok(elapsed < 6000, 'the bounded WaitForExit control completes within six seconds');
+  assert.equal(processFailed, false, 'the control PowerShell process exits successfully (' + processOutcome + ')');
+  for (const marker of controlMarkersRequired) {
     assert.match(safeOutput, new RegExp('^TUS_UIA_CONTROL: ' + marker + '$', 'm'), marker + ' is recorded');
   }
   assert.match(safeOutput, /^TUS_UIA_CONTROL: stdout-eof-(?:completed|pending)$/m,
