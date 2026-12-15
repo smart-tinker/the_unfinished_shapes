@@ -69,6 +69,7 @@ if (!handoffMode) {
 const systemPath = Object.entries(process.env).find(([key]) => key.toLowerCase() === 'path')?.[1] || '';
 const codexSearchPath = [codexSearchBin, ...Array(64).fill(codexSearchBin), systemPath].join(path.delimiter);
 const codexSearchIsolationRoot = path.join(work, 'codex-search-isolation');
+const codexSearchIsolatedUserData = path.join(codexSearchIsolationRoot, 'user-data');
 const codexSearchIsolatedAppData = path.join(codexSearchIsolationRoot, 'appdata');
 const codexSearchIsolatedLocalAppData = path.join(codexSearchIsolationRoot, 'localappdata');
 const codexSearchIsolatedProgramFiles = path.join(codexSearchIsolationRoot, 'programfiles');
@@ -87,11 +88,12 @@ function checkHandoff(name, matches, message) {
 }
 if (handoffMode) assert.equal(installDir.toLowerCase(), path.resolve(windowsInstallerHandoffInstallDir(process.env.LOCALAPPDATA)).toLowerCase(), 'installer handoff uses the pinned product install directory');
 async function launch(executablePath, label, { realQuitPrompt = false, codexSearchFixture = false, codexSearchIsolation = false } = {}) {
+  assert.ok(!(handoffMode && codexSearchIsolation), 'updater handoff and Codex search use separate user-data profiles');
   let handoffCheck = 'startup-health';
   try {
     gpu = await createGpuDiagnostics(label);
     // Use an explicit software renderer on the GPU-less runner, as in Linux CI.
-    const appEnv = { ...process.env, TUS_DATA_DIR: handoffMode ? dataDir : '' };
+    const appEnv = { ...process.env, TUS_DATA_DIR: handoffMode ? dataDir : codexSearchIsolation ? codexSearchIsolatedUserData : '' };
     if (codexSearchIsolation) {
       for (const [name, value] of Object.entries({
         APPDATA: codexSearchIsolatedAppData, LOCALAPPDATA: codexSearchIsolatedLocalAppData,
@@ -129,8 +131,10 @@ async function launch(executablePath, label, { realQuitPrompt = false, codexSear
     const actualDataPath = path.resolve(actualDataDir).toLowerCase();
     const expectedDataPath = path.resolve(dataDir).toLowerCase();
     const searchRootPath = path.resolve(codexSearchIsolationRoot).toLowerCase();
-    const isolatedSearchProfile = actualDataPath === searchRootPath || actualDataPath.startsWith(searchRootPath + path.sep);
-    checkHandoff('user-data', actualDataPath === expectedDataPath || (codexSearchIsolation && isolatedSearchProfile), 'isolated profile user-data path matches');
+    const isolatedSearchDataPath = path.resolve(codexSearchIsolatedUserData).toLowerCase();
+    const isolatedSearchProfile = codexSearchIsolation && actualDataPath === isolatedSearchDataPath &&
+      actualDataPath.startsWith(searchRootPath + path.sep);
+    checkHandoff('user-data', codexSearchIsolation ? isolatedSearchProfile : actualDataPath === expectedDataPath, 'isolated profile user-data path matches');
 
     handoffCheck = 'startup-health';
     graphics.phase('world connection');
@@ -464,6 +468,12 @@ if (handoffMode) {
     codexSearchIsolatedAppData, codexSearchIsolatedLocalAppData, codexSearchIsolatedProgramFiles,
     codexSearchIsolatedHome, codexSearchFirstBin, codexSearchLongBin,
   ].map(directory => mkdir(directory, { recursive: true })));
+  try {
+    await access(codexSearchIsolatedUserData);
+    throw new Error('Search user-data fixture must start fresh.');
+  } catch (error) {
+    if (error.code !== 'ENOENT') throw error;
+  }
   assert.ok(codexSearchLongExecutable.length > 200 && codexSearchLongExecutable.length < 260, 'the long-path fixture stays within the Windows legacy path limit');
   const searchPage = await launch(installedExe, 'Codex search acceptance', { codexSearchIsolation: true });
   graphics.phase('Codex empty and multiple search results at 1000x700');
