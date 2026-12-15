@@ -1,6 +1,6 @@
 import { _electron as electron } from 'playwright-core';
 import assert from 'node:assert/strict';
-import { access, mkdir, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
+import { access, mkdir, mkdtemp, readFile, readdir, realpath, rm, writeFile } from 'node:fs/promises';
 import { observeGraphics, closeSmokeApp, withSmokeCleanup } from './graphics-smoke.mjs';
 import { waitForUninstall } from './windows-uninstall.mjs';
 import { execFile } from 'node:child_process';
@@ -318,7 +318,9 @@ if (handoffMode) {
   await mkdir(path.dirname(codexSearchLongExecutable), { recursive: true });
   await writeFile(codexSearchLongExecutable, '');
   assert.equal((await readFile(codexSearchFirstExecutable)).length + (await readFile(codexSearchLongExecutable)).length, 0, 'the fixture executables are empty, inert files');
-  await runCodexSearch('multiple', 2, [codexSearchFirstExecutable.length, codexSearchLongExecutable.length]);
+  const resolvedCodexSearchPaths = await Promise.all([realpath(codexSearchFirstExecutable), realpath(codexSearchLongExecutable)]);
+  assert.ok(resolvedCodexSearchPaths[1].length > 200 && resolvedCodexSearchPaths[1].length < 260, 'the canonical long-path fixture stays within the Windows legacy path limit');
+  await runCodexSearch('multiple', 2, resolvedCodexSearchPaths.map(candidate => candidate.length));
   const candidates = searchPage.locator('#codex-results > button.codex-candidate');
   assert.equal(await candidates.count(), 2, 'the real packaged search returns both isolated candidates');
   const searchDidNotSelect = await searchPage.locator('#codex').evaluate((input, value) => input.value === value, codexInputBeforeSearch);
@@ -329,7 +331,7 @@ if (handoffMode) {
   for (let tab = 0; tab < 3; tab++) await searchPage.keyboard.press('Tab');
   assert.equal(await longCandidate.evaluate(button => document.activeElement === button), true, 'Tab reaches the long candidate in result order');
   await searchPage.keyboard.press('Enter');
-  const selectedLongPathMatches = await searchPage.locator('#codex').evaluate((input, expected) => input.value === expected, codexSearchLongExecutable);
+  const selectedLongPathMatches = await searchPage.locator('#codex').evaluate((input, expected) => input.value === expected, resolvedCodexSearchPaths[1]);
   assert.equal(selectedLongPathMatches, true, 'keyboard selection uses the long candidate without logging its path');
   const noConnect = await searchPage.evaluate(() =>
     document.querySelector('#settings-codex-status')?.textContent === 'Codex disconnected' &&
@@ -360,7 +362,7 @@ if (handoffMode) {
         bounds.bottom <= top + dialog.clientHeight && bounds.right <= left + dialog.clientWidth,
       viewportAtMinimum: innerWidth <= 1000 && innerHeight <= 700,
     };
-  }, codexSearchLongExecutable);
+  }, resolvedCodexSearchPaths[1]);
   assert.equal(longPathLayout.open, true, 'keyboard disclosure reveals the long path');
   assert.equal(longPathLayout.exactPath, true, 'the revealed path matches the searched candidate');
   assert.ok(longPathLayout.pathLength > 200 && longPathLayout.pathLength < 260, 'the displayed path exercises a long Windows path');
