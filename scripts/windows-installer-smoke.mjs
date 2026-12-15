@@ -401,8 +401,34 @@ if (handoffMode) {
   const longCandidate = candidates.nth(1);
   assert.equal(await searchPage.locator('#codex-results details').count(), 2, 'each candidate has its own collapsed path disclosure');
   await searchPage.locator('#find-codex').focus();
-  for (let tab = 0; tab < 3; tab++) await searchPage.keyboard.press('Tab');
-  assert.equal(await longCandidate.evaluate(button => document.activeElement === button), true, 'Tab reaches the long candidate in result order');
+  const forwardTabStops = [
+    ['Choose file', searchPage.locator('#browse-codex')],
+    ['first candidate', candidates.first()],
+    ['first candidate path summary', searchPage.locator('#codex-results details summary').first()],
+    ['second candidate', longCandidate],
+    ['second candidate path summary', searchPage.locator('#codex-results details summary').nth(1)],
+    ['search details', searchPage.locator('#codex-results + details > summary')],
+    ['new conversation checkbox', searchPage.locator('#new-game-thread')],
+    ['conversation history', searchPage.locator('#conversation-tools-note + details > summary')],
+    ['Connect', searchPage.locator('#connect')],
+    ['world server field', searchPage.locator('#server-url')],
+  ];
+  for (const [label, locator] of forwardTabStops) {
+    await searchPage.keyboard.press('Tab');
+    assert.equal(await locator.evaluate(element => document.activeElement === element), true, `Tab moves to ${label}`);
+  }
+  const reverseTabStops = [
+    ['Connect', searchPage.locator('#connect')],
+    ['conversation history', searchPage.locator('#conversation-tools-note + details > summary')],
+    ['new conversation checkbox', searchPage.locator('#new-game-thread')],
+    ['search details', searchPage.locator('#codex-results + details > summary')],
+    ['second candidate path summary', searchPage.locator('#codex-results details summary').nth(1)],
+    ['second candidate', longCandidate],
+  ];
+  for (const [label, locator] of reverseTabStops) {
+    await searchPage.keyboard.press('Shift+Tab');
+    assert.equal(await locator.evaluate(element => document.activeElement === element), true, `Shift+Tab moves to ${label}`);
+  }
   await searchPage.keyboard.press('Enter');
   const selectedLongPathMatches = await searchPage.locator('#codex').evaluate((input, expected) => input.value === expected, resolvedCodexSearchPaths[1]);
   assert.equal(selectedLongPathMatches, true, 'keyboard selection uses the long candidate without logging its path');
