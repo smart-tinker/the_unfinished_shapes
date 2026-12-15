@@ -441,6 +441,8 @@ test('failed Codex connection restores only submitter focus after disable blur',
 
 test('Settings shows only the confirmed runtime for the current Codex conversation', () => {
   const h = rendererHarness();
+  h.context.goalMessageContextId = null;
+  h.context.busy = false;
   h.context.settings = { threadId: 'current' };
   h.context.connected = true;
   const label = h.element('settings-codex-runtime');
