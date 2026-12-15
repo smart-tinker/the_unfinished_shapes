@@ -443,6 +443,7 @@ public sealed class TusUiaOutputCapture
   $phaseWatch = [Diagnostics.Stopwatch]::StartNew()
   $phaseWatch.Stop()
   $matcherResultReceipt = $null
+  $timeoutDrainComplete = $false
   $testDiagnostic = $null
   if (-not [string]::IsNullOrEmpty($ChildScriptOverride)) {
     $testDiagnostic = {
@@ -593,6 +594,7 @@ public sealed class TusUiaOutputCapture
         } catch {}
         return 'timeout-no-phase'
       }
+      $timeoutDrainComplete = $true
       $phases = @($outputCapture.Tokens.ToArray() | Where-Object { $_ -match '^phase-' })
       if ($phases.Count -gt 0) { return 'timeout-' + $phases[$phases.Count - 1] }
       try {
@@ -665,7 +667,8 @@ public sealed class TusUiaOutputCapture
       }
       if ($null -ne $matcherResultReceipt) {
         [Console]::Out.WriteLine('TUS_UIA_DIAG: matcher-result=' + $matcherResultReceipt)
-        [Console]::Out.WriteLine('TUS_UIA_DIAG: matcher-token=' + $outputCapture.MatcherTokenDiagnostic())
+        $matcherToken = if ($timeoutDrainComplete) { $outputCapture.MatcherTokenDiagnostic() } else { 'unknown' }
+        [Console]::Out.WriteLine('TUS_UIA_DIAG: matcher-token=' + $matcherToken)
         [Console]::Out.Flush()
       }
     } catch {}

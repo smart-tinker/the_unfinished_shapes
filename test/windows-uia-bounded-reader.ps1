@@ -52,6 +52,14 @@ $ready = [Threading.EventWaitHandle]::OpenExisting('__READY__')
 try { if (-not $ready.WaitOne(3000)) { exit 1 } } finally { $ready.Dispose() }
 Start-Sleep -Seconds 30
 '@
+    if ($EmitMatcherResult) {
+      $testChildScript = $testChildScript.Replace('Start-Sleep -Seconds 30', @'
+[Console]::Out.WriteLine('TUS_UIA_CHILD: phase-scan-complete')
+[Console]::Out.WriteLine('TUS_UIA_CHILD: mismatch')
+[Console]::Out.Flush()
+Start-Sleep -Seconds 30
+'@)
+    }
     $testChildScript = $testChildScript.Replace('__HOLDER__', $encodedHolder).Replace('__READY__', $readyName)
   } else {
     $testChildScript = 'Start-Sleep -Seconds 30'

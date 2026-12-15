@@ -392,6 +392,19 @@ test('timeout distinguishes incomplete stdout from complete stdout without phase
   }
 });
 
+test('incomplete stdout cannot confirm a captured matcher token', { skip: process.platform !== 'win32' }, async () => {
+  const { stdout } = await run('powershell.exe', [
+    '-NoLogo', '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass',
+    '-File', readerTest, '-DrainCase', 'incomplete', '-EmitMatcherResult',
+  ], { timeout: 35000, windowsHide: true });
+  const safeOutput = safeDiagnosticOutput(stdout);
+  assert.match(safeOutput, /^TUS_UIA_TEST: result=timeout-no-phase$/m);
+  assert.match(safeOutput, /^TUS_UIA_DIAG: timeout-drain=drain-incomplete$/m);
+  assert.match(safeOutput, /^TUS_UIA_DIAG: matcher-result=received-before-deadline$/m);
+  assert.match(safeOutput, /^TUS_UIA_DIAG: matcher-token=unknown$/m);
+  assert.doesNotMatch(safeOutput, /^TUS_UIA_DIAG: matcher-token=mismatch$/m);
+});
+
 test('allowlisted matcher result receipt does not turn a hung UIA child into success or a click', { skip: process.platform !== 'win32' }, async () => {
   const startedAt = Date.now();
   let stdout = '';
