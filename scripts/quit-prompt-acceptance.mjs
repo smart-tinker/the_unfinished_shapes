@@ -39,7 +39,7 @@ export function safeUiTimingLine(line) {
   return typeof line === 'string' && (safeUiTimingPattern.test(line) || safeUiPhaseReceiptTimingPattern.test(line)) ? line : null;
 }
 
-const safeUiDiagnosticPattern = /^TUS_UIA_DIAG: (?:(?:owner-window-wm-null|prompt-window-wm-null)=(?:responsive|timeout|unknown)|prompt-window-wm-null-reason=(?:not-run-no-budget|identity-mismatch|ambiguous-native-result)|matcher-result=(?:received-before-deadline|unknown)|timeout-drain=(?:drain-incomplete|drain-complete-no-phase))$/;
+const safeUiDiagnosticPattern = /^TUS_UIA_DIAG: (?:(?:owner-window-wm-null|prompt-window-wm-null)=(?:responsive|timeout|unknown)|prompt-window-wm-null-reason=(?:not-run-no-budget|identity-mismatch|ambiguous-native-result)|matcher-result=(?:received-before-deadline|unknown)|timeout-drain=(?:drain-incomplete|drain-complete-no-phase)|matcher-token=(?:mismatch|matched-0|matched-1|unavailable|none-or-multiple|unknown))$/;
 export function safeUiDiagnosticLine(line) {
   return typeof line === 'string' && safeUiDiagnosticPattern.test(line) ? line : null;
 }
