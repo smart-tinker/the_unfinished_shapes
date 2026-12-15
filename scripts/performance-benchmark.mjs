@@ -47,41 +47,50 @@ function seedWorld(objectCount, clientCount) {
 }
 function sleep(ms) { return new Promise(resolve=>setTimeout(resolve,ms)); }
 async function measureFrames(page,durationMs,context) {
-  const nodeStarted=performance.now();
-  const result=await page.evaluate(duration=>new Promise(resolve=>{
-    const samples=[];let previous=null,done=false,firstCallbackOffsetMs=null,safety;
-    const pageState=()=>({
-      hidden:document.hidden,
-      visibilityState:document.visibilityState,
-      focused:document.hasFocus(),
-      readyState:document.readyState,
-      canvasPresent:Boolean(document.querySelector('#viewport canvas')),
-      contextLost:typeof window.__smokeContextLost==='boolean'?window.__smokeContextLost:null,
-    });
-    const startState=pageState(),started=performance.now();
-    const finish=reason=>{
-      if(done)return;
-      done=true;
-      clearTimeout(safety);
-      const endState=pageState(),pageElapsedMs=performance.now()-started;
-      resolve({samples,diagnostic:{
-        rafCallbacks:samples.length+Number(previous!==null),
-        callbackOffsetsMs:firstCallbackOffsetMs===null?[]:[firstCallbackOffsetMs],
-        finishReason:reason,pageElapsedMs,pageState:{start:startState,end:endState},
-      }});
-    };
-    safety=setTimeout(()=>finish('safety-timeout'),duration+2500);
-    const frame=now=>{
-      if(done)return;
-      if(previous!==null)samples.push(now-previous);else firstCallbackOffsetMs=now-started;
-      previous=now;
-      if(now-started>=duration)finish('duration-reached');else requestAnimationFrame(frame);
-    };
-    requestAnimationFrame(frame);
-  }),durationMs);
+  const nodeStarted=performance.now(),captureHeartbeat=context.phase==='update'&&durationMs===1200;
+  let nodeHeartbeatOffsetMs=null;
+  const nodeHeartbeatTimer=captureHeartbeat?setTimeout(()=>{nodeHeartbeatOffsetMs=performance.now()-nodeStarted;},250):null;
+  let result;
+  try {
+    result=await page.evaluate(({duration,captureHeartbeat})=>new Promise(resolve=>{
+      const samples=[];let previous=null,done=false,firstCallbackOffsetMs=null,safety,heartbeatTimer,pageHeartbeatOffsetMs=null;
+      const pageState=()=>({
+        hidden:document.hidden,
+        visibilityState:document.visibilityState,
+        focused:document.hasFocus(),
+        readyState:document.readyState,
+        canvasPresent:Boolean(document.querySelector('#viewport canvas')),
+        contextLost:typeof window.__smokeContextLost==='boolean'?window.__smokeContextLost:null,
+      });
+      const startState=pageState(),started=performance.now();
+      const finish=reason=>{
+        if(done)return;
+        done=true;
+        clearTimeout(safety);clearTimeout(heartbeatTimer);
+        const endState=pageState(),pageElapsedMs=performance.now()-started;
+        resolve({samples,diagnostic:{
+          rafCallbacks:samples.length+Number(previous!==null),
+          callbackOffsetsMs:firstCallbackOffsetMs===null?[]:[firstCallbackOffsetMs],
+          finishReason:reason,pageElapsedMs,pageState:{start:startState,end:endState},
+          pageHeartbeatOffsetMs:captureHeartbeat?pageHeartbeatOffsetMs:null,
+        }});
+      };
+      if(captureHeartbeat)heartbeatTimer=setTimeout(()=>{pageHeartbeatOffsetMs=performance.now()-started;},250);
+      safety=setTimeout(()=>finish('safety-timeout'),duration+2500);
+      const frame=now=>{
+        if(done)return;
+        if(previous!==null)samples.push(now-previous);else firstCallbackOffsetMs=now-started;
+        previous=now;
+        if(now-started>=duration)finish('duration-reached');else requestAnimationFrame(frame);
+      };
+      requestAnimationFrame(frame);
+    }),{duration:durationMs,captureHeartbeat});
+  } finally {
+    if(nodeHeartbeatTimer!==null)clearTimeout(nodeHeartbeatTimer);
+  }
   const nodeWaitMs=performance.now()-nodeStarted;
   if (!result.samples.length) {
-    console.log('TUS_BENCHMARK_EMPTY_FRAME_WINDOW '+JSON.stringify({...context,durationMs,...result.diagnostic,nodeWaitMs}));
+    console.log('TUS_BENCHMARK_EMPTY_FRAME_WINDOW '+JSON.stringify({...context,durationMs,...result.diagnostic,nodeHeartbeatOffsetMs:captureHeartbeat?nodeHeartbeatOffsetMs:null,nodeWaitMs}));
     assert.fail('the packaged renderer produced no animation-frame samples; page='+JSON.stringify(result.diagnostic.pageState.end));
   }
   assert.ok(result.samples.every(value=>Number.isFinite(value)&&value>0),'renderer frame samples must be finite and positive');

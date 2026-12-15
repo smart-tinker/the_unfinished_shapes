@@ -11,7 +11,7 @@ const targets = {
 };
 
 /** Read-only candidate discovery. It never starts Codex or reads its profile/history. */
-export async function findCodex({platform = process.platform, arch = process.arch, env = process.env, home = homedir(), fs = nativeFs} = {}) {
+export async function findCodex({platform = process.platform, arch = process.arch, env = process.env, home = homedir(), fs = nativeFs, appAsarStat = file => fs.stat(file)} = {}) {
   const p = platform === 'win32' ? path.win32 : path.posix;
   const executable = platform === 'win32' ? 'codex.exe' : 'codex';
   const target = targets[`${platform}-${arch}`];
@@ -24,6 +24,10 @@ export async function findCodex({platform = process.platform, arch = process.arc
   const note = error => { if (!['ENOENT', 'ENOTDIR'].includes(error?.code)) incomplete = true; };
   async function exists(file) {
     try { return (await fs.stat(file)).isFile(); } catch (error) { note(error); return false; }
+  }
+  async function physicalAppAsar(file) {
+    try { return (await appAsarStat(file)).isFile(); }
+    catch (error) { note(error); return ['ENOENT','ENOTDIR'].includes(error?.code) ? false : null; }
   }
   async function children(directory, pattern, limit = 12) {
     if (!valid(directory)) return [];
@@ -53,7 +57,8 @@ export async function findCodex({platform = process.platform, arch = process.arc
       if (platform === 'win32') {
         if (!resolved.toLowerCase().endsWith('.exe')) return;
         // Desktop launchers are not the app-server CLI bundled in resources.
-        if (await exists(p.join(p.dirname(resolved),'resources','app.asar')) || await exists(p.join(p.dirname(resolved),'resources','codex.exe'))) return;
+        const appAsar = await physicalAppAsar(p.join(p.dirname(resolved),'resources','app.asar'));
+        if (appAsar !== false || await exists(p.join(p.dirname(resolved),'resources','codex.exe'))) return;
       } else await fs.access(resolved,constants.X_OK);
       if (seen.has(key(resolved))) return;
       seen.add(key(resolved)); candidates.push({path:resolved,source,label});

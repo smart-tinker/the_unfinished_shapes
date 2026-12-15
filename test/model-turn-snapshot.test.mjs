@@ -1,6 +1,20 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { buildFailureEvidence, snapshotModelTurn } from '../tools/model-turn-snapshot.mjs';
+import { buildFailureEvidence, snapshotModelTurn, createToolBoundaryCounts } from '../tools/model-turn-snapshot.mjs';
+
+test('boundary counts are bounded, isolated by snapshot and redact unrecognized values', () => {
+  const counts=createToolBoundaryCounts();
+  for(let i=0;i<300;i++) counts.observe({name:'world_preview',outcome:'accepted',args:'private'});
+  counts.observe({name:'private',outcome:'accepted'});
+  counts.observe({name:'world_preview',outcome:'private'});
+  const first=counts.take();
+  counts.observe({name:'other',outcome:'name'});
+  assert.equal(first.world_preview.accepted,255);
+  assert.equal(first.other.name,0);
+  assert.equal(counts.snapshot().other.name,1);
+  assert.equal(counts.snapshot().world_preview.accepted,0);
+  assert.doesNotMatch(JSON.stringify([first,counts.snapshot()]),/private|args/);
+});
 
 test('turn snapshots identify no-preview interruption without serializing raw events', () => {
   const marker = 'synthetic-private-value';
