@@ -114,6 +114,9 @@ const safeControlMarkers = new Set([
 ]);
 
 const safeDiagnosticMarkers = new Set([
+  'TUS_UIA_TEST: matcher-token-cases=pass',
+  ...['mismatch', 'matched-0', 'matched-1', 'unavailable', 'none-or-multiple', 'unknown']
+    .map(value => 'TUS_UIA_DIAG: matcher-token=' + value),
   'TUS_UIA_TEST: result=timeout-no-phase',
   'TUS_UIA_DIAG: timeout-drain=drain-incomplete',
   'TUS_UIA_DIAG: timeout-drain=drain-complete-no-phase',
@@ -389,6 +392,19 @@ test('timeout distinguishes incomplete stdout from complete stdout without phase
   }
 });
 
+test('incomplete stdout cannot confirm a captured matcher token', { skip: process.platform !== 'win32' }, async () => {
+  const { stdout } = await run('powershell.exe', [
+    '-NoLogo', '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass',
+    '-File', readerTest, '-DrainCase', 'incomplete', '-EmitMatcherResult',
+  ], { timeout: 35000, windowsHide: true });
+  const safeOutput = safeDiagnosticOutput(stdout);
+  assert.match(safeOutput, /^TUS_UIA_TEST: result=timeout-no-phase$/m);
+  assert.match(safeOutput, /^TUS_UIA_DIAG: timeout-drain=drain-incomplete$/m);
+  assert.match(safeOutput, /^TUS_UIA_DIAG: matcher-result=received-before-deadline$/m);
+  assert.match(safeOutput, /^TUS_UIA_DIAG: matcher-token=unknown$/m);
+  assert.doesNotMatch(safeOutput, /^TUS_UIA_DIAG: matcher-token=mismatch$/m);
+});
+
 test('allowlisted matcher result receipt does not turn a hung UIA child into success or a click', { skip: process.platform !== 'win32' }, async () => {
   const startedAt = Date.now();
   let stdout = '';
@@ -413,6 +429,11 @@ test('allowlisted matcher result receipt does not turn a hung UIA child into suc
     'an unfinished child remains a timeout even after its matcher result is observed');
   assert.match(safeOutput, /^TUS_UIA_DIAG: matcher-result=received-before-deadline$/m,
     'the callback records only timely receipt of an allowlisted matcher result');
+  assert.match(safeOutput, /^TUS_UIA_DIAG: matcher-token=mismatch$/m,
+    'the timed-out child reports only the bounded matcher token');
+  assert.match(safeOutput, /^TUS_UIA_TEST: matcher-token-cases=pass$/m,
+    'late, duplicate and unapproved tokens remain unknown');
+  assert.equal(stdout.includes('UNAPPROVED_SENTINEL'), false, 'unapproved values are not printed');
   assert.equal(stdout.includes('TUS_UIA_CHILD: mismatch'), false,
     'the actual matcher result is never printed by the parent diagnostic');
 });

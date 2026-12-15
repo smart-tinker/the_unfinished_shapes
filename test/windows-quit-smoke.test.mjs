@@ -851,7 +851,7 @@ test('UIA output drain stays bounded and cleanup reaps remain capped', async () 
   const normalDrainGuard = uia.indexOf('if (-not $drainComplete) {', normalOutputWait);
   const normalDrainExit = uia.indexOf("return 'unavailable'", normalDrainGuard);
   const resultsRead = uia.indexOf('$results = @($outputCapture.Tokens.ToArray()', normalDrainExit);
-  assert.match(uia.slice(timeoutDrainGuard, phasesRead), /return 'timeout-no-phase'\r?\n\s*\}\s*$/, 'the timeout drain guard returns before phase inspection');
+  assert.match(uia.slice(timeoutDrainGuard, phasesRead), /return 'timeout-no-phase'\r?\n\s*\}\s*\$timeoutDrainComplete = \$true\s*$/, 'the timeout drain guard returns before phase inspection');
   assert.equal(uia.split("return 'timeout-no-phase'").length - 1, 2, 'timeout-no-phase is reserved for the process-timeout branch');
   assert.ok(
     processTimeoutBranch >= processWait && processTimeoutBranch < timeoutDrainGuard &&

@@ -185,6 +185,38 @@ public sealed class TusUiaOutputCapture
     private bool matcherResultWindowSealed;
     private bool matcherResultReceivedBeforeDeadline;
     private int matcherResultCount;
+    private int diagnosticResultCount;
+    private string diagnosticResult;
+    private bool diagnosticResultLate;
+
+    public static string FormatMatcherTokenDiagnostic(int count, string value, bool late)
+    {
+        if (late || count > 1) return "unknown";
+        if (count != 1) return "none-or-multiple";
+        return value == "mismatch" || value == "matched-0" || value == "matched-1" || value == "unavailable"
+            ? value : "unknown";
+    }
+
+    private void ObserveMatcherTokenDiagnostic(string line)
+    {
+        const string prefix = "TUS_UIA_CHILD: ";
+        if (line != prefix + "mismatch" && line != prefix + "matched-0" &&
+            line != prefix + "matched-1" && line != prefix + "unavailable") return;
+        lock (phaseReceiptLock)
+        {
+            diagnosticResultCount = Math.Min(2, diagnosticResultCount + 1);
+            diagnosticResult = line.Substring(prefix.Length);
+            if (matcherResultWindowSealed || matcherResultBudgetWatch == null ||
+                matcherResultBudgetWatch.ElapsedTicks >= 6500L * Stopwatch.Frequency / 1000L)
+                diagnosticResultLate = true;
+        }
+    }
+
+    public string MatcherTokenDiagnostic()
+    {
+        lock (phaseReceiptLock)
+            return FormatMatcherTokenDiagnostic(diagnosticResultCount, diagnosticResult, diagnosticResultLate);
+    }
     private readonly int expectedProcessId;
     private readonly string expectedOwnerHandle;
     private readonly TusExpectedWindowProbe ownerWindowProbe;
@@ -361,6 +393,7 @@ public sealed class TusUiaOutputCapture
             try { OutputReadComplete.Set(); } catch (ObjectDisposedException) { }
             return;
         }
+        ObserveMatcherTokenDiagnostic(eventArgs.Data);
         Match token = TokenMatcher.Match(eventArgs.Data);
         if (token.Success)
         {
@@ -410,6 +443,7 @@ public sealed class TusUiaOutputCapture
   $phaseWatch = [Diagnostics.Stopwatch]::StartNew()
   $phaseWatch.Stop()
   $matcherResultReceipt = $null
+  $timeoutDrainComplete = $false
   $testDiagnostic = $null
   if (-not [string]::IsNullOrEmpty($ChildScriptOverride)) {
     $testDiagnostic = {
@@ -560,6 +594,7 @@ public sealed class TusUiaOutputCapture
         } catch {}
         return 'timeout-no-phase'
       }
+      $timeoutDrainComplete = $true
       $phases = @($outputCapture.Tokens.ToArray() | Where-Object { $_ -match '^phase-' })
       if ($phases.Count -gt 0) { return 'timeout-' + $phases[$phases.Count - 1] }
       try {
@@ -632,6 +667,8 @@ public sealed class TusUiaOutputCapture
       }
       if ($null -ne $matcherResultReceipt) {
         [Console]::Out.WriteLine('TUS_UIA_DIAG: matcher-result=' + $matcherResultReceipt)
+        $matcherToken = if ($timeoutDrainComplete) { $outputCapture.MatcherTokenDiagnostic() } else { 'unknown' }
+        [Console]::Out.WriteLine('TUS_UIA_DIAG: matcher-token=' + $matcherToken)
         [Console]::Out.Flush()
       }
     } catch {}

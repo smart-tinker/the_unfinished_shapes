@@ -52,6 +52,14 @@ $ready = [Threading.EventWaitHandle]::OpenExisting('__READY__')
 try { if (-not $ready.WaitOne(3000)) { exit 1 } } finally { $ready.Dispose() }
 Start-Sleep -Seconds 30
 '@
+    if ($EmitMatcherResult) {
+      $testChildScript = $testChildScript.Replace('Start-Sleep -Seconds 30', @'
+[Console]::Out.WriteLine('TUS_UIA_CHILD: phase-scan-complete')
+[Console]::Out.WriteLine('TUS_UIA_CHILD: mismatch')
+[Console]::Out.Flush()
+Start-Sleep -Seconds 30
+'@)
+    }
     $testChildScript = $testChildScript.Replace('__HOLDER__', $encodedHolder).Replace('__READY__', $readyName)
   } else {
     $testChildScript = 'Start-Sleep -Seconds 30'
@@ -94,3 +102,17 @@ try {
 $watch.Stop()
 [Console]::Out.WriteLine("TUS_UIA_TEST: result=$result")
 [Console]::Out.WriteLine("TUS_UIA_TEST: elapsed=$($watch.ElapsedMilliseconds)")
+if ($EmitMatcherResult) {
+  $cases = @(
+    @(1, 'mismatch', $false, 'mismatch'), @(1, 'matched-0', $false, 'matched-0'),
+    @(1, 'matched-1', $false, 'matched-1'), @(1, 'unavailable', $false, 'unavailable'),
+    @(0, '', $false, 'none-or-multiple'), @(2, 'mismatch', $false, 'unknown'),
+    @(1, 'mismatch', $true, 'unknown'), @(1, 'UNAPPROVED_SENTINEL', $false, 'unknown')
+  )
+  foreach ($case in $cases) {
+    if ([TusUiaOutputCapture]::FormatMatcherTokenDiagnostic($case[0], $case[1], $case[2]) -ne $case[3]) {
+      throw 'matcher-diagnostic-case-failed'
+    }
+  }
+  [Console]::Out.WriteLine('TUS_UIA_TEST: matcher-token-cases=pass')
+}
