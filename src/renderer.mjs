@@ -1386,7 +1386,40 @@ async function saveSettings({ reconnecting = false } = {}) {
   await poll();
 }
 $('save-world').addEventListener('click', async () => { try { await saveSettings(); $('world-message').textContent = 'World settings saved. Access token is kept only for this session.'; } catch (error) { $('world-message').textContent = error.message; } });
-$('settings-form').addEventListener('submit', async event => { event.preventDefault(); $('connect').disabled = true; $('settings-message').textContent = 'Connecting to your Codex app-server…'; try { await saveSettings({ reconnecting: true }); const result = await bridge.connectCodex({ ...settings, newGameThread: $('new-game-thread').checked }); settings.threadId = result.threadId; $('new-game-thread').checked = false; const { token, ...persisted } = settings; await bridge.saveSettings(persisted); connected = true; setAgentStatus('Ready · responds only when asked'); updateChatControls(); $('settings').close(); if ($('agent-controls').open) void refreshAgentControls(); addMessage(result.resumed ? 'Resumed your saved Codex conversation. It retains the tools registered when it was created. To use updated game commands, open Settings and explicitly select “Create a new game conversation”, then Connect. Your old conversation and its history are preserved. No request has been sent.' : 'Connected to your Codex workspace. No request has been sent.'); } catch (error) { const missingSavedThread = !$('new-game-thread').checked && settings.threadId && /thread not loaded/i.test(error.message); const connectionError = error.message.endsWith('Codex executable could not be accessed. Check the selected path and permissions.') ? 'Could not access Codex. Check the executable path and permissions, then select Connect again.' : error.message; $('settings-message').textContent = missingSavedThread ? 'This Codex profile cannot load the saved conversation. Check that TUS is using the profile where it was created, then retry, or explicitly select “Create a new game conversation” to start a separate one. The original conversation and its history are unchanged.' : connectionError; $('settings-message').scrollIntoView({ block: 'nearest' }); } finally { $('connect').disabled = false; } });
+$('settings-form').addEventListener('submit', async event => {
+  event.preventDefault();
+  const connect = $('connect');
+  const restoreConnectFocus = document.activeElement === connect;
+  let restoreConnectFocusOnFailure = false;
+  connect.disabled = true;
+  $('settings-message').textContent = 'Connecting to your Codex app-server…';
+  try {
+    await saveSettings({ reconnecting: true });
+    const result = await bridge.connectCodex({ ...settings, newGameThread: $('new-game-thread').checked });
+    settings.threadId = result.threadId;
+    $('new-game-thread').checked = false;
+    const { token, ...persisted } = settings;
+    await bridge.saveSettings(persisted);
+    connected = true;
+    setAgentStatus('Ready · responds only when asked');
+    updateChatControls();
+    $('settings').close();
+    if ($('agent-controls').open) void refreshAgentControls();
+    addMessage(result.resumed ? 'Resumed your saved Codex conversation. It retains the tools registered when it was created. To use updated game commands, open Settings and explicitly select “Create a new game conversation”, then Connect. Your old conversation and its history are preserved. No request has been sent.' : 'Connected to your Codex workspace. No request has been sent.');
+  } catch (error) {
+    restoreConnectFocusOnFailure = true;
+    const missingSavedThread = !$('new-game-thread').checked && settings.threadId && /thread not loaded/i.test(error.message);
+    const connectionError = error.message.endsWith('Codex executable could not be accessed. Check the selected path and permissions.') ? 'Could not access Codex. Check the executable path and permissions, then select Connect again.' : error.message;
+    $('settings-message').textContent = missingSavedThread ? 'This Codex profile cannot load the saved conversation. Check that TUS is using the profile where it was created, then retry, or explicitly select “Create a new game conversation” to start a separate one. The original conversation and its history are unchanged.' : connectionError;
+    $('settings-message').scrollIntoView({ block: 'nearest' });
+  } finally {
+    connect.disabled = false;
+    if (restoreConnectFocusOnFailure && restoreConnectFocus && $('settings').open &&
+        document.activeElement === document.body) {
+      connect.focus();
+    }
+  }
+});
 const updateStatus = text => { $('updates-status').textContent = text; };
 function showStartupUpdateNotice(result) {
   const button = $('updates-notice');
