@@ -17,6 +17,23 @@ export function createToolBoundaryCounts() {
   };
 }
 
+export function createTurnBoundaryTrace() {
+  const initial = createToolBoundaryCounts(), between = createToolBoundaryCounts(), followup = createToolBoundaryCounts();
+  let phase = 'initial';
+  return {
+    observe: observation => ({ initial, between, followup })[phase].observe(observation),
+    notification(method) {
+      if (method === 'turn/completed' && phase === 'initial') {
+        phase = 'between';
+        return initial.snapshot();
+      }
+      if (method === 'turn/started' && phase === 'between') phase = 'followup';
+      return null;
+    },
+    snapshot: () => ({ between: between.snapshot(), followup: followup.snapshot() }),
+  };
+}
+
 export function buildFailureEvidence({ error, model, modelDigest, cpuEvidence, requestedGpuLayers, elapsedMs, turnStatus, stage, goalTurnTrace, diagnostics }) {
   return {
     status: 'failed',
