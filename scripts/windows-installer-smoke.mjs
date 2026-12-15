@@ -438,10 +438,21 @@ if (handoffMode) {
   );
   assert.equal(noConnect, true, 'search and selection do not connect Codex or start a conversation');
   const longPathDisclosure = searchPage.locator('#codex-results details').nth(1);
-  assert.equal(await longPathDisclosure.evaluate(details => !details.open && !details.querySelector('.codex-result-path').getClientRects().length), true, 'the long path stays collapsed until keyboard disclosure');
+  const collapsedPathState = await longPathDisclosure.evaluate(details => ({
+    open: details.open,
+    pathVisible: details.querySelector('.codex-result-path').checkVisibility({ visibilityProperty: true }),
+  }));
+  assert.equal(collapsedPathState.open, false, 'the long path stays collapsed until keyboard disclosure');
+  assert.equal(collapsedPathState.pathVisible, false, 'closed disclosure content is not visible');
   const longPathSummary = longPathDisclosure.locator('summary');
   await longPathSummary.focus();
   await searchPage.keyboard.press('Enter');
+  const expandedPathState = await longPathDisclosure.evaluate(details => ({
+    open: details.open,
+    pathVisible: details.querySelector('.codex-result-path').checkVisibility({ visibilityProperty: true }),
+  }));
+  assert.equal(expandedPathState.open, true, 'Enter opens the path disclosure');
+  assert.equal(expandedPathState.pathVisible, true, 'the opened path disclosure is visible');
   const longPathElement = longPathDisclosure.locator('.codex-result-path');
   await longPathElement.scrollIntoViewIfNeeded();
   const longPathLayout = await longPathDisclosure.evaluate((details, expected) => {
