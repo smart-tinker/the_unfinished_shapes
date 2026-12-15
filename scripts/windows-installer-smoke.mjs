@@ -285,6 +285,78 @@ if (handoffMode) {
       clearTimeout(timer);
     }
   };
+  async function diagnoseCodexResourceStats(executables) {
+    const labels = ['first-app-asar', 'first-codex-exe', 'long-app-asar', 'long-codex-exe'];
+    const allowedResults = [
+      'file', 'directory', 'other', 'unavailable', 'error-enoent', 'error-enotdir',
+      'error-eacces', 'error-eperm', 'error-einval', 'error-enametoolong', 'error-other',
+    ];
+    const allowedStatuses = ['available', 'unavailable', 'timeout'];
+    let timer;
+    let result = { status: 'unavailable', results: [] };
+    try {
+      const paths = executables.flatMap(executable => {
+        const root = path.dirname(executable);
+        return [
+          path.join(root, 'resources', 'app.asar'),
+          path.join(root, 'resources', 'codex.exe'),
+        ];
+      });
+      result = await Promise.race([
+        instance.evaluate(async (_electron, resourcePaths) => {
+          const statResult = async (api, target) => {
+            if (!api?.promises || typeof api.promises.stat !== 'function') return 'unavailable';
+            try {
+              const stat = await api.promises.stat(target);
+              return stat.isFile() ? 'file' : stat.isDirectory() ? 'directory' : 'other';
+            } catch (error) {
+              const code = typeof error?.code === 'string' ? error.code : '';
+              return ['ENOENT', 'ENOTDIR', 'EACCES', 'EPERM', 'EINVAL', 'ENAMETOOLONG'].includes(code)
+                ? 'error-' + code.toLowerCase()
+                : 'error-other';
+            }
+          };
+          try {
+            const moduleApi = process.getBuiltinModule('module');
+            if (typeof moduleApi?.createRequire !== 'function') return { status: 'unavailable', results: [] };
+            const load = moduleApi.createRequire(process.execPath);
+            const fs = load('fs');
+            const originalFs = load('original-fs');
+            const results = [];
+            for (const target of resourcePaths) {
+              results.push({
+                fs: await statResult(fs, target),
+                original: await statResult(originalFs, target),
+              });
+            }
+            return { status: 'available', results };
+          } catch {
+            return { status: 'unavailable', results: [] };
+          }
+        }, paths),
+        new Promise(resolve => {
+          timer = setTimeout(() => resolve({ status: 'timeout', results: [] }), 1000);
+        }),
+      ]);
+    } catch {
+      result = { status: 'unavailable', results: [] };
+    } finally {
+      clearTimeout(timer);
+    }
+    const status = allowedStatuses.includes(result?.status) ? result.status : 'unavailable';
+    const details = labels.map((label, index) => {
+      const pair = result?.results?.[index] || {};
+      const fsResult = allowedResults.includes(pair.fs) ? pair.fs : 'unknown';
+      const originalResult = allowedResults.includes(pair.original) ? pair.original : 'unknown';
+      const comparison = fsResult === 'unknown' || originalResult === 'unknown'
+        ? 'unknown'
+        : fsResult === originalResult ? 'match' : 'mismatch';
+      return label + '=fs-' + fsResult + ',original-' + originalResult + ',compare-' + comparison;
+    });
+    try {
+      console.log('TUS_CODEX_RESOURCE_STAT status=' + status + ' ' + details.join(' '));
+    } catch {}
+  }
   const runCodexSearch = async (phase, expectedCandidates, expectedPathLengths) => {
     const findButton = searchPage.locator('#find-codex');
     assert.equal(await findButton.isEnabled(), true, 'Find Codex is enabled before each search');
@@ -303,6 +375,7 @@ if (handoffMode) {
       throw error;
     }
     const state = await readCodexSearchState();
+    if (phase === 'multiple' && state.status === 'incomplete') await diagnoseCodexResourceStats(resolvedCodexSearchPaths);
     assert.deepEqual({
       status: state.status, candidates: state.candidates, pathLengths: state.pathLengths, find: state.find,
     }, {
