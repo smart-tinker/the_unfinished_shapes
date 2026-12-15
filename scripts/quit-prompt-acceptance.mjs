@@ -91,6 +91,14 @@ export async function safeKeepOpenOutcome(attempt) {
   }
 }
 
+export function safeUiProcessTermination(error) {
+  return error?.code === 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER' ? 'buffer-limit'
+    : error?.killed === true ? 'killed'
+    : typeof error?.code === 'number' ? 'exit'
+    : ['ENOENT', 'EACCES', 'EPERM'].includes(error?.code) ? 'spawn-error'
+    : typeof error?.signal === 'string' && error.signal ? 'signal' : 'unknown';
+}
+
 async function ui(action, pid, menuKey, apartment = 'MTA', ownerWindowHandle) {
   const startedAt = Date.now();
   const args = [
@@ -116,6 +124,7 @@ async function ui(action, pid, menuKey, apartment = 'MTA', ownerWindowHandle) {
       : 'exit-' + (String(error.code ?? 'unknown').replace(/[^A-Za-z0-9_-]/g, '').slice(0, 32) || 'unknown');
     const detail = safeUiFailureOutcome(markers.slice(-3).map(line => line.slice(9).toLowerCase()), processFailure);
     const failure = new Error('Windows native quit UI action failed: ' + action + ' (' + detail + ')');
+    if (action === 'assert-body-mismatch-rejected') failure.uiProcessTermination = safeUiProcessTermination(error);
     if (action === 'keep-open' && error.killed === true) failure.killed = true;
     throw failure;
   }
@@ -454,6 +463,10 @@ async function assertModifiedPromptIsNotClicked(app, pid, modifiedField, ownerWi
       } catch (error) {
         const safeOutcome = /exit-[a-z0-9_-]+|timeout-[a-z0-9-]+|(?:script-start|window-api-ready)-no-status|ui-(?:child-(?:starting|started|waiting|finished|killing|kill-waiting|exit-checking|output-draining|finally-exit-checking|finally-killing|finally-waiting|disposing)|payload-(?:preparing|ready|writing|written))|prompt-reader-timeout-[a-z0-9-]+|prompt-owner-window-unavailable|prompt-window-(?:not-found|title-mismatch|owner-mismatch|process-mismatch|ambiguous)|prompt-foreground-activation-rejected|expected-foreground-prompt-unavailable|quit-dialog-not-found|automation-error-[a-z0-9]+-at-[a-z0-9-]+|modified-body-(?:button-returned|unverified|rejected)|expected-body-(?:mismatch|unavailable|timeout)|test-prompt-not-found|test-prompt-dismissed|prompt-(?:foreground-window-unavailable|foreground-title-mismatch|expected-body-(?:mismatch|unavailable|timeout)|(?:invalid-window|title-mismatch|button-count-mismatch|expected-buttons-missing|requested-button-missing|expected-message-mismatch|expected-message-unavailable|matched))/gi;
         const outcomeTokens = [...String(error?.message || '').matchAll(safeOutcome)];
+        const termination = ['buffer-limit', 'killed', 'exit', 'spawn-error', 'signal'].includes(error?.uiProcessTermination)
+          ? error.uiProcessTermination : 'unknown';
+        console.log('TUS_QUIT_DIAG: ui-process=' + termination +
+          ' safe-outcome=' + (outcomeTokens.length ? 'recognized' : 'unrecognized'));
         const safeFailure = outcomeTokens.length ? outcomeTokens[outcomeTokens.length - 1][0].toLowerCase() : 'probe-failed';
         const timeout = safeFailure.match(/^prompt-reader-timeout-phase-([a-z0-9-]+)$/);
         outcome = timeout ? 'timeout-' + timeout[1] : safeFailure === 'modified-body-button-returned'
