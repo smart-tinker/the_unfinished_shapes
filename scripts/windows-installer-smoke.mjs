@@ -83,9 +83,9 @@ const codexSearchIsolatedLocalAppData = path.join(codexSearchIsolationRoot, 'loc
 const codexSearchIsolatedProgramFiles = path.join(codexSearchIsolationRoot, 'programfiles');
 const codexSearchIsolatedHome = path.join(codexSearchIsolationRoot, 'home');
 const codexSearchFirstBin = path.join(codexSearchIsolationRoot, 'path-one');
-const codexSearchLongBin = path.join(codexSearchIsolationRoot, 'path-two');
+const codexSearchLongBin = path.join(codexSearchIsolationRoot, 'path-two', ...Array(3).fill(`long-${'x'.repeat(35)}`));
 const codexSearchFirstExecutable = path.join(codexSearchFirstBin, 'codex.exe');
-const codexSearchLongExecutable = path.join(codexSearchLongBin, ...Array(3).fill(`long-${'x'.repeat(35)}`), 'codex.exe');
+const codexSearchLongExecutable = path.join(codexSearchLongBin, 'codex.exe');
 const codexSearchSystemRoot = Object.entries(process.env).find(([key]) => key.toLowerCase() === 'systemroot')?.[1] || 'C:\\Windows';
 const codexSearchScenarioPath = [codexSearchFirstBin, codexSearchLongBin, path.win32.join(codexSearchSystemRoot, 'System32')].join(path.delimiter);
 let instance, graphics, gpu;
@@ -112,6 +112,8 @@ async function launch(executablePath, label, { realQuitPrompt = false, codexSear
       }
       const pathKey = Object.keys(appEnv).find(key => key.toLowerCase() === 'path') || 'PATH';
       appEnv[pathKey] = codexSearchScenarioPath;
+      assert.equal(Object.keys(appEnv).filter(key => key.toLowerCase() === 'path').length, 1, 'the isolated Windows search has one case-insensitive PATH key');
+      assert.equal(appEnv[pathKey] === codexSearchScenarioPath, true, 'the isolated Windows search receives its controlled PATH');
     } else if (codexSearchFixture) {
       const pathKey = Object.keys(appEnv).find(key => key.toLowerCase() === 'path') || 'PATH';
       appEnv[pathKey] = codexSearchPath;
@@ -249,7 +251,10 @@ if (handoffMode) {
   const savedSettingsBeforeSearch = JSON.stringify(await searchPage.evaluate(() => window.tus.loadSettings()));
   const codexInputBeforeSearch = await searchPage.locator('#codex').inputValue();
   const runCodexSearch = async () => {
-    await searchPage.locator('#find-codex').focus();
+    const findButton = searchPage.locator('#find-codex');
+    assert.equal(await findButton.isEnabled(), true, 'Find Codex is enabled before each search');
+    await findButton.focus();
+    assert.equal(await findButton.evaluate(button => document.activeElement === button), true, 'Find Codex has focus before each Enter');
     await searchPage.keyboard.press('Enter');
   };
   await runCodexSearch();
