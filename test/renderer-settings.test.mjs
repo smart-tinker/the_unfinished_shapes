@@ -438,3 +438,34 @@ test('failed Codex connection restores only submitter focus after disable blur',
     assert.equal(h.element('new-game-thread').checked, false);
   }
 });
+
+test('Settings shows only the confirmed runtime for the current Codex conversation', () => {
+  const h = rendererHarness();
+  h.context.settings = { threadId: 'current' };
+  h.context.connected = true;
+  const label = h.element('settings-codex-runtime');
+  const state = { connected: true, threadId: 'current', runtime: { name: 'Codex', version: '0.123.4' } };
+  h.context.agentControlState = state;
+  h.run('refreshAgentStatus()');
+  assert.equal(label.textContent, 'Runtime: Codex 0.123.4');
+  assert.equal(label.hidden, false);
+  for (const next of [
+    null, { ...state, connected: false }, { ...state, threadId: 'previous' },
+    { ...state, runtime: null }, { ...state, runtime: { name: 'Codex', version: '' } },
+    { ...state, runtime: { name: 'C:\\private\\codex.exe', version: '1.0' } },
+    { ...state, runtime: { name: 'Codex', version: '/private/path' } },
+  ]) {
+    h.context.agentControlState = next;
+    h.run('refreshAgentStatus()');
+    assert.equal(label.textContent, '');
+    assert.equal(label.hidden, true);
+  }
+  h.context.agentControlState = state;
+  h.context.settings.threadId = 'next';
+  h.run('refreshAgentStatus()');
+  assert.equal(label.hidden, true, 'a previous conversation cannot supply the new runtime');
+  h.context.settings.threadId = 'current';
+  h.context.connected = false;
+  h.run('refreshAgentStatus()');
+  assert.equal(label.hidden, true);
+});

@@ -67,11 +67,18 @@ function refreshAgentStatus() {
     : agentControlState?.threadStatus === 'idle' ? 'Connected · idle'
     : agentControlState?.threadStatus === 'systemError' ? 'Codex reported an error'
     : 'Connected · activity unknown';
-  setAgentStatus(status);
+  const runtime = connected && agentControlState?.connected === true && settings?.threadId &&
+    agentControlState.threadId === settings.threadId ? agentControlState.runtime : null;
+  setAgentStatus(status, runtime);
 }
-function setAgentStatus(status) {
+function setAgentStatus(status, runtime = null) {
   $('agent-status').textContent = status;
   $('settings-codex-status').textContent = status;
+  const hasRuntime = typeof runtime?.name === 'string' && /^[A-Za-z0-9][A-Za-z0-9 ._-]{0,63}$/.test(runtime.name) &&
+    typeof runtime?.version === 'string' && /^[A-Za-z0-9][A-Za-z0-9.+_-]{0,63}$/.test(runtime.version);
+  const runtimeLabel = $('settings-codex-runtime');
+  runtimeLabel.textContent = hasRuntime ? 'Runtime: ' + runtime.name + ' ' + runtime.version : '';
+  runtimeLabel.hidden = !hasRuntime;
   const recovery = $('settings-codex-recovery');
   const activityUnknown = connected && status === 'Connected · activity unknown';
   const reportedError = connected && status === 'Codex reported an error';
