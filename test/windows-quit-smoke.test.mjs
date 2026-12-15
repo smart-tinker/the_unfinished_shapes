@@ -1019,3 +1019,20 @@ test('second modified-body Keep Open reports only the safe attempt outcome', asy
   ]);
   assert.equal(JSON.stringify(outcomes).includes(sentinel), false);
 });
+
+
+test('UI process diagnostics expose only fixed buckets', async () => {
+  const { safeUiProcessTermination } = await import('../scripts/quit-prompt-acceptance.mjs');
+  const secret = 'private stdout stderr and path';
+  for (const [error, bucket] of [
+    [{ code: 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER', stdout: secret }, 'buffer-limit'],
+    [{ killed: true, signal: secret }, 'killed'],
+    [{ code: 2, stderr: secret }, 'exit'],
+    [{ code: 'ENOENT', message: secret }, 'spawn-error'],
+    [{ signal: 'SIGTERM', message: secret }, 'signal'],
+    [{ code: secret, message: secret }, 'unknown'],
+    [null, 'unknown'],
+  ]) {
+    assert.equal(safeUiProcessTermination(error), bucket);
+  }
+});
