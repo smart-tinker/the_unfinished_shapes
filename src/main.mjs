@@ -2,6 +2,7 @@ import { app, BrowserWindow, ipcMain, dialog } from 'electron';
 import { mkdir, mkdtemp, readFile, readdir, rm } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { createRequire } from 'node:module';
 import { mkdirSync } from 'node:fs';
 import { createHash, randomBytes } from 'node:crypto';
 import { CodexBridge } from './codex.mjs';
@@ -15,6 +16,7 @@ const userData = process.env.TUS_DATA_DIR ? path.resolve(process.env.TUS_DATA_DI
 mkdirSync(userData,{recursive:true});
 app.setPath('userData',userData);
 const here = path.dirname(fileURLToPath(import.meta.url));
+const originalFs = createRequire(import.meta.url)('original-fs');
 let win, bridge, localServer, connectedWorld, gameToolSession, fullscreenRestoreBounds;
 let pendingRelaunch = null, availableUpdate = null, downloadedUpdate = null, extractedUpdate = null, updateDownloadController = null;
 const updaterSmokeBoundary = process.argv.includes('--tus-smoke-provenance-diagnostic')
@@ -440,7 +442,7 @@ app.whenReady().then(async()=>{
       throw error;
     }
   });
-  handle('codex:find',()=>findCodex());
+  handle('codex:find',()=>findCodex({appAsarStat:file=>originalFs.promises.stat(file)}));
   handle('path:choose',async(kind)=>{if(!['workspace','codex'].includes(kind)) throw new Error('Unsupported path choice');const result=await dialog.showOpenDialog(win,{title:kind==='workspace'?'Choose game repository':'Choose Codex executable',properties:[kind==='workspace'?'openDirectory':'openFile']});return result.canceled?null:result.filePaths[0];});
   handle('world:request', async({serverUrl:url,token,method='GET',path:route,body})=>{
     if(!['/state','/command'].includes(route)|| !['GET','POST'].includes(method)) throw new Error('Unsupported world request');

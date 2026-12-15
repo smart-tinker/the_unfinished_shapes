@@ -37,6 +37,7 @@ export function rendererHarness() {
       get textContent() { return this._textContent + this.children.map(child => child.textContent ?? '').join(''); },
       set textContent(value) { this._textContent = String(value); this.children = []; },
       addEventListener(name, listener) { this.listeners[name] = listener; },
+      scrollIntoView() {},
       setAttribute(name, value) { this[name] = value; },
       replaceChildren(...children) { this.children = []; this._textContent = ''; children.forEach(child => this.append(child)); },
       append(...children) { children.forEach(child => { child.parent = this; this.children.push(child); }); },
