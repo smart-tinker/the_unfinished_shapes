@@ -8,7 +8,7 @@ import { CodexBridge, WORLD_TOOLS } from '../src/codex.mjs';
 
 const clientVersion = JSON.parse(await readFile(new URL('../package.json', import.meta.url), 'utf8')).version;
 const cwd = await realpath(process.cwd());
-function fixture(handler = () => undefined, timeoutMs = 500) {
+function fixture(handler = () => undefined, timeoutMs = 500, onToolObservation) {
   const child = new EventEmitter();
   child.stdin = new PassThrough(); child.stdout = new PassThrough(); child.stderr = new PassThrough();
   child.kill = () => { child.killed = true; };
@@ -31,7 +31,7 @@ function fixture(handler = () => undefined, timeoutMs = 500) {
     }
   });
   let spawnOptions;
-  const bridge = new CodexBridge({timeoutMs, clientVersion, spawnProcess: (executable,args,options) => {
+  const bridge = new CodexBridge({timeoutMs, clientVersion, onToolObservation, spawnProcess: (executable,args,options) => {
     assert.equal(executable, process.execPath); assert.deepEqual(args,['app-server']);
     spawnOptions = options; return child;
   }});
@@ -262,6 +262,18 @@ test('tool calls cannot run outside an explicit turn, from another thread or nam
     assert.equal(f.requests.at(-1).result.success,false);
   }
   assert.equal(events.length,0);f.bridge.stop();
+});
+
+test('tool boundary observes only fixed categories before authorization filtering', async () => {
+  const seen=[]; const f=fixture(undefined,500,observation=>seen.push(observation));
+  await f.start({newGameThread:true}); await f.bridge.send('Synthetic request');
+  const params={threadId:'new-thread',turnId:'turn1',tool:'world_preview',arguments:{private:'sentinel'}};
+  for(const overrides of [{},{tool:'private-name'},{namespace:'private-namespace'},{threadId:'private-thread'},{turnId:'private-turn'}])
+    f.reply({id:93,method:'item/tool/call',params:{...params,...overrides}});
+  assert.deepEqual(seen,[{name:'world_preview',outcome:'accepted'},{name:'other',outcome:'name'},
+    {name:'world_preview',outcome:'namespace'},{name:'world_preview',outcome:'thread'},{name:'world_preview',outcome:'turn'}]);
+  assert.equal(f.requests.filter(m=>m.id===93 && m.result?.success===false).length,4);
+  f.bridge.stop();
 });
 
 test('world tool schema exposes explicit flat operations without ownership mutation',()=>{

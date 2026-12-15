@@ -13,7 +13,7 @@ import { createWorldServer } from '../src/server.mjs';
 import { createGameToolSession } from '../src/game-tools.mjs';
 import { createCpuEvidence } from './cpu-evidence.mjs';
 import { createModelDiagnostics } from './model-diagnostics.mjs';
-import { buildFailureEvidence, snapshotModelTurn } from './model-turn-snapshot.mjs';
+import { buildFailureEvidence, snapshotModelTurn, createToolBoundaryCounts } from './model-turn-snapshot.mjs';
 
 const codexPath=process.env.TUS_TEST_CODEX;
 const model='qwen3-local-cpu';
@@ -56,6 +56,7 @@ const server=await createWorldServer({dataPath:path.join(dir,'world.json'),users
 let bridge,timer,modelProcess,codexProcess,gameToolSession;
 const cpuEvidence=createCpuEvidence();
 const diagnostics=createModelDiagnostics();
+const boundaryCounts=createToolBoundaryCounts();
 let proxy,stage='initializing';
 const events=[];const started=Date.now();let failure;
 let turnStatus='not_started',goalUpdates=[],goalCleared=false,historyEvents=[],turnStartedCount=0;
@@ -101,7 +102,7 @@ try {
  const address=await server.start();
  const connection={url:`http://127.0.0.1:${address.port}`,token,connectionId:randomBytes(16).toString('hex')};
  gameToolSession=createGameToolSession(connection);
- bridge=new CodexBridge({clientVersion,timeoutMs:30000,spawnProcess:(exe,args,options)=>(codexProcess=spawn(exe,args,{...options,env:{PATH:process.env.PATH,HOME:dir,USERPROFILE:dir,TMPDIR:dir,TEMP:dir,TMP:dir,CODEX_HOME:home,NO_PROXY:'127.0.0.1,localhost',no_proxy:'127.0.0.1,localhost'}}))});
+ bridge=new CodexBridge({clientVersion,timeoutMs:30000,onToolObservation:boundaryCounts.observe,spawnProcess:(exe,args,options)=>(codexProcess=spawn(exe,args,{...options,env:{PATH:process.env.PATH,HOME:dir,USERPROFILE:dir,TMPDIR:dir,TEMP:dir,TMP:dir,CODEX_HOME:home,NO_PROXY:'127.0.0.1,localhost',no_proxy:'127.0.0.1,localhost'}}))});
  let resolveDone,rejectDone;
  const done=new Promise((resolve,reject)=>{resolveDone=resolve;rejectDone=reject;});
  // A handler is attached before any operation can reject the completion promise.
@@ -148,6 +149,7 @@ try {
  stage='turn_completed';
  assert.equal(turnStatus,'completed');
  firstTurnSnapshot=snapshotModelTurn({events,turnStatus,turnStartedCount});
+ firstTurnSnapshot.bridgeCalls=boundaryCounts.take();
  assert.ok(goalUpdates.some(update=>update.threadId===initialControls.threadId&&update.status==='active'),'native Goal updates must be emitted for the active thread');
  await bridge.pauseGoal();
  const followupTurnId=bridge.turnId;
@@ -157,6 +159,7 @@ try {
  }
  const pausedState=await bridge.readControlState();
  afterPauseSnapshot=snapshotModelTurn({events,turnStatus,turnStartedCount,followupTurnInterrupted});
+ afterPauseSnapshot.bridgeCalls=boundaryCounts.take();
  assert.equal(pausedState.goal.status,'paused');
  assert.equal(pausedState.thread.status.type,'idle','pause plus stopping the current turn must leave the conversation idle');
  assert.equal(bridge.turnId,null,'no native turn may remain active before clearing the Goal');
@@ -230,7 +233,7 @@ try {
   elapsedMs:Date.now()-started,
   turnStatus,
   stage,
-  goalTurnTrace:{beforePause:firstTurnSnapshot,afterPause:afterPauseSnapshot,followupTurnInterrupted},
+  goalTurnTrace:{beforePause:firstTurnSnapshot,afterPause:afterPauseSnapshot,afterFollowup:boundaryCounts.snapshot(),followupTurnInterrupted},
   diagnostics:diagnostics.result(),
   worldRevision:state.revision,
   objectCount:state.objects.length
@@ -242,7 +245,7 @@ try {
  const evidence=buildFailureEvidence({
   error,model,modelDigest,cpuEvidence,requestedGpuLayers:0,elapsedMs:Date.now()-started,
   turnStatus,stage,
-  goalTurnTrace:{beforePause:firstTurnSnapshot,afterPause:afterPauseSnapshot,followupTurnInterrupted},
+  goalTurnTrace:{beforePause:firstTurnSnapshot,afterPause:afterPauseSnapshot,afterFollowup:boundaryCounts.snapshot(),followupTurnInterrupted},
   diagnostics
  });
  console.error(JSON.stringify(evidence));

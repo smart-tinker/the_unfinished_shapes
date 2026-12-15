@@ -1,6 +1,22 @@
 const TOOL_NAMES = ['world_state', 'world_preview', 'world_apply'];
 const TURN_STATUSES = new Set(['completed', 'interrupted', 'failed', 'running', 'unknown']);
 
+// Keep only fixed buckets; no tool arguments or identities cross this boundary.
+export function createToolBoundaryCounts() {
+  const outcomes = ['accepted', 'name', 'namespace', 'thread', 'turn'];
+  const empty = () => Object.fromEntries([...TOOL_NAMES, 'other'].map(name =>
+    [name, Object.fromEntries(outcomes.map(outcome => [outcome, 0]))]));
+  let counts = empty();
+  return {
+    observe({ name, outcome }) {
+      if (Object.hasOwn(counts, name) && outcomes.includes(outcome))
+        counts[name][outcome] = Math.min(255, counts[name][outcome] + 1);
+    },
+    snapshot: () => structuredClone(counts),
+    take() { const result = counts; counts = empty(); return result; },
+  };
+}
+
 export function buildFailureEvidence({ error, model, modelDigest, cpuEvidence, requestedGpuLayers, elapsedMs, turnStatus, stage, goalTurnTrace, diagnostics }) {
   return {
     status: 'failed',
