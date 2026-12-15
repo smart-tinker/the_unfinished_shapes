@@ -250,16 +250,66 @@ if (handoffMode) {
   await searchPage.locator('#settings-open').click();
   const savedSettingsBeforeSearch = JSON.stringify(await searchPage.evaluate(() => window.tus.loadSettings()));
   const codexInputBeforeSearch = await searchPage.locator('#codex').inputValue();
-  const runCodexSearch = async () => {
+  const noResultMessage = 'No candidate was found in the searched locations. Choose a file manually.';
+  const multipleResultMessage = '2 Codex candidates found. Select one or choose a file manually.';
+  const readCodexSearchState = async () => {
+    let timer;
+    const unavailable = { status: 'unavailable', candidates: 0, pathLengths: [], statusLength: 0, find: 'unknown', focus: 'unknown' };
+    try {
+      return await Promise.race([
+        searchPage.evaluate(({ emptyMessage, multipleMessage }) => {
+          const text = document.querySelector('#codex-search-status')?.textContent || '';
+          const button = document.querySelector('#find-codex');
+          const paths = Array.from(document.querySelectorAll('#codex-results .codex-result-path')).slice(0, 3);
+          const status = text === emptyMessage ? 'empty'
+            : text === multipleMessage ? 'multiple'
+              : /^\d+ Codex candidates? found\./u.test(text) ? 'one-or-other-count'
+                : text === 'Searching known locations…' ? 'searching'
+                  : /incomplete/iu.test(text) ? 'incomplete'
+                    : text.startsWith('Search could not finish') ? 'error'
+                      : text ? 'other' : 'missing';
+          return {
+            status,
+            candidates: Math.min(3, document.querySelectorAll('#codex-results > button.codex-candidate').length),
+            pathLengths: paths.map(element => Math.min(4096, element.textContent.length)),
+            statusLength: Math.min(256, text.length),
+            find: !button ? 'missing' : button.disabled ? 'disabled' : 'enabled',
+            focus: !button ? 'missing' : document.activeElement === button ? 'find' : 'other',
+          };
+        }, { emptyMessage: noResultMessage, multipleMessage: multipleResultMessage }),
+        new Promise(resolve => { timer = setTimeout(() => resolve(unavailable), 1000); }),
+      ]);
+    } catch {
+      return unavailable;
+    } finally {
+      clearTimeout(timer);
+    }
+  };
+  const runCodexSearch = async (phase, expectedCandidates, expectedPathLengths) => {
     const findButton = searchPage.locator('#find-codex');
     assert.equal(await findButton.isEnabled(), true, 'Find Codex is enabled before each search');
     await findButton.focus();
     assert.equal(await findButton.evaluate(button => document.activeElement === button), true, 'Find Codex has focus before each Enter');
     await searchPage.keyboard.press('Enter');
+    try {
+      await searchPage.waitForFunction(() => {
+        const button = document.querySelector('#find-codex');
+        return button && !button.disabled;
+      }, null, { timeout: 30000 });
+    } catch (error) {
+      const state = await readCodexSearchState();
+      console.log('TUS_CODEX_SEARCH: phase=' + phase + ' status=' + state.status + ' candidates=' + state.candidates +
+        ' pathLengths=' + state.pathLengths.join(',') + ' statusLength=' + state.statusLength + ' find=' + state.find + ' focus=' + state.focus);
+      throw error;
+    }
+    const state = await readCodexSearchState();
+    assert.deepEqual({
+      status: state.status, candidates: state.candidates, pathLengths: state.pathLengths, find: state.find,
+    }, {
+      status: phase, candidates: expectedCandidates, pathLengths: expectedPathLengths, find: 'enabled',
+    }, 'Codex search preserves the expected status, candidate count and path lengths');
   };
-  await runCodexSearch();
-  const noResultMessage = 'No candidate was found in the searched locations. Choose a file manually.';
-  await searchPage.waitForFunction(expected => document.querySelector('#codex-search-status')?.textContent === expected, noResultMessage);
+  await runCodexSearch('empty', 0, []);
   assert.equal(await searchPage.locator('#codex-results > button.codex-candidate').count(), 0, 'an empty search renders no candidates');
   const emptySearchKeptInput = await searchPage.locator('#codex').evaluate((input, value) => input.value === value, codexInputBeforeSearch);
   assert.equal(emptySearchKeptInput, true, 'empty search does not change the selected executable');
@@ -268,8 +318,7 @@ if (handoffMode) {
   await mkdir(path.dirname(codexSearchLongExecutable), { recursive: true });
   await writeFile(codexSearchLongExecutable, '');
   assert.equal((await readFile(codexSearchFirstExecutable)).length + (await readFile(codexSearchLongExecutable)).length, 0, 'the fixture executables are empty, inert files');
-  await runCodexSearch();
-  await searchPage.waitForFunction(() => document.querySelector('#codex-search-status')?.textContent === '2 Codex candidates found. Select one or choose a file manually.');
+  await runCodexSearch('multiple', 2, [codexSearchFirstExecutable.length, codexSearchLongExecutable.length]);
   const candidates = searchPage.locator('#codex-results > button.codex-candidate');
   assert.equal(await candidates.count(), 2, 'the real packaged search returns both isolated candidates');
   const searchDidNotSelect = await searchPage.locator('#codex').evaluate((input, value) => input.value === value, codexInputBeforeSearch);
