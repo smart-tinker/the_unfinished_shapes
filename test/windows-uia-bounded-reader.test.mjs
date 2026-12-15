@@ -114,6 +114,7 @@ const safeControlMarkers = new Set([
 ]);
 
 const safeDiagnosticMarkers = new Set([
+  'TUS_UIA_TEST: result=timeout-no-phase',
   'TUS_UIA_DIAG: timeout-drain=drain-incomplete',
   'TUS_UIA_DIAG: timeout-drain=drain-complete-no-phase',
   'TUS_UIA_TEST: result=timeout-phase-child-start',
