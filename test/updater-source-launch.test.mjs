@@ -13,14 +13,21 @@ test('installed-source restart reuses the source executable and profile configur
 });
 
 
-test('Windows installed-source handoff pins one user-data profile before fixture writes', async () => {
+test('Windows clean, search and updater launches keep user-data profiles separate', async () => {
   const smoke = await readFile(new URL('../scripts/updater-release-smoke.mjs', import.meta.url), 'utf8');
   const helper = await readFile(new URL('../scripts/windows-installer-smoke.mjs', import.meta.url), 'utf8');
 
   assert.ok(smoke.includes("const dataDir = handoffProfile ? handoffProfile.userData : path.join(workDir, 'data')"));
   assert.ok(smoke.includes('TUS_DATA_DIR: profile.userData'));
   assert.ok(helper.includes("const dataDir = path.resolve(process.env.TUS_DATA_DIR || path.join(process.env.APPDATA, 'the-unfinished-shapes'))"));
-  assert.ok(helper.includes("TUS_DATA_DIR: handoffMode ? dataDir : ''"), 'only the isolated handoff overrides the native default path');
+  assert.ok(helper.includes("const codexSearchIsolatedUserData = path.join(codexSearchIsolationRoot, 'user-data')"));
+  assert.ok(helper.includes("assert.ok(!(handoffMode && codexSearchIsolation), 'updater handoff and Codex search use separate user-data profiles');"));
+  assert.ok(helper.includes("TUS_DATA_DIR: handoffMode ? dataDir : codexSearchIsolation ? codexSearchIsolatedUserData : ''"), 'clean install stays on the native default, search gets only its fresh profile, and handoff keeps dataDir');
+  assert.ok(helper.includes("const isolatedSearchDataPath = path.resolve(codexSearchIsolatedUserData).toLowerCase()"));
+  assert.ok(helper.includes('actualDataPath === isolatedSearchDataPath'));
+  assert.ok(helper.includes('actualDataPath.startsWith(searchRootPath + path.sep)'));
+  assert.ok(helper.includes('await access(codexSearchIsolatedUserData)'), 'the search profile must be absent before launch');
+  assert.equal((helper.match(/codexSearchIsolation: true/g) || []).length, 1, 'only the separate search launch uses its isolated profile');
 
   const identity = helper.indexOf("console.log('TUS_INSTALLER_HANDOFF stage=source-identity-verified')");
   const fixture = helper.indexOf('await mkdir(settingsFixture.workspacePath', identity);

@@ -1,6 +1,6 @@
 import { _electron as electron } from 'playwright-core';
 import assert from 'node:assert/strict';
-import { access, mkdir, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
+import { access, mkdir, mkdtemp, readFile, readdir, realpath, rm, writeFile } from 'node:fs/promises';
 import { observeGraphics, closeSmokeApp, withSmokeCleanup } from './graphics-smoke.mjs';
 import { waitForUninstall } from './windows-uninstall.mjs';
 import { execFile } from 'node:child_process';
@@ -29,12 +29,20 @@ const handoffRoot = process.env.TUS_SMOKE_HANDOFF_ROOT ? path.resolve(process.en
 if (handoffMode) assert.ok(handoffRoot, 'handoff uses the updater smoke temporary root');
 const work = handoffRoot ? path.join(handoffRoot, 'fixture') : await mkdtemp(path.join(os.tmpdir(), 'tus-installer-'));
 const dataDir = path.resolve(process.env.TUS_DATA_DIR || path.join(process.env.APPDATA, 'the-unfinished-shapes'));
+async function assertNativeProfileAbsent() {
+  try {
+    await access(dataDir);
+  } catch (error) {
+    if (error.code === 'ENOENT') return;
+    throw error;
+  }
+  throw new Error('The native clean profile must remain absent until its first launch.');
+}
 if (handoffMode === 'verify-target') {
   await access(work);
   await access(dataDir);
 } else {
-  try { await access(dataDir); throw new Error('Refusing to modify a pre-existing app data directory.'); }
-  catch (error) { if (error.code !== 'ENOENT') throw error; }
+  await assertNativeProfileAbsent();
 }
 let installer = process.env.TUS_SMOKE_INSTALLER;
 if (!installer) {
@@ -69,14 +77,15 @@ if (!handoffMode) {
 const systemPath = Object.entries(process.env).find(([key]) => key.toLowerCase() === 'path')?.[1] || '';
 const codexSearchPath = [codexSearchBin, ...Array(64).fill(codexSearchBin), systemPath].join(path.delimiter);
 const codexSearchIsolationRoot = path.join(work, 'codex-search-isolation');
+const codexSearchIsolatedUserData = path.join(codexSearchIsolationRoot, 'user-data');
 const codexSearchIsolatedAppData = path.join(codexSearchIsolationRoot, 'appdata');
 const codexSearchIsolatedLocalAppData = path.join(codexSearchIsolationRoot, 'localappdata');
 const codexSearchIsolatedProgramFiles = path.join(codexSearchIsolationRoot, 'programfiles');
 const codexSearchIsolatedHome = path.join(codexSearchIsolationRoot, 'home');
 const codexSearchFirstBin = path.join(codexSearchIsolationRoot, 'path-one');
-const codexSearchLongBin = path.join(codexSearchIsolationRoot, 'path-two');
+const codexSearchLongBin = path.join(codexSearchIsolationRoot, 'path-two', ...Array(3).fill(`long-${'x'.repeat(35)}`));
 const codexSearchFirstExecutable = path.join(codexSearchFirstBin, 'codex.exe');
-const codexSearchLongExecutable = path.join(codexSearchLongBin, ...Array(3).fill(`long-${'x'.repeat(35)}`), 'codex.exe');
+const codexSearchLongExecutable = path.join(codexSearchLongBin, 'codex.exe');
 const codexSearchSystemRoot = Object.entries(process.env).find(([key]) => key.toLowerCase() === 'systemroot')?.[1] || 'C:\\Windows';
 const codexSearchScenarioPath = [codexSearchFirstBin, codexSearchLongBin, path.win32.join(codexSearchSystemRoot, 'System32')].join(path.delimiter);
 let instance, graphics, gpu;
@@ -87,11 +96,12 @@ function checkHandoff(name, matches, message) {
 }
 if (handoffMode) assert.equal(installDir.toLowerCase(), path.resolve(windowsInstallerHandoffInstallDir(process.env.LOCALAPPDATA)).toLowerCase(), 'installer handoff uses the pinned product install directory');
 async function launch(executablePath, label, { realQuitPrompt = false, codexSearchFixture = false, codexSearchIsolation = false } = {}) {
+  assert.ok(!(handoffMode && codexSearchIsolation), 'updater handoff and Codex search use separate user-data profiles');
   let handoffCheck = 'startup-health';
   try {
     gpu = await createGpuDiagnostics(label);
     // Use an explicit software renderer on the GPU-less runner, as in Linux CI.
-    const appEnv = { ...process.env, TUS_DATA_DIR: handoffMode ? dataDir : '' };
+    const appEnv = { ...process.env, TUS_DATA_DIR: handoffMode ? dataDir : codexSearchIsolation ? codexSearchIsolatedUserData : '' };
     if (codexSearchIsolation) {
       for (const [name, value] of Object.entries({
         APPDATA: codexSearchIsolatedAppData, LOCALAPPDATA: codexSearchIsolatedLocalAppData,
@@ -102,6 +112,8 @@ async function launch(executablePath, label, { realQuitPrompt = false, codexSear
       }
       const pathKey = Object.keys(appEnv).find(key => key.toLowerCase() === 'path') || 'PATH';
       appEnv[pathKey] = codexSearchScenarioPath;
+      assert.equal(Object.keys(appEnv).filter(key => key.toLowerCase() === 'path').length, 1, 'the isolated Windows search has one case-insensitive PATH key');
+      assert.equal(appEnv[pathKey] === codexSearchScenarioPath, true, 'the isolated Windows search receives its controlled PATH');
     } else if (codexSearchFixture) {
       const pathKey = Object.keys(appEnv).find(key => key.toLowerCase() === 'path') || 'PATH';
       appEnv[pathKey] = codexSearchPath;
@@ -129,8 +141,10 @@ async function launch(executablePath, label, { realQuitPrompt = false, codexSear
     const actualDataPath = path.resolve(actualDataDir).toLowerCase();
     const expectedDataPath = path.resolve(dataDir).toLowerCase();
     const searchRootPath = path.resolve(codexSearchIsolationRoot).toLowerCase();
-    const isolatedSearchProfile = actualDataPath === searchRootPath || actualDataPath.startsWith(searchRootPath + path.sep);
-    checkHandoff('user-data', actualDataPath === expectedDataPath || (codexSearchIsolation && isolatedSearchProfile), 'isolated profile user-data path matches');
+    const isolatedSearchDataPath = path.resolve(codexSearchIsolatedUserData).toLowerCase();
+    const isolatedSearchProfile = codexSearchIsolation && actualDataPath === isolatedSearchDataPath &&
+      actualDataPath.startsWith(searchRootPath + path.sep);
+    checkHandoff('user-data', codexSearchIsolation ? isolatedSearchProfile : actualDataPath === expectedDataPath, 'isolated profile user-data path matches');
 
     handoffCheck = 'startup-health';
     graphics.phase('world connection');
@@ -210,8 +224,162 @@ if (handoffMode) {
   }
 } else {
   await withSmokeCleanup(async () => {
-  // A genuinely clean first install must launch before any profile directory exists.
+  // Keep the native profile absent through search, then exercise its first launch.
   await run(installer, ['/S', `/D=${installDir}`], { timeout: 180000 });
+  await assertNativeProfileAbsent();
+  await Promise.all([
+    codexSearchIsolatedAppData, codexSearchIsolatedLocalAppData, codexSearchIsolatedProgramFiles,
+    codexSearchIsolatedHome, codexSearchFirstBin, codexSearchLongBin,
+  ].map(directory => mkdir(directory, { recursive: true })));
+  try {
+    await access(codexSearchIsolatedUserData);
+    throw new Error('Search user-data fixture must start fresh.');
+  } catch (error) {
+    if (error.code !== 'ENOENT') throw error;
+  }
+  assert.ok(codexSearchLongExecutable.length > 200 && codexSearchLongExecutable.length < 260, 'the long-path fixture stays within the Windows legacy path limit');
+  const searchPage = await launch(installedExe, 'Codex search acceptance', { codexSearchIsolation: true });
+  graphics.phase('Codex empty and multiple search results at 1000x700');
+  const searchWindowSize = await instance.evaluate(({ BrowserWindow }) => {
+    const win = BrowserWindow.getAllWindows()[0];
+    win.setSize(1000, 700);
+    return win.getSize();
+  });
+  assert.deepEqual(searchWindowSize, [1000, 700], 'Codex search runs at the supported 1000 by 700 window size');
+  await searchPage.waitForFunction(() => innerWidth <= 1000 && innerHeight <= 700);
+  await searchPage.locator('#settings-open').click();
+  const savedSettingsBeforeSearch = JSON.stringify(await searchPage.evaluate(() => window.tus.loadSettings()));
+  const codexInputBeforeSearch = await searchPage.locator('#codex').inputValue();
+  const noResultMessage = 'No candidate was found in the searched locations. Choose a file manually.';
+  const multipleResultMessage = '2 Codex candidates found. Select one or choose a file manually.';
+  const readCodexSearchState = async () => {
+    let timer;
+    const unavailable = { status: 'unavailable', candidates: 0, pathLengths: [], statusLength: 0, find: 'unknown', focus: 'unknown' };
+    try {
+      return await Promise.race([
+        searchPage.evaluate(({ emptyMessage, multipleMessage }) => {
+          const text = document.querySelector('#codex-search-status')?.textContent || '';
+          const button = document.querySelector('#find-codex');
+          const paths = Array.from(document.querySelectorAll('#codex-results .codex-result-path')).slice(0, 3);
+          const status = text === emptyMessage ? 'empty'
+            : text === multipleMessage ? 'multiple'
+              : /^\d+ Codex candidates? found\./u.test(text) ? 'one-or-other-count'
+                : text === 'Searching known locations…' ? 'searching'
+                  : /incomplete/iu.test(text) ? 'incomplete'
+                    : text.startsWith('Search could not finish') ? 'error'
+                      : text ? 'other' : 'missing';
+          return {
+            status,
+            candidates: Math.min(3, document.querySelectorAll('#codex-results > button.codex-candidate').length),
+            pathLengths: paths.map(element => Math.min(4096, element.textContent.length)),
+            statusLength: Math.min(256, text.length),
+            find: !button ? 'missing' : button.disabled ? 'disabled' : 'enabled',
+            focus: !button ? 'missing' : document.activeElement === button ? 'find' : 'other',
+          };
+        }, { emptyMessage: noResultMessage, multipleMessage: multipleResultMessage }),
+        new Promise(resolve => { timer = setTimeout(() => resolve(unavailable), 1000); }),
+      ]);
+    } catch {
+      return unavailable;
+    } finally {
+      clearTimeout(timer);
+    }
+  };
+  const runCodexSearch = async (phase, expectedCandidates, expectedPathLengths) => {
+    const findButton = searchPage.locator('#find-codex');
+    assert.equal(await findButton.isEnabled(), true, 'Find Codex is enabled before each search');
+    await findButton.focus();
+    assert.equal(await findButton.evaluate(button => document.activeElement === button), true, 'Find Codex has focus before each Enter');
+    await searchPage.keyboard.press('Enter');
+    try {
+      await searchPage.waitForFunction(() => {
+        const button = document.querySelector('#find-codex');
+        return button && !button.disabled;
+      }, null, { timeout: 30000 });
+    } catch (error) {
+      const state = await readCodexSearchState();
+      console.log('TUS_CODEX_SEARCH: phase=' + phase + ' status=' + state.status + ' candidates=' + state.candidates +
+        ' pathLengths=' + state.pathLengths.join(',') + ' statusLength=' + state.statusLength + ' find=' + state.find + ' focus=' + state.focus);
+      throw error;
+    }
+    const state = await readCodexSearchState();
+    assert.deepEqual({
+      status: state.status, candidates: state.candidates, pathLengths: state.pathLengths, find: state.find,
+    }, {
+      status: phase, candidates: expectedCandidates, pathLengths: expectedPathLengths, find: 'enabled',
+    }, 'Codex search preserves the expected status, candidate count and path lengths');
+  };
+  await runCodexSearch('empty', 0, []);
+  assert.equal(await searchPage.locator('#codex-results > button.codex-candidate').count(), 0, 'an empty search renders no candidates');
+  const emptySearchKeptInput = await searchPage.locator('#codex').evaluate((input, value) => input.value === value, codexInputBeforeSearch);
+  assert.equal(emptySearchKeptInput, true, 'empty search does not change the selected executable');
+  await mkdir(path.dirname(codexSearchFirstExecutable), { recursive: true });
+  await writeFile(codexSearchFirstExecutable, '');
+  await mkdir(path.dirname(codexSearchLongExecutable), { recursive: true });
+  await writeFile(codexSearchLongExecutable, '');
+  assert.equal((await readFile(codexSearchFirstExecutable)).length + (await readFile(codexSearchLongExecutable)).length, 0, 'the fixture executables are empty, inert files');
+  const resolvedCodexSearchPaths = await Promise.all([realpath(codexSearchFirstExecutable), realpath(codexSearchLongExecutable)]);
+  assert.ok(resolvedCodexSearchPaths[1].length > 200 && resolvedCodexSearchPaths[1].length < 260, 'the canonical long-path fixture stays within the Windows legacy path limit');
+  await runCodexSearch('multiple', 2, resolvedCodexSearchPaths.map(candidate => candidate.length));
+  const candidates = searchPage.locator('#codex-results > button.codex-candidate');
+  assert.equal(await candidates.count(), 2, 'the real packaged search returns both isolated candidates');
+  const searchDidNotSelect = await searchPage.locator('#codex').evaluate((input, value) => input.value === value, codexInputBeforeSearch);
+  assert.equal(searchDidNotSelect, true, 'search results do not select an executable automatically');
+  const longCandidate = candidates.nth(1);
+  assert.equal(await searchPage.locator('#codex-results details').count(), 2, 'each candidate has its own collapsed path disclosure');
+  await searchPage.locator('#find-codex').focus();
+  for (let tab = 0; tab < 3; tab++) await searchPage.keyboard.press('Tab');
+  assert.equal(await longCandidate.evaluate(button => document.activeElement === button), true, 'Tab reaches the long candidate in result order');
+  await searchPage.keyboard.press('Enter');
+  const selectedLongPathMatches = await searchPage.locator('#codex').evaluate((input, expected) => input.value === expected, resolvedCodexSearchPaths[1]);
+  assert.equal(selectedLongPathMatches, true, 'keyboard selection uses the long candidate without logging its path');
+  const noConnect = await searchPage.evaluate(() =>
+    document.querySelector('#settings-codex-status')?.textContent === 'Codex disconnected' &&
+    !document.querySelector('#new-game-thread').checked
+  );
+  assert.equal(noConnect, true, 'search and selection do not connect Codex or start a conversation');
+  const longPathDisclosure = searchPage.locator('#codex-results details').nth(1);
+  assert.equal(await longPathDisclosure.evaluate(details => !details.open && !details.querySelector('.codex-result-path').getClientRects().length), true, 'the long path stays collapsed until keyboard disclosure');
+  const longPathSummary = longPathDisclosure.locator('summary');
+  await longPathSummary.focus();
+  await searchPage.keyboard.press('Enter');
+  const longPathElement = longPathDisclosure.locator('.codex-result-path');
+  await longPathElement.scrollIntoViewIfNeeded();
+  const longPathLayout = await longPathDisclosure.evaluate((details, expected) => {
+    const pathElement = details.querySelector('.codex-result-path');
+    const bounds = pathElement.getBoundingClientRect();
+    const dialog = details.closest('#settings');
+    const dialogBounds = dialog.getBoundingClientRect();
+    const top = dialogBounds.top + dialog.clientTop;
+    const left = dialogBounds.left + dialog.clientLeft;
+    return {
+      open: details.open,
+      exactPath: pathElement.textContent === expected,
+      pathLength: pathElement.textContent.length,
+      visible: pathElement.getClientRects().length > 0 && getComputedStyle(pathElement).visibility === 'visible',
+      wrapped: pathElement.scrollWidth <= pathElement.clientWidth + 1,
+      insideScrollport: bounds.top >= top && bounds.left >= left &&
+        bounds.bottom <= top + dialog.clientHeight && bounds.right <= left + dialog.clientWidth,
+      viewportAtMinimum: innerWidth <= 1000 && innerHeight <= 700,
+    };
+  }, resolvedCodexSearchPaths[1]);
+  assert.equal(longPathLayout.open, true, 'keyboard disclosure reveals the long path');
+  assert.equal(longPathLayout.exactPath, true, 'the revealed path matches the searched candidate');
+  assert.ok(longPathLayout.pathLength > 200 && longPathLayout.pathLength < 260, 'the displayed path exercises a long Windows path');
+  assert.equal(longPathLayout.visible, true, 'the full path is visible after keyboard disclosure');
+  assert.equal(longPathLayout.wrapped, true, 'the long path wraps without horizontal overflow');
+  assert.equal(longPathLayout.insideScrollport, true, 'the disclosed path stays inside the Settings scrollport');
+  assert.equal(longPathLayout.viewportAtMinimum, true, 'the long path is checked at 1000 by 700');
+  const savedSettingsUnchangedBeforeCancel = JSON.stringify(await searchPage.evaluate(() => window.tus.loadSettings())) === savedSettingsBeforeSearch;
+  assert.equal(savedSettingsUnchangedBeforeCancel, true, 'search and selection have not persisted settings');
+  await searchPage.locator('#settings-close').focus();
+  await searchPage.keyboard.press('Enter');
+  await searchPage.locator('#settings').waitFor({ state: 'hidden' });
+  const savedSettingsUnchangedAfterCancel = JSON.stringify(await searchPage.evaluate(() => window.tus.loadSettings())) === savedSettingsBeforeSearch;
+  const codexInputRestored = await searchPage.locator('#codex').evaluate((input, value) => input.value === value, codexInputBeforeSearch);
+  assert.equal(savedSettingsUnchangedAfterCancel && codexInputRestored, true, 'keyboard Cancel discards search selection without changing saved settings');
+  await assertNativeProfileAbsent();
+  await close('Codex search smoke verified');
   let page = await launch(path.join(installDir, 'TheUnfinishedShapes.exe'), 'clean install', { codexSearchFixture: !handoffMode });
   graphics.phase('clean settings and world');
   const cleanSettings = await page.evaluate(() => window.tus.loadSettings());
@@ -460,100 +628,7 @@ if (handoffMode) {
   await writeFile(settingsPath, settingsBeforeCodexFailure);
   assert.equal(await readFile(settingsPath, 'utf8'), settingsBeforeCodexFailure, 'the isolated fixture settings are restored after the check');
 
-  await Promise.all([
-    codexSearchIsolatedAppData, codexSearchIsolatedLocalAppData, codexSearchIsolatedProgramFiles,
-    codexSearchIsolatedHome, codexSearchFirstBin, codexSearchLongBin,
-  ].map(directory => mkdir(directory, { recursive: true })));
-  assert.ok(codexSearchLongExecutable.length > 200 && codexSearchLongExecutable.length < 260, 'the long-path fixture stays within the Windows legacy path limit');
-  const searchPage = await launch(installedExe, 'Codex search acceptance', { codexSearchIsolation: true });
-  graphics.phase('Codex empty and multiple search results at 1000x700');
-  const searchWindowSize = await instance.evaluate(({ BrowserWindow }) => {
-    const win = BrowserWindow.getAllWindows()[0];
-    win.setSize(1000, 700);
-    return win.getSize();
-  });
-  assert.deepEqual(searchWindowSize, [1000, 700], 'Codex search runs at the supported 1000 by 700 window size');
-  await searchPage.waitForFunction(() => innerWidth <= 1000 && innerHeight <= 700);
-  await searchPage.locator('#settings-open').click();
-  const savedSettingsBeforeSearch = JSON.stringify(await searchPage.evaluate(() => window.tus.loadSettings()));
-  const codexInputBeforeSearch = await searchPage.locator('#codex').inputValue();
-  const runCodexSearch = async () => {
-    await searchPage.locator('#find-codex').focus();
-    await searchPage.keyboard.press('Enter');
-  };
-  await runCodexSearch();
-  const noResultMessage = 'No candidate was found in the searched locations. Choose a file manually.';
-  await searchPage.waitForFunction(expected => document.querySelector('#codex-search-status')?.textContent === expected, noResultMessage);
-  assert.equal(await searchPage.locator('#codex-results > button.codex-candidate').count(), 0, 'an empty search renders no candidates');
-  const emptySearchKeptInput = await searchPage.locator('#codex').evaluate((input, value) => input.value === value, codexInputBeforeSearch);
-  assert.equal(emptySearchKeptInput, true, 'empty search does not change the selected executable');
-  await mkdir(path.dirname(codexSearchFirstExecutable), { recursive: true });
-  await writeFile(codexSearchFirstExecutable, '');
-  await mkdir(path.dirname(codexSearchLongExecutable), { recursive: true });
-  await writeFile(codexSearchLongExecutable, '');
-  assert.equal((await readFile(codexSearchFirstExecutable)).length + (await readFile(codexSearchLongExecutable)).length, 0, 'the fixture executables are empty, inert files');
-  await runCodexSearch();
-  await searchPage.waitForFunction(() => document.querySelector('#codex-search-status')?.textContent === '2 Codex candidates found. Select one or choose a file manually.');
-  const candidates = searchPage.locator('#codex-results > button.codex-candidate');
-  assert.equal(await candidates.count(), 2, 'the real packaged search returns both isolated candidates');
-  const searchDidNotSelect = await searchPage.locator('#codex').evaluate((input, value) => input.value === value, codexInputBeforeSearch);
-  assert.equal(searchDidNotSelect, true, 'search results do not select an executable automatically');
-  const longCandidate = candidates.nth(1);
-  assert.equal(await searchPage.locator('#codex-results details').count(), 2, 'each candidate has its own collapsed path disclosure');
-  await searchPage.locator('#find-codex').focus();
-  for (let tab = 0; tab < 3; tab++) await searchPage.keyboard.press('Tab');
-  assert.equal(await longCandidate.evaluate(button => document.activeElement === button), true, 'Tab reaches the long candidate in result order');
-  await searchPage.keyboard.press('Enter');
-  const selectedLongPathMatches = await searchPage.locator('#codex').evaluate((input, expected) => input.value === expected, codexSearchLongExecutable);
-  assert.equal(selectedLongPathMatches, true, 'keyboard selection uses the long candidate without logging its path');
-  const noConnect = await searchPage.evaluate(() =>
-    document.querySelector('#settings-codex-status')?.textContent === 'Codex disconnected' &&
-    !document.querySelector('#new-game-thread').checked
-  );
-  assert.equal(noConnect, true, 'search and selection do not connect Codex or start a conversation');
-  const longPathDisclosure = searchPage.locator('#codex-results details').nth(1);
-  assert.equal(await longPathDisclosure.evaluate(details => !details.open && !details.querySelector('.codex-result-path').getClientRects().length), true, 'the long path stays collapsed until keyboard disclosure');
-  const longPathSummary = longPathDisclosure.locator('summary');
-  await longPathSummary.focus();
-  await searchPage.keyboard.press('Enter');
-  const longPathElement = longPathDisclosure.locator('.codex-result-path');
-  await longPathElement.scrollIntoViewIfNeeded();
-  const longPathLayout = await longPathDisclosure.evaluate((details, expected) => {
-    const pathElement = details.querySelector('.codex-result-path');
-    const bounds = pathElement.getBoundingClientRect();
-    const dialog = details.closest('#settings');
-    const dialogBounds = dialog.getBoundingClientRect();
-    const top = dialogBounds.top + dialog.clientTop;
-    const left = dialogBounds.left + dialog.clientLeft;
-    return {
-      open: details.open,
-      exactPath: pathElement.textContent === expected,
-      pathLength: pathElement.textContent.length,
-      visible: pathElement.getClientRects().length > 0 && getComputedStyle(pathElement).visibility === 'visible',
-      wrapped: pathElement.scrollWidth <= pathElement.clientWidth + 1,
-      insideScrollport: bounds.top >= top && bounds.left >= left &&
-        bounds.bottom <= top + dialog.clientHeight && bounds.right <= left + dialog.clientWidth,
-      viewportAtMinimum: innerWidth <= 1000 && innerHeight <= 700,
-    };
-  }, codexSearchLongExecutable);
-  assert.equal(longPathLayout.open, true, 'keyboard disclosure reveals the long path');
-  assert.equal(longPathLayout.exactPath, true, 'the revealed path matches the searched candidate');
-  assert.ok(longPathLayout.pathLength > 200 && longPathLayout.pathLength < 260, 'the displayed path exercises a long Windows path');
-  assert.equal(longPathLayout.visible, true, 'the full path is visible after keyboard disclosure');
-  assert.equal(longPathLayout.wrapped, true, 'the long path wraps without horizontal overflow');
-  assert.equal(longPathLayout.insideScrollport, true, 'the disclosed path stays inside the Settings scrollport');
-  assert.equal(longPathLayout.viewportAtMinimum, true, 'the long path is checked at 1000 by 700');
-  const savedSettingsUnchangedBeforeCancel = JSON.stringify(await searchPage.evaluate(() => window.tus.loadSettings())) === savedSettingsBeforeSearch;
-  assert.equal(savedSettingsUnchangedBeforeCancel, true, 'search and selection have not persisted settings');
-  await searchPage.locator('#settings-close').focus();
-  await searchPage.keyboard.press('Enter');
-  await searchPage.locator('#settings').waitFor({ state: 'hidden' });
-  const savedSettingsUnchangedAfterCancel = JSON.stringify(await searchPage.evaluate(() => window.tus.loadSettings())) === savedSettingsBeforeSearch;
-  const codexInputRestored = await searchPage.locator('#codex').evaluate((input, value) => input.value === value, codexInputBeforeSearch);
-  assert.equal(savedSettingsUnchangedAfterCancel && codexInputRestored, true, 'keyboard Cancel discards search selection without changing saved settings');
-  const installerProfileUnchanged = await readFile(settingsPath, 'utf8') === settingsBeforeCodexFailure;
-  assert.equal(installerProfileUnchanged, true, 'the isolated search smoke leaves the installer profile unchanged');
-  await close('Codex search smoke verified');
+
 
   await uninstall();
 }, () => close('final cleanup'),
