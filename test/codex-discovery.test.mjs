@@ -68,7 +68,7 @@ test('Windows desktop GUI excluded, bundled CLI and VS Code candidates labelled'
 
 test('Windows desktop launcher is excluded when physical app.asar exists, with Node fs seam',async()=>{
   const desktop='C:\\Codex';
-  const launcher=path.win32.join(desktop,'Codex.exe');
+  const launcher=path.win32.join(desktop,'codex.exe');
   const appAsar=path.win32.join(desktop,'resources','app.asar');
   for (const present of [true,false]) {
     const fixture=windowsFs(present?[launcher,appAsar]:[launcher]);
@@ -81,7 +81,7 @@ test('Windows desktop launcher is excluded when physical app.asar exists, with N
 
 test('Windows physical app.asar stat distinguishes files, missing paths and other errors',async()=>{
   const desktop='C:\\Codex';
-  const launcher=path.win32.join(desktop,'Codex.exe');
+  const launcher=path.win32.join(desktop,'codex.exe');
   const appAsar=path.win32.join(desktop,'resources','app.asar');
   for (const [code,expectedCandidate,incomplete] of [
     ['FILE',false,false],['DIRECTORY',true,false],
