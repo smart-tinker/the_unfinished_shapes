@@ -1,4 +1,4 @@
-param([switch]$EmitMatcherResult)
+param([switch]$EmitMatcherResult, [ValidateSet('none','incomplete','complete')][string]$DrainCase = 'none')
 $ErrorActionPreference = 'Stop'
 Add-Type -TypeDefinition @'
 public static class TusWindowLookup {
@@ -21,7 +21,42 @@ function Write-UiaPhaseMarker {
   }
 }
 . (Join-Path $PSScriptRoot '..\scripts\windows-uia-child-reader.ps1')
-if ($EmitMatcherResult) {
+$release = $null
+if ($DrainCase -ne 'none') {
+  if ($DrainCase -eq 'incomplete') {
+    $suffix = [Guid]::NewGuid().ToString('N')
+    $releaseName = 'Local\TUS-release-' + $suffix
+    $readyName = 'Local\TUS-ready-' + $suffix
+    $release = New-Object System.Threading.EventWaitHandle($false, [System.Threading.EventResetMode]::ManualReset, $releaseName)
+    $ready = New-Object System.Threading.EventWaitHandle($false, [System.Threading.EventResetMode]::ManualReset, $readyName)
+    $holder = @'
+$release = [Threading.EventWaitHandle]::OpenExisting('__RELEASE__')
+$ready = [Threading.EventWaitHandle]::OpenExisting('__READY__')
+try {
+  [void]$ready.Set()
+  [void]$release.WaitOne(15000)
+} finally { $ready.Dispose(); $release.Dispose() }
+'@
+    $holder = $holder.Replace('__RELEASE__', $releaseName).Replace('__READY__', $readyName)
+    $encodedHolder = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($holder))
+    $testChildScript = @'
+$start = New-Object System.Diagnostics.ProcessStartInfo
+$start.FileName = Join-Path $PSHOME 'powershell.exe'
+$start.Arguments = '-NoLogo -NoProfile -NonInteractive -EncodedCommand __HOLDER__'
+$start.UseShellExecute = $false
+$start.CreateNoWindow = $true
+$start.RedirectStandardInput = $true
+$holder = [Diagnostics.Process]::Start($start)
+$holder.Dispose()
+$ready = [Threading.EventWaitHandle]::OpenExisting('__READY__')
+try { if (-not $ready.WaitOne(3000)) { exit 1 } } finally { $ready.Dispose() }
+Start-Sleep -Seconds 30
+'@
+    $testChildScript = $testChildScript.Replace('__HOLDER__', $encodedHolder).Replace('__READY__', $readyName)
+  } else {
+    $testChildScript = 'Start-Sleep -Seconds 30'
+  }
+} elseif ($EmitMatcherResult) {
   $testChildScript = @'
 [Console]::Out.WriteLine('TUS_UIA_CHILD: phase-child-start')
 [Console]::Out.Flush()
@@ -51,7 +86,11 @@ Start-Sleep -Seconds 30
 '@
 }
 $watch = [Diagnostics.Stopwatch]::StartNew()
-$result = Get-UiaPromptBodyResult -WindowHandle ([IntPtr]::Zero) -ExpectedMessages @('fixture-message') -ExpectedDetails @('fixture-detail') -GoalStatusPrefix 'fixture-prefix' -ExpectedProcessId 0 -ExpectedOwnerHandle '0' -ChildScriptOverride $testChildScript
+try {
+  $result = Get-UiaPromptBodyResult -WindowHandle ([IntPtr]::Zero) -ExpectedMessages @('fixture-message') -ExpectedDetails @('fixture-detail') -GoalStatusPrefix 'fixture-prefix' -ExpectedProcessId 0 -ExpectedOwnerHandle '0' -ChildScriptOverride $testChildScript
+} finally {
+  if ($null -ne $release) { [void]$release.Set(); $release.Dispose(); $ready.Dispose() }
+}
 $watch.Stop()
 [Console]::Out.WriteLine("TUS_UIA_TEST: result=$result")
 [Console]::Out.WriteLine("TUS_UIA_TEST: elapsed=$($watch.ElapsedMilliseconds)")
