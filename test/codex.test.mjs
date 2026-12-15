@@ -5,10 +5,11 @@ import { PassThrough } from 'node:stream';
 import { readFile, realpath } from 'node:fs/promises';
 import { resolve } from 'node:path';
 import { CodexBridge, WORLD_TOOLS } from '../src/codex.mjs';
+import { createTurnBoundaryTrace } from '../tools/model-turn-snapshot.mjs';
 
 const clientVersion = JSON.parse(await readFile(new URL('../package.json', import.meta.url), 'utf8')).version;
 const cwd = await realpath(process.cwd());
-function fixture(handler = () => undefined, timeoutMs = 500) {
+function fixture(handler = () => undefined, timeoutMs = 500, onToolObservation) {
   const child = new EventEmitter();
   child.stdin = new PassThrough(); child.stdout = new PassThrough(); child.stderr = new PassThrough();
   child.kill = () => { child.killed = true; };
@@ -31,7 +32,7 @@ function fixture(handler = () => undefined, timeoutMs = 500) {
     }
   });
   let spawnOptions;
-  const bridge = new CodexBridge({timeoutMs, clientVersion, spawnProcess: (executable,args,options) => {
+  const bridge = new CodexBridge({timeoutMs, clientVersion, onToolObservation, spawnProcess: (executable,args,options) => {
     assert.equal(executable, process.execPath); assert.deepEqual(args,['app-server']);
     spawnOptions = options; return child;
   }});
@@ -262,6 +263,39 @@ test('tool calls cannot run outside an explicit turn, from another thread or nam
     assert.equal(f.requests.at(-1).result.success,false);
   }
   assert.equal(events.length,0);f.bridge.stop();
+});
+
+test('tool boundary observes fixed categories without affecting authorization', async () => {
+  const seen=[]; const f=fixture(undefined,500,observation=>{seen.push(observation); throw Error('sentinel');});
+  await f.start({newGameThread:true}); await f.bridge.send('Synthetic request');
+  const events=[]; f.bridge.on('event',event=>events.push(event));
+  const params={threadId:'new-thread',turnId:'turn1',tool:'world_preview',arguments:{private:'sentinel'}};
+  for(const [index,overrides] of [{},{tool:'private-name'},{namespace:'private-namespace'},{threadId:'private-thread'},{turnId:'private-turn'}].entries())
+    f.reply({id:93+index,method:'item/tool/call',params:{...params,...overrides}});
+  assert.deepEqual(seen,[{name:'world_preview',outcome:'accepted'},{name:'other',outcome:'name'},
+    {name:'world_preview',outcome:'namespace'},{name:'world_preview',outcome:'thread'},{name:'world_preview',outcome:'turn'}]);
+  assert.equal(events.filter(e=>e.type==='tool' && e.id===93).length,1);
+  for(let id=94;id<=97;id++) assert.equal(f.requests.find(m=>m.id===id)?.result?.success,false);
+  f.bridge.stop();
+});
+
+test('boundary snapshots precede the next start and tool in the same stdout chunk', async () => {
+  const trace=createTurnBoundaryTrace(), f=fixture(undefined,500,trace.observe);
+  await f.start({newGameThread:true}); await f.bridge.send('Synthetic request');
+  let first;
+  f.bridge.on('event',e=>{if(e.type==='notification') {const snapshot=trace.notification(e.method); if(snapshot)first=snapshot;}});
+  const params={threadId:'new-thread',turnId:'turn1',tool:'world_preview',arguments:{}};
+  const messages=[
+    {id:101,method:'item/tool/call',params},
+    {method:'turn/completed',params:{threadId:'new-thread',turn:{id:'turn1',status:'completed'}}},
+    {method:'turn/started',params:{threadId:'new-thread',turn:{id:'turn2',status:'inProgress'}}},
+    {id:102,method:'item/tool/call',params:{...params,turnId:'turn2'}}
+  ];
+  f.child.stdout.write(messages.map(m=>JSON.stringify(m)+'\n').join(''));
+  assert.equal(first.world_preview.accepted,1);
+  assert.equal(trace.snapshot().followup.world_preview.accepted,1);
+  assert.equal(trace.snapshot().between.world_preview.accepted,0);
+  f.bridge.stop();
 });
 
 test('world tool schema exposes explicit flat operations without ownership mutation',()=>{
