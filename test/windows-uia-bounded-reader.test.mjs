@@ -114,6 +114,8 @@ const safeControlMarkers = new Set([
 ]);
 
 const safeDiagnosticMarkers = new Set([
+  'TUS_UIA_DIAG: timeout-drain=drain-incomplete',
+  'TUS_UIA_DIAG: timeout-drain=drain-complete-no-phase',
   'TUS_UIA_TEST: result=timeout-phase-child-start',
   'TUS_UIA_TEST: result=timeout-phase-fromhandle-start',
   'TUS_UIA_TEST: result=timeout-phase-next-sibling-done-63',
@@ -371,6 +373,19 @@ test('bounded UIA child preserves only a complete safe phase after kill and reap
     'the production reader emits both safe payload timing components');
   assert.equal(/UNAPPROVED_PROMPT_TEST_PAYLOAD|phase-unapproved-test-output|phase-payload-read-start-partial/.test(stdout + stderr), false,
     'arbitrary and unterminated child output is never surfaced');
+});
+
+test('timeout distinguishes incomplete stdout from complete stdout without phases', { skip: process.platform !== 'win32' }, async () => {
+  for (const [fixture, outcome] of [['incomplete', 'drain-incomplete'], ['complete', 'drain-complete-no-phase']]) {
+    const { stdout } = await run('powershell.exe', [
+      '-NoLogo', '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass',
+      '-File', readerTest, '-DrainCase', fixture,
+    ], { timeout: 35000, windowsHide: true });
+    const safeOutput = safeDiagnosticOutput(stdout);
+    assert.match(safeOutput, /^TUS_UIA_TEST: result=timeout-no-phase$/m);
+    assert.ok(safeOutput.split(/\r?\n/).includes('TUS_UIA_DIAG: timeout-drain=' + outcome));
+    assert.doesNotMatch(safeOutput, /^TUS_UIA_TEST: result=matched-/m);
+  }
 });
 
 test('allowlisted matcher result receipt does not turn a hung UIA child into success or a click', { skip: process.platform !== 'win32' }, async () => {

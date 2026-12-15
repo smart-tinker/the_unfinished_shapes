@@ -553,9 +553,19 @@ public sealed class TusUiaOutputCapture
         }
         Write-UiaTimingMarker 'output-drain' 0
       }
-      if (-not $drainComplete) { return 'timeout-no-phase' }
+      if (-not $drainComplete) {
+        try {
+          [Console]::Out.WriteLine('TUS_UIA_DIAG: timeout-drain=drain-incomplete')
+          [Console]::Out.Flush()
+        } catch {}
+        return 'timeout-no-phase'
+      }
       $phases = @($outputCapture.Tokens.ToArray() | Where-Object { $_ -match '^phase-' })
       if ($phases.Count -gt 0) { return 'timeout-' + $phases[$phases.Count - 1] }
+      try {
+        [Console]::Out.WriteLine('TUS_UIA_DIAG: timeout-drain=drain-complete-no-phase')
+        [Console]::Out.Flush()
+      } catch {}
       return 'timeout-no-phase'
     }
     Write-UiaPhaseMarker 'ui-child-output-draining'
