@@ -149,11 +149,16 @@ async function closeAfterQuit(current, wait) {
   if (active === current) active = null;
 }
 
-async function addWorldFixture(page) {
+async function addWorldFixture(page, onAwait = () => {}) {
+  onAwait('bridge');
   await page.locator('[data-kind="bridge"]').click();
+  onAwait('x');
   await page.locator('#build-x').fill('7');
+  onAwait('preview');
   await page.locator('#build-preview').click();
+  onAwait('apply');
   await page.locator('#build-apply').click();
+  onAwait('confirmation');
   await page.waitForFunction(() => document.querySelector('#world-message')?.textContent.includes('Shape added to the shared world.'));
 }
 
@@ -1302,7 +1307,17 @@ async function updateOnce(distribution, setDiagnostic = () => {}) {
     assert.equal(objects[0].position.x, 7);
   } else {
     if (process.platform === 'win32' && distribution === 'portable') updaterMarker('SOURCE_STEP', 'world-fixture', 'starting');
-    await addWorldFixture(current.page);
+    if (process.platform === 'win32' && distribution === 'portable') {
+      let awaitedStep = null;
+      try {
+        await addWorldFixture(current.page, step => { awaitedStep = step; });
+      } catch (error) {
+        if (awaitedStep) updaterMarker('SOURCE_FIXTURE_FAILURE', 'add-world-fixture', awaitedStep);
+        throw error;
+      }
+    } else {
+      await addWorldFixture(current.page);
+    }
   }
   if (process.platform === 'win32' && distribution === 'portable') updaterMarker('SOURCE_STEP', 'settings', 'starting');
   await focusByKeyboard(current.page, '#settings-open');

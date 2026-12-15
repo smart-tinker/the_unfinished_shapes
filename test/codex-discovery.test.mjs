@@ -66,6 +66,44 @@ test('Windows desktop GUI excluded, bundled CLI and VS Code candidates labelled'
   assert.deepEqual(result.candidates.map(c=>c.source),['desktop','vscode']);
 });
 
+test('Windows desktop launcher is excluded when physical app.asar exists, with Node fs seam',async()=>{
+  const desktop='C:\\Codex';
+  const launcher=path.win32.join(desktop,'codex.exe');
+  const appAsar=path.win32.join(desktop,'resources','app.asar');
+  for (const present of [true,false]) {
+    const fixture=windowsFs(present?[launcher,appAsar]:[launcher]);
+    const result=await findCodex({platform:'win32',arch:'x64',env:{PATH:desktop},home:'C:\\User',fs:fixture.fs});
+    assert.deepEqual(result.candidates.map(c=>c.path),present?[]:[launcher]);
+    assert.equal(result.incomplete,false);
+    assert.ok(fixture.reads.some(file=>path.win32.normalize(file).toLowerCase()===appAsar.toLowerCase()));
+  }
+});
+
+test('Windows physical app.asar stat distinguishes files, missing paths and other errors',async()=>{
+  const desktop='C:\\Codex';
+  const launcher=path.win32.join(desktop,'codex.exe');
+  const appAsar=path.win32.join(desktop,'resources','app.asar');
+  for (const [code,expectedCandidate,incomplete] of [
+    ['FILE',false,false],['DIRECTORY',true,false],
+    ['ENOENT',true,false],['ENOTDIR',true,false],
+    ['EACCES',false,true],['EPERM',false,true],['EIO',false,true],
+  ]) {
+    const fixture=windowsFs([launcher]);
+    const result=await findCodex({
+      platform:'win32',arch:'x64',env:{PATH:desktop},home:'C:\\User',fs:fixture.fs,
+      appAsarStat:async file=>{
+        assert.equal(path.win32.normalize(file).toLowerCase(),appAsar.toLowerCase());
+        if(code==='FILE') return {isFile:()=>true};
+        if(code==='DIRECTORY') return {isFile:()=>false};
+        throw Object.assign(new Error('fixture stat failure'),{code});
+      },
+    });
+    assert.deepEqual(result.candidates.map(c=>c.path),expectedCandidate?[launcher]:[]);
+    assert.equal(result.incomplete,incomplete);
+    assert.equal(JSON.stringify(result).includes('fixture stat failure'),false);
+  }
+});
+
 test('search rejects relative PATH entries and bounds directory enumeration',async()=>{
   const local='C:\\Local'; const root=path.win32.join(local,'OpenAI','Codex','bin');
   const entries=Array.from({length:300},(_,i)=>String(i));
