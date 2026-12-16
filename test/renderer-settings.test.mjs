@@ -357,3 +357,117 @@ test('Codex search errors show a short recovery action without exposing raw erro
   assert.equal(h.element('find-codex').disabled, false);
   assert.deepEqual(calls, ['find']);
 });
+
+
+test('failed Codex connection restores only submitter focus after disable blur', async () => {
+  const friendly = 'Could not access Codex. Check the executable path and permissions, then select Connect again.';
+  const cases = [
+    {
+      errorMessage: "Error invoking remote method 'codex:connect': Error: Codex executable could not be accessed. Check the selected path and permissions.",
+      expectedMessage: friendly, initialFocus: 'connect', expectedFocus: 'connect',
+    },
+    {
+      errorMessage: 'Workspace connection failed for another reason',
+      expectedMessage: 'Workspace connection failed for another reason',
+      initialFocus: 'connect', moveFocus: 'codex', expectedFocus: 'codex',
+    },
+    {
+      errorMessage: 'Workspace connection failed for another reason',
+      expectedMessage: 'Workspace connection failed for another reason',
+      initialFocus: 'workspace', expectedFocus: 'workspace',
+    },
+    {
+      errorMessage: 'Workspace connection failed for another reason',
+      expectedMessage: 'Workspace connection failed for another reason',
+      initialFocus: 'connect', closeBeforeFailure: true, expectedFocus: 'body',
+    },
+    { success: true, initialFocus: 'connect', expectedFocus: 'body' },
+  ];
+  for (const scenario of cases) {
+    const h = settingsHarness({ connected: false, threadId: 'game-thread', threadStatus: 'idle', turnId: null, pendingApprovals: 0, goalSupported: true, goal: null });
+    h.run('connected = false');
+    h.element('workspace').value = '/old-workspace';
+    h.element('codex').value = '/codex';
+    h.element('new-game-thread').checked = false;
+    const message = h.element('settings-message');
+    let scrollOptions = null;
+    message.scrollIntoView = options => { scrollOptions = options; };
+    const body = {};
+    h.context.document.body = body;
+    const connect = h.element('connect');
+    let disabled = connect.disabled;
+    Object.defineProperty(connect, 'disabled', {
+      configurable: true,
+      get() { return disabled; },
+      set(value) {
+        disabled = value;
+        if (value && h.context.document.activeElement === connect) h.context.document.activeElement = body;
+      },
+    });
+    connect.focus = () => { if (!disabled) h.context.document.activeElement = connect; };
+    const settings = h.element('settings');
+    settings.open = true;
+    settings.close = function() { this.open = false; };
+    h.context.addMessage = () => {};
+    let signalConnectStarted;
+    const connectStarted = new Promise(resolve => { signalConnectStarted = resolve; });
+    h.context.signalConnectStarted = signalConnectStarted;
+    h.context.finishConnect = null;
+    h.run("bridge.connectCodex = function() { return new Promise(function(resolve, reject) { calls.push('connect'); globalThis.finishConnect = { resolve, reject }; globalThis.signalConnectStarted(); }); };");
+    h.context.document.activeElement = h.element(scenario.initialFocus);
+    const submission = h.element('settings-form').listeners.submit({ preventDefault() {} });
+    await connectStarted;
+    assert.equal(connect.disabled, true);
+    assert.equal(h.context.document.activeElement, scenario.initialFocus === 'connect' ? body : h.element(scenario.initialFocus), 'disabling Connect models the browser blur');
+    if (scenario.moveFocus) h.context.document.activeElement = h.element(scenario.moveFocus);
+    if (scenario.closeBeforeFailure) settings.open = false;
+    if (scenario.success) h.context.finishConnect.resolve({ threadId: 'game-thread', resumed: true });
+    else h.context.finishConnect.reject(new Error(scenario.errorMessage));
+    await submission;
+    if (!scenario.success) {
+      assert.equal(message.textContent, scenario.expectedMessage);
+      assert.equal(scrollOptions?.block, 'nearest');
+    }
+    assert.equal(connect.disabled, false);
+    assert.equal(
+      h.context.document.activeElement,
+      scenario.expectedFocus === 'body' ? body : h.element(scenario.expectedFocus),
+    );
+    assert.equal(h.run("calls.filter(call => call === 'connect').length"), 1, 'the failed submission is not retried');
+    assert.equal(h.run('settings.threadId'), 'game-thread');
+    assert.equal(h.element('new-game-thread').checked, false);
+  }
+});
+
+test('Settings shows only the confirmed runtime for the current Codex conversation', () => {
+  const h = rendererHarness();
+  h.context.goalMessageContextId = null;
+  h.context.busy = false;
+  h.context.settings = { threadId: 'current' };
+  h.context.connected = true;
+  const label = h.element('settings-codex-runtime');
+  const state = { connected: true, threadId: 'current', runtime: { name: 'Codex', version: '0.123.4' } };
+  h.context.agentControlState = state;
+  h.run('refreshAgentStatus()');
+  assert.equal(label.textContent, 'Runtime: Codex 0.123.4');
+  assert.equal(label.hidden, false);
+  for (const next of [
+    null, { ...state, connected: false }, { ...state, threadId: 'previous' },
+    { ...state, runtime: null }, { ...state, runtime: { name: 'Codex', version: '' } },
+    { ...state, runtime: { name: 'C:\\private\\codex.exe', version: '1.0' } },
+    { ...state, runtime: { name: 'Codex', version: '/private/path' } },
+  ]) {
+    h.context.agentControlState = next;
+    h.run('refreshAgentStatus()');
+    assert.equal(label.textContent, '');
+    assert.equal(label.hidden, true);
+  }
+  h.context.agentControlState = state;
+  h.context.settings.threadId = 'next';
+  h.run('refreshAgentStatus()');
+  assert.equal(label.hidden, true, 'a previous conversation cannot supply the new runtime');
+  h.context.settings.threadId = 'current';
+  h.context.connected = false;
+  h.run('refreshAgentStatus()');
+  assert.equal(label.hidden, true);
+});
