@@ -254,10 +254,10 @@ if (handoffMode) {
   const multipleResultMessage = '2 Codex candidates found. Select one or choose a file manually.';
   const readCodexSearchState = async () => {
     let timer;
-    const unavailable = { status: 'unavailable', candidates: 0, pathLengths: [], statusLength: 0, find: 'unknown', focus: 'unknown' };
+    const unavailable = readOutcome => ({ status: 'unavailable', candidates: 0, pathLengths: [], statusLength: 0, find: 'unknown', focus: 'unknown', readOutcome });
     try {
       return await Promise.race([
-        searchPage.evaluate(({ emptyMessage, multipleMessage }) => {
+        Promise.resolve(searchPage.evaluate(({ emptyMessage, multipleMessage }) => {
           const text = document.querySelector('#codex-search-status')?.textContent || '';
           const button = document.querySelector('#find-codex');
           const paths = Array.from(document.querySelectorAll('#codex-results .codex-result-path')).slice(0, 3);
@@ -276,11 +276,14 @@ if (handoffMode) {
             find: !button ? 'missing' : button.disabled ? 'disabled' : 'enabled',
             focus: !button ? 'missing' : document.activeElement === button ? 'find' : 'other',
           };
-        }, { emptyMessage: noResultMessage, multipleMessage: multipleResultMessage }),
-        new Promise(resolve => { timer = setTimeout(() => resolve(unavailable), 1000); }),
+        }, { emptyMessage: noResultMessage, multipleMessage: multipleResultMessage })).then(
+          state => ({ ...state, readOutcome: 'observed' }),
+          () => unavailable('evaluate-rejected'),
+        ),
+        new Promise(resolve => { timer = setTimeout(() => resolve(unavailable('timed-out')), 1000); }),
       ]);
     } catch {
-      return unavailable;
+      return unavailable('evaluate-rejected');
     } finally {
       clearTimeout(timer);
     }
@@ -370,7 +373,7 @@ if (handoffMode) {
       }, null, { timeout: 30000 });
     } catch (error) {
       const state = await readCodexSearchState();
-      console.log('TUS_CODEX_SEARCH: phase=' + phase + ' status=' + state.status + ' candidates=' + state.candidates +
+      console.log('TUS_CODEX_SEARCH: phase=' + phase + ' readOutcome=' + state.readOutcome + ' status=' + state.status + ' candidates=' + state.candidates +
         ' pathLengths=' + state.pathLengths.join(',') + ' statusLength=' + state.statusLength + ' find=' + state.find + ' focus=' + state.focus);
       throw error;
     }
@@ -378,8 +381,10 @@ if (handoffMode) {
     if (phase === 'multiple' && state.status === 'incomplete') await diagnoseCodexResourceStats(resolvedCodexSearchPaths);
     assert.deepEqual({
       status: state.status, candidates: state.candidates, pathLengths: state.pathLengths, find: state.find,
+      readOutcome: state.readOutcome,
     }, {
       status: phase, candidates: expectedCandidates, pathLengths: expectedPathLengths, find: 'enabled',
+      readOutcome: 'observed',
     }, 'Codex search preserves the expected status, candidate count and path lengths');
   };
   await runCodexSearch('empty', 0, []);
