@@ -446,10 +446,10 @@ test('Settings shows only the confirmed runtime for the current Codex conversati
   h.context.settings = { threadId: 'current' };
   h.context.connected = true;
   const label = h.element('settings-codex-runtime');
-  const state = { connected: true, threadId: 'current', runtime: { name: 'Codex', version: '0.123.4' } };
+  const state = { connected: true, threadId: 'current', runtime: { name: 'Codex', version: '0.167.0' } };
   h.context.agentControlState = state;
   h.run('refreshAgentStatus()');
-  assert.equal(label.textContent, 'Runtime: Codex 0.123.4');
+  assert.equal(label.textContent, 'Runtime: Codex 0.167.0');
   assert.equal(label.hidden, false);
   for (const next of [
     null, { ...state, connected: false }, { ...state, threadId: 'previous' },

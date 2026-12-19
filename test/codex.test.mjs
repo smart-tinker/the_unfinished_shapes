@@ -55,6 +55,52 @@ test('connect initializes, starts workspace without invoking a model, and whitel
   f.bridge.stop(); assert.equal(f.child.killed,true);
 });
 
+function runtimeFixture(initialize) {
+  return fixture(message => {
+    if (message.method === 'initialize') return initialize;
+    if (message.method === 'model/list') return { data: [] };
+    if (message.method === 'thread/goal/get') return { goal: null };
+  });
+}
+
+test('uses only a bounded Codex app-server userAgent when initialize omits serverInfo', async () => {
+  const userAgent = 'codex_cli_rs/0.167.0 (Windows; x86_64; Codex app-server)';
+  for (const [initialize, expected] of [
+    [{ userAgent }, { name: 'Codex', version: '0.167.0' }],
+    [{ serverInfo: { name: 'Codex Desktop', version: '0.166.0' }, userAgent }, { name: 'Codex Desktop', version: '0.166.0' }],
+  ]) {
+    const f = runtimeFixture(initialize);
+    const result = await f.start({ newGameThread: true });
+    const state = await f.bridge.readControlState();
+    assert.equal(state.connected, true);
+    assert.equal(state.threadId, result.threadId);
+    assert.deepEqual(state.runtime, expected);
+    assert.equal(f.requests.filter(request => request.method === 'initialize').length, 1);
+    assert.equal(f.requests.some(request => request.method === 'turn/start'), false);
+    f.bridge.stop();
+    assert.equal(f.bridge.serverInfo, null);
+  }
+});
+
+test('keeps runtime unknown for malformed or unbounded app-server userAgent values', async () => {
+  for (const initialize of [
+    {}, { userAgent: null }, { userAgent: 7 },
+    { userAgent: 'codex_cli_rs/0.167.0' },
+    { userAgent: 'other/0.167.0 (Windows; x86_64; Codex app-server)' },
+    { userAgent: 'codex_cli_rs/v0.167.0 (Windows; x86_64; Codex app-server)' },
+    { userAgent: 'codex_cli_rs/0.167.0/other (Windows; x86_64; Codex app-server)' },
+    { userAgent: 'codex_cli_rs/0.167.0 (Windows; x86_64; Codex app-server)'.padEnd(2049, 'x') },
+  ]) {
+    const f = runtimeFixture(initialize);
+    const result = await f.start({ newGameThread: true });
+    const state = await f.bridge.readControlState();
+    assert.equal(state.connected, true, 'unknown runtime does not block a valid connection');
+    assert.equal(state.threadId, result.threadId);
+    assert.equal(state.runtime, null);
+    f.bridge.stop();
+  }
+});
+
 test('paginates and requests explicit fresh game thread rather than changing existing history',async()=>{
   const f=fixture(m=>m.method==='thread/list' ? (m.params.cursor ? {data:[{id:'idle',cwd,status:{type:'idle'}}]} : {data:[{id:'busy',cwd,status:{type:'active'}}],nextCursor:'page2'}) : undefined);
   await assert.rejects(f.start(),/New game conversation/);
