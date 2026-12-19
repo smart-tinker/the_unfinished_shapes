@@ -63,8 +63,8 @@ function runtimeFixture(initialize) {
   });
 }
 
-test('uses only a bounded Codex app-server userAgent when initialize omits serverInfo', async () => {
-  const userAgent = 'codex_cli_rs/0.167.0 (Windows; x86_64; Codex app-server)';
+test('uses the Codex build version from the app-server userAgent suffix for this TUS client', async () => {
+  const userAgent = `the_unfinished_shapes/0.167.0 (Windows; x86_64; Codex app-server) (the_unfinished_shapes; ${clientVersion})`;
   for (const [initialize, expected] of [
     [{ userAgent }, { name: 'Codex', version: '0.167.0' }],
     [{ serverInfo: { name: 'Codex Desktop', version: '0.166.0' }, userAgent }, { name: 'Codex Desktop', version: '0.166.0' }],
@@ -85,11 +85,13 @@ test('uses only a bounded Codex app-server userAgent when initialize omits serve
 test('keeps runtime unknown for malformed or unbounded app-server userAgent values', async () => {
   for (const initialize of [
     {}, { userAgent: null }, { userAgent: 7 },
-    { userAgent: 'codex_cli_rs/0.167.0' },
-    { userAgent: 'other/0.167.0 (Windows; x86_64; Codex app-server)' },
-    { userAgent: 'codex_cli_rs/v0.167.0 (Windows; x86_64; Codex app-server)' },
-    { userAgent: 'codex_cli_rs/0.167.0/other (Windows; x86_64; Codex app-server)' },
-    { userAgent: 'codex_cli_rs/0.167.0 (Windows; x86_64; Codex app-server)'.padEnd(2049, 'x') },
+    { userAgent: 'the_unfinished_shapes/0.167.0 (Windows; x86_64; Codex app-server)' },
+    { userAgent: `codex_cli_rs/0.167.0 (Windows; x86_64; Codex app-server) (the_unfinished_shapes; ${clientVersion})` },
+    { userAgent: `the_unfinished_shapes/0.167.0 (Windows; x86_64; Codex app-server) (other; ${clientVersion})` },
+    { userAgent: `the_unfinished_shapes/0.167.0 (Windows; x86_64; Codex app-server) (the_unfinished_shapes; ${clientVersion}.old)` },
+    { userAgent: 'the_unfinished_shapes/v0.167.0 (Windows; x86_64; Codex app-server)' },
+    { userAgent: `the_unfinished_shapes/0.167.0/other (Windows; x86_64; Codex app-server) (the_unfinished_shapes; ${clientVersion})` },
+    { userAgent: `the_unfinished_shapes/0.167.0 (${'x'.repeat(2048)}) (the_unfinished_shapes; ${clientVersion})` },
   ]) {
     const f = runtimeFixture(initialize);
     const result = await f.start({ newGameThread: true });
