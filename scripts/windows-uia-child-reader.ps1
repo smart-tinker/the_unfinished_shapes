@@ -74,7 +74,7 @@ try {
     }
     return $false
   }
-  $elements = @()
+  $elements = [System.Collections.Generic.List[string]]::new()
   [Console]::Out.WriteLine('TUS_UIA_CHILD: phase-first-child-start')
   [Console]::Out.Flush()
   $element = $walker.GetFirstChild($root, $cacheRequest)
@@ -87,7 +87,7 @@ try {
     $elementName = [string]$element.Cached.Name
     [Console]::Out.WriteLine('TUS_UIA_CHILD: phase-child-name-done-' + $childOrdinal)
     [Console]::Out.Flush()
-    $elements += [pscustomobject]@{ Element = $element; Name = $elementName }
+    $elements.Add($elementName)
     [Console]::Out.WriteLine('TUS_UIA_CHILD: phase-next-sibling-start-' + $childOrdinal)
     [Console]::Out.Flush()
     if ($childOrdinal -eq 63) {
@@ -111,7 +111,7 @@ try {
   for ($index = 0; $index -lt $expected.Length; $index++) {
     $messageChildIndex = -1
     for ($childIndex = 0; $childIndex -lt $elements.Count; $childIndex++) {
-      if ([string]::Equals([string]$elements[$childIndex].Name, [string]$expected[$index], [StringComparison]::Ordinal)) {
+      if ([string]::Equals([string]$elements[$childIndex], [string]$expected[$index], [StringComparison]::Ordinal)) {
         $messageChildIndex = $childIndex
         break
       }
@@ -120,7 +120,7 @@ try {
     for ($detailIndex = $messageChildIndex + 1;
          $detailIndex -lt ($messageChildIndex + 9) -and $detailIndex -lt $elements.Count;
          $detailIndex++) {
-      if (Test-ExpectedPromptDetail $index ([string]$elements[$detailIndex].Name)) {
+      if (Test-ExpectedPromptDetail $index ([string]$elements[$detailIndex])) {
         [Console]::Out.WriteLine('TUS_UIA_CHILD: matched-' + $index)
         exit 0
       }
