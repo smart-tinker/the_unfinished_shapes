@@ -1,4 +1,4 @@
-param([switch]$EmitMatcherResult, [ValidateSet('none','incomplete','complete')][string]$DrainCase = 'none')
+param([switch]$EmitMatcherResult, [ValidateSet('none','incomplete','complete')][string]$DrainCase = 'none', [ValidateSet('none','roundtrip')][string]$PayloadCase = 'none', [ValidateSet('STA','MTA')][string]$Apartment = 'MTA')
 $ErrorActionPreference = 'Stop'
 Add-Type -TypeDefinition @'
 public static class TusWindowLookup {
@@ -21,6 +21,24 @@ function Write-UiaPhaseMarker {
   }
 }
 . (Join-Path $PSScriptRoot '..\scripts\windows-uia-child-reader.ps1')
+$payloadHandle = [IntPtr]::Zero
+$expectedMessages = @('fixture-message')
+$expectedDetails = @('fixture-detail')
+$goalStatusPrefix = 'fixture-prefix'
+$roundtripHandle = [long]9007199254740993
+if ([IntPtr]::Size -ne 8) { $roundtripHandle = [long]305419896 }
+if ($PayloadCase -eq 'roundtrip') {
+  if ($DrainCase -ne 'none') { throw 'invalid-fixture-mode' }
+  $payloadHandle = [IntPtr]$roundtripHandle
+  $omega = [string][char]0x03A9
+  $snow = [string][char]0x96EA
+  $emoji = [char]::ConvertFromUtf32(0x1F642)
+  $message = @('UNAPPROVED_SERIALIZER_PAYLOAD"', '\path', [string][char]13, [string][char]10, [string][char]9, '-omega-', $omega, '-snow-', $snow, '-emoji-', $emoji) -join ''
+  $detail = @('detail"', '\detail', [string][char]13, [string][char]10, [string][char]9, '-omega-', $omega, '-snow-', $snow, '-emoji-', $emoji) -join ''
+  $expectedMessages = @($message, 'second-message')
+  $expectedDetails = @($detail, 'second-detail')
+  $goalStatusPrefix = @('goal"', '\prefix', [string][char]13, [string][char]10, [string][char]9, '-omega-', $omega, '-snow-', $snow, '-emoji-', $emoji) -join ''
+}
 $release = $null
 if ($DrainCase -ne 'none') {
   if ($DrainCase -eq 'incomplete') {
@@ -64,6 +82,36 @@ Start-Sleep -Seconds 30
   } else {
     $testChildScript = 'Start-Sleep -Seconds 30'
   }
+} elseif ($PayloadCase -eq 'roundtrip') {
+  $testChildScript = @'
+$ErrorActionPreference = 'Stop'
+try {
+  $line = [Console]::In.ReadLine()
+  if ([string]::IsNullOrWhiteSpace($line)) { throw 'payload' }
+  $payload = ConvertFrom-Json -InputObject ([Text.Encoding]::Unicode.GetString([Convert]::FromBase64String($line)))
+  $names = @($payload.PSObject.Properties | ForEach-Object { $_.Name } | Sort-Object)
+  if ($names.Count -ne 4 -or ($names -join ',') -ne 'expectedDetails,expectedMessages,goalStatusPrefix,handle') { throw 'shape' }
+  if ($payload.handle -isnot [long] -or [long]$payload.handle -ne __HANDLE__) { throw 'handle' }
+  if ($payload.expectedMessages -isnot [array] -or $payload.expectedDetails -isnot [array] -or
+      $payload.expectedMessages.Count -ne 2 -or $payload.expectedDetails.Count -ne 2) { throw 'arrays' }
+  $omega = [string][char]0x03A9
+  $snow = [string][char]0x96EA
+  $emoji = [char]::ConvertFromUtf32(0x1F642)
+  $message = @('UNAPPROVED_SERIALIZER_PAYLOAD"', '\path', [string][char]13, [string][char]10, [string][char]9, '-omega-', $omega, '-snow-', $snow, '-emoji-', $emoji) -join ''
+  $detail = @('detail"', '\detail', [string][char]13, [string][char]10, [string][char]9, '-omega-', $omega, '-snow-', $snow, '-emoji-', $emoji) -join ''
+  $prefix = @('goal"', '\prefix', [string][char]13, [string][char]10, [string][char]9, '-omega-', $omega, '-snow-', $snow, '-emoji-', $emoji) -join ''
+  if (-not [string]::Equals([string]$payload.expectedMessages[0], $message, [StringComparison]::Ordinal) -or
+      -not [string]::Equals([string]$payload.expectedMessages[1], 'second-message', [StringComparison]::Ordinal) -or
+      -not [string]::Equals([string]$payload.expectedDetails[0], $detail, [StringComparison]::Ordinal) -or
+      -not [string]::Equals([string]$payload.expectedDetails[1], 'second-detail', [StringComparison]::Ordinal) -or
+      -not [string]::Equals([string]$payload.goalStatusPrefix, $prefix, [StringComparison]::Ordinal)) { throw 'values' }
+} catch {
+  [Console]::Out.WriteLine('TUS_UIA_CHILD: unavailable')
+  exit 1
+}
+[Console]::Out.WriteLine('TUS_UIA_CHILD: mismatch')
+'@
+  $testChildScript = $testChildScript.Replace('__HANDLE__', $roundtripHandle.ToString([Globalization.CultureInfo]::InvariantCulture))
 } elseif ($EmitMatcherResult) {
   $testChildScript = @'
 [Console]::Out.WriteLine('TUS_UIA_CHILD: phase-child-start')
@@ -95,13 +143,17 @@ Start-Sleep -Seconds 30
 }
 $watch = [Diagnostics.Stopwatch]::StartNew()
 try {
-  $result = Get-UiaPromptBodyResult -WindowHandle ([IntPtr]::Zero) -ExpectedMessages @('fixture-message') -ExpectedDetails @('fixture-detail') -GoalStatusPrefix 'fixture-prefix' -ExpectedProcessId 0 -ExpectedOwnerHandle '0' -ChildScriptOverride $testChildScript
+  $result = Get-UiaPromptBodyResult -WindowHandle $payloadHandle -ExpectedMessages $expectedMessages -ExpectedDetails $expectedDetails -GoalStatusPrefix $goalStatusPrefix -ExpectedProcessId 0 -ExpectedOwnerHandle '0' -ChildScriptOverride $testChildScript -Apartment $Apartment
 } finally {
   if ($null -ne $release) { [void]$release.Set(); $release.Dispose(); $ready.Dispose() }
 }
 $watch.Stop()
 [Console]::Out.WriteLine("TUS_UIA_TEST: result=$result")
 [Console]::Out.WriteLine("TUS_UIA_TEST: elapsed=$($watch.ElapsedMilliseconds)")
+if ($PayloadCase -eq 'roundtrip') {
+  if ($result -eq 'mismatch') { [Console]::Out.WriteLine('TUS_UIA_TEST: serializer-roundtrip=pass') }
+  else { [Console]::Out.WriteLine('TUS_UIA_TEST: serializer-roundtrip=fail') }
+}
 if ($EmitMatcherResult) {
   $cases = @(
     @(1, 'mismatch', $false, 'mismatch'), @(1, 'matched-0', $false, 'matched-0'),
