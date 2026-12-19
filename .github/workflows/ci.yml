@@ -130,7 +130,7 @@ jobs:
           node-version: '24'
       - id: dependencies
         run: npm ci
-      - run: npm run check
+      - run: npm run check -- --test-concurrency=1
       - id: metadata
         if: ${{ !cancelled() && steps.dependencies.conclusion == 'success' }}
         run: npm version 0.1.0-rc.1 --no-git-tag-version --ignore-scripts

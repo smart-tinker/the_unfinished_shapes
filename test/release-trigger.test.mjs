@@ -32,6 +32,11 @@ for (const ending of ['LF', 'CRLF']) {
     assert.match(normalized('local-cpu-model'), /  workflow_call:/);
     for (const platform of ['windows', 'macos', 'linux']) {
       const section = stage.split(`  ${platform}:\n`)[1].split(/^  [a-z-]+:\n/m)[0];
+      const checkCommands = section.match(/^[ \t]+- run: npm run check.*$/gm) ?? [];
+      const expectedCheck = platform === 'windows'
+        ? '      - run: npm run check -- --test-concurrency=1'
+        : '      - run: npm run check';
+      assert.deepEqual(checkCommands, [expectedCheck]);
       assert.match(section, /contents: write/);
       assert.match(section, /CANDIDATE_RUN_ATTEMPT: \$\{\{ needs.create-draft.outputs.run_attempt \}\}/);
       assert.ok(section.indexOf('check-attempt') < section.indexOf('npm ci'));
