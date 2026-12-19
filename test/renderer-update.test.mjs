@@ -94,6 +94,7 @@ test('startup notice exposes a Stable-only empty result and ignores legacy prere
 
 test('manual updater check uses a fixed stable-only result without saving a channel', async () => {
   const h = rendererHarness();
+  h.load('function showUpdateNotice(', 'let manualUpdateCheckStarted = false;');
   h.run("let checkedUpdate = null, updateDownloaded = false, updateExtracted = false, updateBusy = false, updateDownloading = false;");
   h.run('window.__tusUpdaterSmokeDiagnostic = true;');
   h.run("const updateStatus = text => { $('updates-status').textContent = text; };");
