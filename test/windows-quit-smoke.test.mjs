@@ -418,8 +418,8 @@ test('native quit prompt body uses exact message text and bounded STA UI Automat
 test('Windows quit prompt acceptance mutates message and detail independently', async () => {
   const automation = await readFile(new URL('../scripts/quit-prompt-acceptance.mjs', import.meta.url), 'utf8');
   const windowsUI = await readFile(new URL('../scripts/windows-quit-prompt.ps1', import.meta.url), 'utf8');
-  assert.match(automation, /assertModifiedPromptIsNotClicked\(app, pid, 'message', ownerWindow\)/);
-  assert.match(automation, /assertModifiedPromptIsNotClicked\(app, pid, 'detail', ownerWindow\)/);
+  assert.match(automation, /assertModifiedPromptIsNotClicked\(app, pid, 'message', ownerWindow, runUia\)/);
+  assert.match(automation, /assertModifiedPromptIsNotClicked\(app, pid, 'detail', ownerWindow, runUia\)/);
   assert.match(automation, /Modified activity detail\./);
   assert.match(automation, /mainProcessMatches: app\.isReady\(\) && process\.pid === expectedPid/);
   assert.doesNotMatch(automation, /mainProcessId/);
@@ -453,7 +453,7 @@ test('Windows quit prompt acceptance mutates message and detail independently', 
 
 test('Windows quit acceptance recognizes the status-prefixed known detail', async () => {
   const automation = await readFile(new URL('../scripts/quit-prompt-acceptance.mjs', import.meta.url), 'utf8');
-  assert.match(automation, /assertKnownStatusDetailIsRecognized\(app, pid, ownerWindow\)/);
+  assert.match(automation, /assertKnownStatusDetailIsRecognized\(app, pid, ownerWindow, runUia\)/);
   assert.match(automation, /Native Goal status: active\./);
   assert.match(automation, /mainProcessMatches: app\.isReady\(\) && process\.pid === expectedPid/);
   assert.match(automation, /recognizing the known prompt leaves the same TUS main process running/);
@@ -542,7 +542,7 @@ test('File -> Exit selects the exact Electron menu command on the TUS window', a
   assert.match(automation, /menu-will-show/);
   assert.match(automation, /item\.role === 'quit'|\['Exit', 'Quit'\]\.includes\(item\.label\)/);
   assert.match(automation, /file\.submenu\.popup\(\{ window \}\)/);
-  assert.match(automation, /await ui\('file-menu-exit', pid, exitMenuKey\)/);
+  assert.match(automation, /await runUia\('file-menu-exit', pid, exitMenuKey\)/);
   assert.match(windowsUI, /SendKeys\]::SendWait\(\$MenuKey\)/);
   assert.match(windowsUI, /SendKeys\]::SendWait\('\{ENTER\}'\)/);
   assert.doesNotMatch(windowsUI, /GetMenu\(/);
