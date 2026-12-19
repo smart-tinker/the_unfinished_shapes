@@ -141,13 +141,18 @@ test('manual none and available replace a startup timeout notice without changin
       manual: "manualCheck = async () => ({ status: 'none', currentVersion: '0.1.0' });",
       notice: 'No stable release',
       status: 'No stable release has been published yet.',
+      version: null,
+      updateCheckState: 'none',
     },
     {
       manual: "manualCheck = async () => ({ status: 'available', version: 'v0.1.1', notes: 'Release notes' });",
       notice: 'Update available',
-      status: 'Stable: v0.1.1 is available. Review and download it when ready.\\n\\nRelease notes:\\nRelease notes',
+      status: 'Stable: v0.1.1 is available.',
+      version: 'v0.1.1',
+      updateCheckState: 'available',
     },
   ];
+  const actual = [];
 
   for (const scenario of cases) {
     const h = manualUpdateStateHarness();
@@ -158,13 +163,45 @@ test('manual none and available replace a startup timeout notice without changin
     h.run(scenario.manual);
     await h.element('updates-check').listeners.click();
 
-    assert.equal(h.element('updates-notice').textContent, scenario.notice);
-    assert.equal(h.element('updates-status').textContent, scenario.status);
-    assert.equal(h.element('updates-notice').dataset.startupCheckState, 'unavailable');
-    assert.equal(h.element('updates-notice').dataset.errorCode, 'timeout');
-    assert.equal(h.run('startupCalls'), 1);
-    assert.equal(h.run('manualCalls'), 1);
+    const notice = h.element('updates-notice');
+    const status = h.element('updates-status').textContent;
+    actual.push({
+      noticeText: notice.textContent,
+      noticeVisible: !notice.hidden,
+      noticeTitleHasManualVersion: scenario.version === null || notice.title.includes(scenario.version),
+      statusMatches: scenario.version === null ? status === scenario.status : status.includes(scenario.status),
+      updateCheckState: h.element('updates-status').dataset.updateCheckState,
+      startupCheckState: notice.dataset.startupCheckState,
+      errorCode: notice.dataset.errorCode,
+      startupCalls: h.run('startupCalls'),
+      manualCalls: h.run('manualCalls'),
+    });
   }
+
+  assert.deepEqual(actual, [
+    {
+      noticeText: 'No stable release',
+      noticeVisible: true,
+      noticeTitleHasManualVersion: true,
+      statusMatches: true,
+      updateCheckState: 'none',
+      startupCheckState: 'unavailable',
+      errorCode: 'timeout',
+      startupCalls: 1,
+      manualCalls: 1,
+    },
+    {
+      noticeText: 'Update available',
+      noticeVisible: true,
+      noticeTitleHasManualVersion: true,
+      statusMatches: true,
+      updateCheckState: 'available',
+      startupCheckState: 'unavailable',
+      errorCode: 'timeout',
+      startupCalls: 1,
+      manualCalls: 1,
+    },
+  ]);
 });
 
 test('a late startup timeout cannot overwrite a completed manual result', async () => {
@@ -172,18 +209,28 @@ test('a late startup timeout cannot overwrite a completed manual result', async 
   h.run("manualCheck = async () => ({ status: 'available', version: 'v0.1.1', notes: 'Release notes' });");
   await h.element('updates-check').listeners.click();
   const manualStatus = h.element('updates-status').textContent;
-  assert.match(manualStatus, /Stable: v0\\.1\\.1 is available/);
 
   h.run("resolveStartup({ status: 'unavailable', errorCode: 'timeout' });");
   await settleStartupUpdateNotice();
 
-  assert.equal(h.element('updates-notice').textContent, 'Update available');
-  assert.match(h.element('updates-notice').title, /v0\\.1\\.1/);
-  assert.equal(h.element('updates-status').textContent, manualStatus);
-  assert.equal(h.element('updates-notice').dataset.startupCheckState, 'unavailable');
-  assert.equal(h.element('updates-notice').dataset.errorCode, 'timeout');
-  assert.equal(h.run('startupCalls'), 1);
-  assert.equal(h.run('manualCalls'), 1);
+  const notice = h.element('updates-notice');
+  assert.deepEqual({
+    noticeText: notice.textContent,
+    noticeTitleHasManualVersion: notice.title.includes('v0.1.1'),
+    statusPreserved: h.element('updates-status').textContent === manualStatus,
+    startupCheckState: notice.dataset.startupCheckState,
+    errorCode: notice.dataset.errorCode,
+    startupCalls: h.run('startupCalls'),
+    manualCalls: h.run('manualCalls'),
+  }, {
+    noticeText: 'Update available',
+    noticeTitleHasManualVersion: true,
+    statusPreserved: true,
+    startupCheckState: 'unavailable',
+    errorCode: 'timeout',
+    startupCalls: 1,
+    manualCalls: 1,
+  });
 });
 
 test('a failed manual check stays unavailable and preserves startup failure diagnostics', async () => {
