@@ -90,6 +90,41 @@ test('real native quit prompt runs without CI auto-confirm and skips closed-app 
 });
 
 
+test('native quit reuses only private run-scoped UIA helper assemblies', async () => {
+  const automation = await readFile(new URL('../scripts/quit-prompt-acceptance.mjs', import.meta.url), 'utf8');
+  const windowsUI = await readFile(new URL('../scripts/windows-quit-prompt.ps1', import.meta.url), 'utf8');
+  const childReader = await readFile(new URL('../scripts/windows-uia-child-reader.ps1', import.meta.url), 'utf8');
+  const cache = await readFile(new URL('../scripts/windows-uia-type-assembly.ps1', import.meta.url), 'utf8');
+  const flow = automation.slice(automation.indexOf('export async function quitPromptAcceptance'));
+  assert.match(flow, /randomBytes\(16\)\.toString\('hex'\)/);
+  assert.match(flow, /const uiaTypeAssemblyTempRoot = tmpdir\(\)/);
+  assert.doesNotMatch(flow, /await mkdir\(uiaTypeAssemblyDirectory\)/);
+  assert.match(cache, /CreateDirectory\(\$fullPath, \$acl\)/);
+  assert.match(flow, /await rm\(uiaTypeAssemblyDirectory, \{ recursive: true, force: true \}\)/);
+  assert.equal((flow.match(/\bui\(/g) || []).length, 1,
+    'every acceptance action goes through the same per-run UIA assembly directory');
+  assert.ok(flow.includes('const runUia = (action, pid, menuKey, apartment, ownerWindowHandle) => {'));
+  assert.ok(flow.includes('return ui(action, pid, menuKey, apartment, ownerWindowHandle, uiaTypeAssemblyDirectory, mode, uiaTypeAssemblyTempRoot);'));
+  assert.ok(flow.includes("await runUia('file-menu-exit', pid, exitMenuKey);"));
+  assert.match(windowsUI, /\[string\]\$UiaTypeAssemblyTempRoot/);
+  assert.match(windowsUI, /Initialize-UiaTypeAssemblyDirectory -Directory \$UiaTypeAssemblyDirectory -TempRoot \$UiaTypeAssemblyTempRoot/);
+  assert.match(windowsUI, /Add-UiaTypeDefinition[\s\S]*TusWindowLookup/);
+  assert.match(childReader, /Add-UiaTypeDefinition[\s\S]*TusUiaOutputCapture/);
+  assert.match(cache, /SetAccessRuleProtection\(\$true, \$false\)/);
+  assert.ok(cache.includes('$fileAcl.SetAccessRuleProtection($true, $false)'));
+  assert.ok(cache.includes('[IO.File]::SetAccessControl($assemblyPath, $fileAcl)'));
+  assert.match(cache, /ReparsePoint/);
+  assert.match(cache, /GetAccessRules/);
+  assert.match(cache, /\[IO\.Directory\]::GetAccessControl\(\$fullPath\)/);
+  assert.match(cache, /\[IO\.File\]::GetAccessControl\(\$assemblyPath\)/);
+  assert.doesNotMatch(cache, /Get-Acl|Set-Acl/);
+  assert.match(cache, /Add-Type -LiteralPath \$assemblyPath -PassThru/);
+  assert.match(cache, /-OutputAssembly \$assemblyPath -OutputType Library -PassThru/);
+  assert.match(childReader, /Add-Type -AssemblyName UIAutomationTypes/);
+  assert.match(childReader, /Add-Type -AssemblyName UIAutomationClient/);
+  assert.match(childReader, /-EncodedCommand/);
+});
+
 test('Windows UI automation preserves child output for safe failure reporting', async () => {
   const { readFile } = await import('node:fs/promises');
   const source = await readFile(new URL('../scripts/quit-prompt-acceptance.mjs', import.meta.url), 'utf8');
@@ -393,15 +428,15 @@ test('native quit prompt body uses exact message text and bounded STA UI Automat
 test('Windows quit prompt acceptance mutates message and detail independently', async () => {
   const automation = await readFile(new URL('../scripts/quit-prompt-acceptance.mjs', import.meta.url), 'utf8');
   const windowsUI = await readFile(new URL('../scripts/windows-quit-prompt.ps1', import.meta.url), 'utf8');
-  assert.match(automation, /assertModifiedPromptIsNotClicked\(app, pid, 'message', ownerWindow\)/);
-  assert.match(automation, /assertModifiedPromptIsNotClicked\(app, pid, 'detail', ownerWindow\)/);
+  assert.match(automation, /assertModifiedPromptIsNotClicked\(app, pid, 'message', ownerWindow, runUia\)/);
+  assert.match(automation, /assertModifiedPromptIsNotClicked\(app, pid, 'detail', ownerWindow, runUia\)/);
   assert.match(automation, /Modified activity detail\./);
   assert.match(automation, /mainProcessMatches: app\.isReady\(\) && process\.pid === expectedPid/);
   assert.doesNotMatch(automation, /mainProcessId/);
   assert.doesNotMatch(automation, /assert\.equal\(await app\.evaluate\(\(\) => process\.pid\), pid/);
   assert.match(automation, /rejecting a modified prompt leaves the same TUS main process running/);
   assert.match(automation, /TUS_QUIT_TEST: ' \+ modifiedField \+ '-probe-'/);
-  assert.match(automation, /const keepOpenOutcome = matcherRejected\s*\?\s*await safeKeepOpenOutcome\(\(\) => ui\('keep-open', pid, undefined, 'MTA', ownerWindow\.handleHex\)\)\s*:\s*'not-run'/,
+  assert.match(automation, /const keepOpenOutcome = matcherRejected\s*\?\s*await safeKeepOpenOutcome\(\(\) => runUia\('keep-open', pid, undefined, 'MTA', ownerWindow\.handleHex\)\)\s*:\s*'not-run'/,
     'the second Keep Open call runs only after a definite mismatch');
   assert.match(automation, /const keepOpenRejected = keepOpenOutcome === 'expected-body-mismatch'/,
     'only the exact safe body-mismatch outcome satisfies the rejection gate');
@@ -428,7 +463,7 @@ test('Windows quit prompt acceptance mutates message and detail independently', 
 
 test('Windows quit acceptance recognizes the status-prefixed known detail', async () => {
   const automation = await readFile(new URL('../scripts/quit-prompt-acceptance.mjs', import.meta.url), 'utf8');
-  assert.match(automation, /assertKnownStatusDetailIsRecognized\(app, pid, ownerWindow\)/);
+  assert.match(automation, /assertKnownStatusDetailIsRecognized\(app, pid, ownerWindow, runUia\)/);
   assert.match(automation, /Native Goal status: active\./);
   assert.match(automation, /mainProcessMatches: app\.isReady\(\) && process\.pid === expectedPid/);
   assert.match(automation, /recognizing the known prompt leaves the same TUS main process running/);
@@ -517,7 +552,7 @@ test('File -> Exit selects the exact Electron menu command on the TUS window', a
   assert.match(automation, /menu-will-show/);
   assert.match(automation, /item\.role === 'quit'|\['Exit', 'Quit'\]\.includes\(item\.label\)/);
   assert.match(automation, /file\.submenu\.popup\(\{ window \}\)/);
-  assert.match(automation, /await ui\('file-menu-exit', pid, exitMenuKey\)/);
+  assert.match(automation, /await runUia\('file-menu-exit', pid, exitMenuKey\)/);
   assert.match(windowsUI, /SendKeys\]::SendWait\(\$MenuKey\)/);
   assert.match(windowsUI, /SendKeys\]::SendWait\('\{ENTER\}'\)/);
   assert.doesNotMatch(windowsUI, /GetMenu\(/);
