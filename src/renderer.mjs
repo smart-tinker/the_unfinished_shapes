@@ -1451,36 +1451,53 @@ function showStartupUpdateNotice(result) {
     const errorCode = ['rate_limited', 'http_error', 'invalid_response', 'timeout', 'check_failed'].includes(result.errorCode)
       ? result.errorCode : 'check_failed';
     button.dataset.errorCode = errorCode;
-    if (manualUpdateNoticeApplied) return;
-    button.hidden = false; button.textContent = 'Updates unavailable';
-    button.title = errorCode === 'rate_limited'
-      ? 'GitHub rate limit reached. Open Settings to retry later.'
-      : 'The release check failed or timed out. Open Settings to retry.';
+    if (manualUpdateCheckStarted) return;
+    showUpdateNotice('unavailable', null, errorCode);
     updateStatus(button.title); return;
   }
   const options = result?.status === 'checked' ? result.options : null;
   if (!options) { button.dataset.startupCheckState = 'unknown'; return; }
   button.dataset.startupCheckState = 'checked';
-  if (manualUpdateNoticeApplied) return;
+  if (manualUpdateCheckStarted) return;
   const stable = options.stable;
-  if (!stable) {
-    button.hidden = false; button.textContent = 'No stable release';
-    button.title = 'No stable release has been published yet. Open Settings to check; nothing is installed automatically.';
-    updateStatus(button.title); return;
-  }
-  if (stable.relation === 'update') {
-    button.hidden = false; button.textContent = 'Update available';
-    button.title = 'Stable ' + stable.release.tag_name + ' is available. Open Settings to review; nothing is installed automatically.';
-    updateStatus(button.title); return;
-  }
-  if (stable.relation === 'downgrade') {
-    button.hidden = false; button.textContent = 'Stable is older';
-    button.title = 'Stable ' + stable.release.tag_name + ' is older than this version; installing it would be a downgrade.';
-    updateStatus(button.title); return;
-  }
-  button.hidden = true; button.textContent = ''; button.title = '';
+  if (!stable) showUpdateNotice('none');
+  else if (stable.relation === 'update') showUpdateNotice('available', stable.release.tag_name);
+  else if (stable.relation === 'downgrade') showUpdateNotice('downgrade', stable.release.tag_name);
+  else showUpdateNotice('current');
+  updateStatus(button.title);
 }
-let manualUpdateNoticeApplied = false;
+function showUpdateNotice(status, version, errorCode) {
+  const button = $('updates-notice');
+  button.title = '';
+  if (status === 'pending') {
+    button.hidden = false; button.textContent = 'Checking for updates…';
+    button.title = 'Checking GitHub releases…'; return;
+  }
+  if (status === 'none') {
+    button.hidden = false; button.textContent = 'No stable release';
+    button.title = 'No stable release has been published yet. Open Settings to check; nothing is installed automatically.'; return;
+  }
+  if (status === 'available') {
+    button.hidden = false; button.textContent = 'Update available';
+    button.title = 'Stable ' + version + ' is available. Open Settings to review; nothing is installed automatically.'; return;
+  }
+  if (status === 'downgrade') {
+    button.hidden = false; button.textContent = 'Stable is older';
+    button.title = 'Stable ' + version + ' is older than this version; installing it would be a downgrade.'; return;
+  }
+  if (status === 'unsupported') {
+    button.hidden = false; button.textContent = 'Package unavailable';
+    button.title = 'This stable release has no package for this device.'; return;
+  }
+  if (status === 'current') {
+    button.hidden = true; button.textContent = ''; return;
+  }
+  button.hidden = false; button.textContent = 'Updates unavailable';
+  button.title = errorCode === 'rate_limited'
+    ? 'GitHub rate limit reached. Open Settings to retry later.'
+    : 'The release check failed or timed out. Open Settings to retry.';
+}
+let manualUpdateCheckStarted = false;
 let checkedUpdate = null, updateDownloaded = false, updateExtracted = false, updateBusy = false, updateDownloading = false;
 function updateButtons() {
   const available = checkedUpdate?.status === 'available';
@@ -1492,31 +1509,29 @@ function updateButtons() {
   $('update-distribution').disabled = updateBusy;
 }
 $('updates-check').addEventListener('click', async () => {
+  manualUpdateCheckStarted = true;
+  showUpdateNotice('pending');
   updateBusy = true; checkedUpdate = null; updateDownloaded = false; updateExtracted = false; updateButtons();
   const status = $('updates-status');
   if (window.__tusUpdaterSmokeDiagnostic === true) status.dataset.updateCheckState = 'pending';
   updateStatus('Checking GitHub releases…');
   try {
     checkedUpdate = await bridge.checkUpdates($('update-distribution').value);
-    if (checkedUpdate.status === 'none' || checkedUpdate.status === 'available') {
-      manualUpdateNoticeApplied = true;
-      const notice = $('updates-notice');
-      notice.hidden = false;
-      notice.textContent = checkedUpdate.status === 'available' ? 'Update available' : 'No stable release';
-      notice.title = checkedUpdate.status === 'available'
-        ? 'Stable ' + checkedUpdate.version + ' is available. Open Settings to review; nothing is installed automatically.'
-        : 'No stable release has been published yet. Open Settings to check; nothing is installed automatically.';
-    }
-    if (window.__tusUpdaterSmokeDiagnostic === true) {
-      status.dataset.updateCheckState = ['available', 'current', 'downgrade', 'unsupported', 'none'].includes(checkedUpdate.status)
-        ? checkedUpdate.status : 'unknown';
-    }
-    if (checkedUpdate.status === 'available') updateStatus('Stable: ' + checkedUpdate.version + ' is available. Review and download it when ready.\n\nRelease notes:\n' + String(checkedUpdate.notes || 'No release notes were provided.').trim().slice(0, 1200));
-    else if (checkedUpdate.status === 'current') updateStatus('No newer stable release is available.');
-    else if (checkedUpdate.status === 'downgrade') updateStatus('This stable release is older than the installed version. It will not be downloaded or installed.');
-    else if (checkedUpdate.status === 'unsupported') updateStatus('This stable release has no package for this device.');
-    else updateStatus('No stable release has been published yet.');
-  } catch (error) { if (window.__tusUpdaterSmokeDiagnostic === true) status.dataset.updateCheckState = 'unavailable'; updateStatus(String(error?.message || error).slice(0, 300)); }
+    const resultStatus = checkedUpdate?.status;
+    const knownStatus = ['available', 'current', 'downgrade', 'unsupported', 'none'].includes(resultStatus);
+    showUpdateNotice(knownStatus ? resultStatus : 'unavailable', checkedUpdate?.version);
+    if (window.__tusUpdaterSmokeDiagnostic === true) status.dataset.updateCheckState = knownStatus ? resultStatus : 'unknown';
+    if (resultStatus === 'available') updateStatus('Stable: ' + checkedUpdate.version + ' is available. Review and download it when ready.\n\nRelease notes:\n' + String(checkedUpdate.notes || 'No release notes were provided.').trim().slice(0, 1200));
+    else if (resultStatus === 'current') updateStatus('No newer stable release is available.');
+    else if (resultStatus === 'downgrade') updateStatus('This stable release is older than the installed version. It will not be downloaded or installed.');
+    else if (resultStatus === 'unsupported') updateStatus('This stable release has no package for this device.');
+    else if (resultStatus === 'none') updateStatus('No stable release has been published yet.');
+    else updateStatus($('updates-notice').title);
+  } catch {
+    if (window.__tusUpdaterSmokeDiagnostic === true) status.dataset.updateCheckState = 'unavailable';
+    showUpdateNotice('unavailable');
+    updateStatus($('updates-notice').title);
+  }
   finally { updateBusy = false; updateButtons(); }
 });
 $('update-distribution').addEventListener('change', () => { checkedUpdate = null; updateDownloaded = false; updateExtracted = false; updateStatus('Check again for the selected Windows package.'); updateButtons(); });
