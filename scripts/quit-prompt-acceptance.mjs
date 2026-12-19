@@ -652,10 +652,10 @@ export async function quitPromptAcceptance(app, page, graphics, expectedExecutab
   const uiaTypeAssemblyTempRoot = tmpdir();
   const uiaTypeAssemblyDirectory = path.join(uiaTypeAssemblyTempRoot, 'tus-uia-' + randomBytes(16).toString('hex'));
   let initializeUiaTypeAssemblyDirectory = true;
-  const runUia = (...args) => {
+  const runUia = (action, pid, menuKey, apartment, ownerWindowHandle) => {
     const mode = initializeUiaTypeAssemblyDirectory ? 'initialize' : 'reuse';
     initializeUiaTypeAssemblyDirectory = false;
-    return ui(...args, uiaTypeAssemblyDirectory, mode, uiaTypeAssemblyTempRoot);
+    return ui(action, pid, menuKey, apartment, ownerWindowHandle, uiaTypeAssemblyDirectory, mode, uiaTypeAssemblyTempRoot);
   };
   let acceptanceError = null;
   const exited = launcher.exitCode !== null ? Promise.resolve(launcher.exitCode) : new Promise((resolve, reject) => {

@@ -104,6 +104,9 @@ test('native quit reuses only private run-scoped UIA helper assemblies', async (
   assert.match(flow, /await rm\(uiaTypeAssemblyDirectory, \{ recursive: true, force: true \}\)/);
   assert.equal((flow.match(/\bui\(/g) || []).length, 1,
     'every acceptance action goes through the same per-run UIA assembly directory');
+  assert.ok(flow.includes('const runUia = (action, pid, menuKey, apartment, ownerWindowHandle) => {'));
+  assert.ok(flow.includes('return ui(action, pid, menuKey, apartment, ownerWindowHandle, uiaTypeAssemblyDirectory, mode, uiaTypeAssemblyTempRoot);'));
+  assert.ok(flow.includes("await runUia('file-menu-exit', pid, exitMenuKey);"));
   assert.match(windowsUI, /\[string\]\$UiaTypeAssemblyTempRoot/);
   assert.match(windowsUI, /Initialize-UiaTypeAssemblyDirectory -Directory \$UiaTypeAssemblyDirectory -TempRoot \$UiaTypeAssemblyTempRoot/);
   assert.match(windowsUI, /Add-UiaTypeDefinition[\s\S]*TusWindowLookup/);
