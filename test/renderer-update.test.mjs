@@ -112,7 +112,6 @@ test('manual updater check uses a fixed stable-only result without saving a chan
 function manualUpdateStateHarness() {
   const h = rendererHarness();
   h.run([
-    "let checkedUpdate = null, updateDownloaded = false, updateExtracted = false, updateBusy = false, updateDownloading = false;",
     "const updateStatus = text => { $('updates-status').textContent = text; };",
     "let startupCalls = 0, manualCalls = 0, resolveStartup;",
     "let manualCheck = async () => ({ status: 'none' });",
