@@ -109,6 +109,8 @@ test('native quit reuses only private run-scoped UIA helper assemblies', async (
   assert.match(windowsUI, /Add-UiaTypeDefinition[\s\S]*TusWindowLookup/);
   assert.match(childReader, /Add-UiaTypeDefinition[\s\S]*TusUiaOutputCapture/);
   assert.match(cache, /SetAccessRuleProtection\(\$true, \$false\)/);
+  assert.ok(cache.includes('$fileAcl.SetAccessRuleProtection($true, $false)'));
+  assert.ok(cache.includes('[IO.File]::SetAccessControl($assemblyPath, $fileAcl)'));
   assert.match(cache, /ReparsePoint/);
   assert.match(cache, /GetAccessRules/);
   assert.match(cache, /\[IO\.Directory\]::GetAccessControl\(\$fullPath\)/);

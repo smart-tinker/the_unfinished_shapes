@@ -76,11 +76,29 @@ function Add-UiaTypeDefinition {
     [Parameter(Mandatory=$true)][string]$TypeDefinition
   )
   $assemblyPath = Join-Path $Directory ($TypeName + '.dll')
+  $currentSid = [Security.Principal.WindowsIdentity]::GetCurrent().User
   if ($Mode -eq 'initialize') {
     if ([IO.File]::Exists($assemblyPath) -or [IO.Directory]::Exists($assemblyPath)) {
       throw 'uia-type-assembly-exists'
     }
     $null = Add-Type -TypeDefinition $TypeDefinition -OutputAssembly $assemblyPath -OutputType Library -PassThru
+    $fileItem = Get-Item -LiteralPath $assemblyPath -Force
+    if ($fileItem.PSIsContainer -or
+        ($fileItem.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) {
+      throw 'uia-type-assembly-reparse'
+    }
+    $fileAcl = New-Object System.Security.AccessControl.FileSecurity
+    $fileAcl.SetAccessRuleProtection($true, $false)
+    $fileAcl.SetOwner($currentSid)
+    $fileRule = [Security.AccessControl.FileSystemAccessRule]::new(
+      $currentSid,
+      [Security.AccessControl.FileSystemRights]::FullControl,
+      [Security.AccessControl.InheritanceFlags]::None,
+      [Security.AccessControl.PropagationFlags]::None,
+      [Security.AccessControl.AccessControlType]::Allow
+    )
+    [void]$fileAcl.AddAccessRule($fileRule)
+    [IO.File]::SetAccessControl($assemblyPath, $fileAcl)
   } else {
     if (-not [IO.File]::Exists($assemblyPath)) {
       throw 'uia-type-assembly-missing'
@@ -90,14 +108,17 @@ function Add-UiaTypeDefinition {
         ($file.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) {
       throw 'uia-type-assembly-reparse'
     }
-    $currentSid = [Security.Principal.WindowsIdentity]::GetCurrent().User
     $acl = [IO.File]::GetAccessControl($assemblyPath)
     $rules = @($acl.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier]))
-    if ($acl.GetOwner([Security.Principal.SecurityIdentifier]).Value -ne $currentSid.Value -or
+    if (-not $acl.AreAccessRulesProtected -or
+        $acl.GetOwner([Security.Principal.SecurityIdentifier]).Value -ne $currentSid.Value -or
         $rules.Count -ne 1 -or
         $rules[0].IdentityReference.Value -ne $currentSid.Value -or
         $rules[0].AccessControlType -ne [Security.AccessControl.AccessControlType]::Allow -or
-        $rules[0].FileSystemRights -ne [Security.AccessControl.FileSystemRights]::FullControl) {
+        $rules[0].FileSystemRights -ne [Security.AccessControl.FileSystemRights]::FullControl -or
+        $rules[0].InheritanceFlags -ne [Security.AccessControl.InheritanceFlags]::None -or
+        $rules[0].PropagationFlags -ne [Security.AccessControl.PropagationFlags]::None -or
+        $rules[0].IsInherited) {
       throw 'uia-type-assembly-acl'
     }
     $null = Add-Type -LiteralPath $assemblyPath -PassThru

@@ -76,7 +76,7 @@ function observeWaitControlTiming(child, timing) {
     });
   } catch {}
 }
-test('run-scoped UIA type assemblies load from the exact private directory', { skip: process.platform !== 'win32' }, async () => {
+test('run-scoped UIA type assemblies load from the exact private directory and reject unsafe assembly ACLs', { skip: process.platform !== 'win32' }, async () => {
   const tempRoot = tmpdir();
   const directory = join(tempRoot, 'tus-uia-' + randomBytes(16).toString('hex'));
   const helper = fileURLToPath(new URL('../scripts/windows-uia-type-assembly.ps1', import.meta.url));
@@ -103,6 +103,23 @@ test('run-scoped UIA type assemblies load from the exact private directory', { s
       assert.equal(stdout.trim(), 'TUS_UIA_TEST: type-assembly-ready',
         mode + ' loads the exact compiled helper without exposing its directory');
     }
+
+    const unsafeAssemblyCommand = [
+      '. ' + quote(helper),
+      '$directory = ' + quote(directory),
+      "$assemblyPath = Join-Path $directory 'TusUiaTypeCacheFixture.dll'",
+      '$acl = [IO.File]::GetAccessControl($assemblyPath)',
+      "$everyone = [Security.Principal.SecurityIdentifier]::new('S-1-1-0')",
+      '$rule = [Security.AccessControl.FileSystemAccessRule]::new($everyone, [Security.AccessControl.FileSystemRights]::Modify, [Security.AccessControl.AccessControlType]::Allow)',
+      '$acl.AddAccessRule($rule)',
+      '[IO.File]::SetAccessControl($assemblyPath, $acl)',
+      "try { Add-UiaTypeDefinition -Directory $directory -Mode 'reuse' -TypeName 'TusUiaTypeCacheFixture' -TypeDefinition 'public static class TusUiaTypeCacheFixture { public static int Value { get { return 37; } } }' | Out-Null; exit 1 } catch { if ($_.Exception.Message -ne 'uia-type-assembly-acl') { exit 2 }; [Console]::Out.WriteLine('TUS_UIA_TEST: unsafe-assembly-rejected') }",
+    ].join('; ');
+    const unsafeAssemblyResult = await run('powershell.exe', [
+      '-NoLogo', '-NoProfile', '-NonInteractive', '-Command', unsafeAssemblyCommand,
+    ], { timeout: 15000, windowsHide: true });
+    assert.equal(unsafeAssemblyResult.stdout.trim(), 'TUS_UIA_TEST: unsafe-assembly-rejected',
+      'an assembly ACL with another principal is rejected without exposing the directory');
 
     const wrongTempRoot = join(tempRoot, 'other-' + randomBytes(8).toString('hex'));
     const wrongRootCommand = [
