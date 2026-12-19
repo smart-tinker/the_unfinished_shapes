@@ -90,6 +90,31 @@ test('real native quit prompt runs without CI auto-confirm and skips closed-app 
 });
 
 
+test('native quit reuses only private run-scoped UIA helper assemblies', async () => {
+  const automation = await readFile(new URL('../scripts/quit-prompt-acceptance.mjs', import.meta.url), 'utf8');
+  const windowsUI = await readFile(new URL('../scripts/windows-quit-prompt.ps1', import.meta.url), 'utf8');
+  const childReader = await readFile(new URL('../scripts/windows-uia-child-reader.ps1', import.meta.url), 'utf8');
+  const cache = await readFile(new URL('../scripts/windows-uia-type-assembly.ps1', import.meta.url), 'utf8');
+  const flow = automation.slice(automation.indexOf('export async function quitPromptAcceptance'));
+  assert.match(flow, /randomBytes\(16\)\.toString\('hex'\)/);
+  assert.doesNotMatch(flow, /await mkdir\(uiaTypeAssemblyDirectory\)/);
+  assert.match(cache, /CreateDirectory\(\$fullPath, \$acl\)/);
+  assert.match(flow, /await rm\(uiaTypeAssemblyDirectory, \{ recursive: true, force: true \}\)/);
+  assert.equal((flow.match(/\bui\(/g) || []).length, 1,
+    'every acceptance action goes through the same per-run UIA assembly directory');
+  assert.match(windowsUI, /Initialize-UiaTypeAssemblyDirectory/);
+  assert.match(windowsUI, /Add-UiaTypeDefinition[\s\S]*TusWindowLookup/);
+  assert.match(childReader, /Add-UiaTypeDefinition[\s\S]*TusUiaOutputCapture/);
+  assert.match(cache, /SetAccessRuleProtection\(\$true, \$false\)/);
+  assert.match(cache, /ReparsePoint/);
+  assert.match(cache, /GetAccessRules/);
+  assert.match(cache, /Add-Type -LiteralPath \$assemblyPath -PassThru/);
+  assert.match(cache, /-OutputAssembly \$assemblyPath -OutputType Library -PassThru/);
+  assert.match(childReader, /Add-Type -AssemblyName UIAutomationTypes/);
+  assert.match(childReader, /Add-Type -AssemblyName UIAutomationClient/);
+  assert.match(childReader, /-EncodedCommand/);
+});
+
 test('Windows UI automation preserves child output for safe failure reporting', async () => {
   const { readFile } = await import('node:fs/promises');
   const source = await readFile(new URL('../scripts/quit-prompt-acceptance.mjs', import.meta.url), 'utf8');

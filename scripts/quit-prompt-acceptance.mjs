@@ -1,5 +1,8 @@
 import assert from 'node:assert/strict';
 import path from 'node:path';
+import { rm } from 'node:fs/promises';
+import { randomBytes } from 'node:crypto';
+import { tmpdir } from 'node:os';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { fileURLToPath } from 'node:url';
@@ -99,7 +102,7 @@ export function safeUiProcessTermination(error) {
     : typeof error?.signal === 'string' && error.signal ? 'signal' : 'unknown';
 }
 
-async function ui(action, pid, menuKey, apartment = 'MTA', ownerWindowHandle) {
+async function ui(action, pid, menuKey, apartment = 'MTA', ownerWindowHandle, typeAssemblyDirectory, typeAssemblyMode) {
   const startedAt = Date.now();
   const args = [
     '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', automationScript,
@@ -107,6 +110,10 @@ async function ui(action, pid, menuKey, apartment = 'MTA', ownerWindowHandle) {
   ];
   if (action === 'file-menu-exit') args.push('-MenuKey', menuKey);
   if (ownerWindowHandle) args.push('-OwnerWindowHandle', ownerWindowHandle);
+  if (typeAssemblyDirectory) {
+    if (!['initialize', 'reuse'].includes(typeAssemblyMode)) throw new Error('UIA type assembly mode is unavailable.');
+    args.push('-UiaTypeAssemblyDirectory', typeAssemblyDirectory, '-UiaTypeAssemblyMode', typeAssemblyMode);
+  }
   const { error, stdout, stderr } = await new Promise(resolve => {
     execFile('powershell.exe', args, { timeout: 30000, windowsHide: true }, (error, stdout, stderr) => resolve({ error, stdout, stderr }));
   });
@@ -441,7 +448,7 @@ async function cancelSyntheticPromptFixture(app, pid, fixtureKey, ownerWindow, m
   return result;
 }
 
-async function assertModifiedPromptIsNotClicked(app, pid, modifiedField, ownerWindow) {
+async function assertModifiedPromptIsNotClicked(app, pid, modifiedField, ownerWindow, runUia) {
   assert.ok(['message', 'detail'].includes(modifiedField), 'only one prompt body field is changed at a time');
   await installSyntheticPromptFixture(app, pid, ownerWindow, '__tusPromptTest', modifiedField);
 
@@ -457,7 +464,7 @@ async function assertModifiedPromptIsNotClicked(app, pid, modifiedField, ownerWi
     for (const apartment of apartmentOrder) {
       let outcome = 'unavailable';
       try {
-        const result = await ui('assert-body-mismatch-rejected', pid, undefined, apartment, ownerWindow.handleHex);
+        const result = await runUia('assert-body-mismatch-rejected', pid, undefined, apartment, ownerWindow.handleHex);
         outcome = /^TUS_UIA: modified-body-rejected$/m.test(result) ? 'mismatch'
           : /^TUS_UIA: modified-body-button-returned$/m.test(result) ? 'unexpected-match' : 'unexpected-result';
       } catch (error) {
@@ -505,7 +512,7 @@ async function assertModifiedPromptIsNotClicked(app, pid, modifiedField, ownerWi
     console.log('TUS_QUIT_TEST: ' + modifiedField + '-probe-' + matcherOutcome);
 
     const keepOpenOutcome = matcherRejected
-      ? await safeKeepOpenOutcome(() => ui('keep-open', pid, undefined, 'MTA', ownerWindow.handleHex))
+      ? await safeKeepOpenOutcome(() => runUia('keep-open', pid, undefined, 'MTA', ownerWindow.handleHex))
       : 'not-run';
     const keepOpenRejected = keepOpenOutcome === 'expected-body-mismatch';
     const beforeDismissal = await app.evaluate(({ app }, expectedPid) => {
@@ -552,7 +559,7 @@ async function assertModifiedPromptIsNotClicked(app, pid, modifiedField, ownerWi
         ownerWindowMatches: state.ownerWindowMatches === true, resolved: state.resolved === true } : null;
     }).catch(() => null);
     if (pending?.invoked && pending.processMatches && pending.ownerWindowMatches && !pending.resolved) {
-      try { await ui('dismiss-test-prompt', pid, undefined, 'MTA', ownerWindow.handleHex); } catch {}
+      try { await runUia('dismiss-test-prompt', pid, undefined, 'MTA', ownerWindow.handleHex); } catch {}
     }
     await app.evaluate(({ dialog }) => {
       const state = globalThis.__tusPromptTest;
@@ -562,7 +569,7 @@ async function assertModifiedPromptIsNotClicked(app, pid, modifiedField, ownerWi
   }
 }
 
-async function assertKnownStatusDetailIsRecognized(app, pid, ownerWindow) {
+async function assertKnownStatusDetailIsRecognized(app, pid, ownerWindow, runUia) {
   await installSyntheticPromptFixture(app, pid, ownerWindow, '__tusKnownPromptTest');
 
   try {
@@ -571,7 +578,7 @@ async function assertKnownStatusDetailIsRecognized(app, pid, ownerWindow) {
       if (!window) throw new Error('The packaged TUS window is unavailable.');
       window.close();
     });
-    const result = await ui('assert-exact-body-recognized', pid, undefined, 'MTA', ownerWindow.handleHex);
+    const result = await runUia('assert-exact-body-recognized', pid, undefined, 'MTA', ownerWindow.handleHex);
     assert.match(result, /^TUS_UIA: expected-body-recognized$/m,
       'a known prompt with the native Goal status prefix is recognized');
     const snapshot = await app.evaluate(({ app, BrowserWindow }, expected) => {
@@ -625,7 +632,7 @@ async function assertKnownStatusDetailIsRecognized(app, pid, ownerWindow) {
         ownerWindowMatches: state.ownerWindowMatches === true, resolved: state.resolved === true } : null;
     }).catch(() => null);
     if (pending?.invoked && pending.processMatches && pending.ownerWindowMatches && !pending.resolved) {
-      try { await ui('dismiss-test-prompt', pid, undefined, 'MTA', ownerWindow.handleHex); } catch {}
+      try { await runUia('dismiss-test-prompt', pid, undefined, 'MTA', ownerWindow.handleHex); } catch {}
     }
     await app.evaluate(({ dialog }) => {
       const state = globalThis.__tusKnownPromptTest;
@@ -641,6 +648,14 @@ export async function quitPromptAcceptance(app, page, graphics, expectedExecutab
   assert.ok(launcher?.pid, 'Playwright launched the packaged TUS process');
   const launcherPid = launcher.pid;
   let timer;
+  const uiaTypeAssemblyDirectory = path.join(tmpdir(), 'tus-uia-' + randomBytes(16).toString('hex'));
+  let initializeUiaTypeAssemblyDirectory = true;
+  const runUia = (...args) => {
+    const mode = initializeUiaTypeAssemblyDirectory ? 'initialize' : 'reuse';
+    initializeUiaTypeAssemblyDirectory = false;
+    return ui(...args, uiaTypeAssemblyDirectory, mode);
+  };
+  let acceptanceError = null;
   const exited = launcher.exitCode !== null ? Promise.resolve(launcher.exitCode) : new Promise((resolve, reject) => {
     launcher.once('exit', code => resolve(code));
     launcher.once('error', reject);
@@ -662,13 +677,13 @@ export async function quitPromptAcceptance(app, page, graphics, expectedExecutab
     });
     assert.equal(before.threadId === 'saved-game-thread-fixture', true, 'the native prompt scenario uses its isolated unsafe thread fixture');
     console.log('TUS_QUIT_WINDOW: app-exe=match main-process=identified owner-window=captured');
-    await assertModifiedPromptIsNotClicked(app, pid, 'detail', ownerWindow);
-    await assertModifiedPromptIsNotClicked(app, pid, 'message', ownerWindow);
-    await assertKnownStatusDetailIsRecognized(app, pid, ownerWindow);
+    await assertModifiedPromptIsNotClicked(app, pid, 'detail', ownerWindow, runUia);
+    await assertModifiedPromptIsNotClicked(app, pid, 'message', ownerWindow, runUia);
+    await assertKnownStatusDetailIsRecognized(app, pid, ownerWindow, runUia);
     await app.evaluate(({ BrowserWindow }) => { const window = BrowserWindow.getAllWindows()[0]; if (!window) throw new Error('The packaged TUS window is unavailable.'); window.close(); });
-    const exactPromptEvidence = await ui('assert-exact-body-recognized', pid, undefined, 'MTA', ownerWindow.handleHex);
+    const exactPromptEvidence = await runUia('assert-exact-body-recognized', pid, undefined, 'MTA', ownerWindow.handleHex);
     assert.match(exactPromptEvidence, /^TUS_UIA: expected-body-recognized$/m, 'the exact production message and detail are recognized before clicking');
-    const closePrompt = await ui('keep-open', pid, undefined, 'MTA', ownerWindow.handleHex);
+    const closePrompt = await runUia('keep-open', pid, undefined, 'MTA', ownerWindow.handleHex);
     assert.match(closePrompt, /^TUS_UIA: exact-foreground-prompt-matched$/m, 'window-close prompt is the exact TUS dialog');
     assert.equal(await app.evaluate(({ app }, expectedPid) => app.isReady() && process.pid === expectedPid, pid), true, 'Keep the game open leaves the same TUS main process running');
     await page.waitForFunction(() => document.querySelector('#connection')?.textContent.includes('World connected'), null, { timeout: 10000 });
@@ -706,8 +721,8 @@ export async function quitPromptAcceptance(app, page, graphics, expectedExecutab
       });
     });
     assert.equal(fileMenuOpened, true, 'Electron File submenu opens on the exact TUS window');
-    await ui('file-menu-exit', pid, exitMenuKey);
-    const exitPrompt = await ui('quit-anyway', pid, undefined, 'MTA', ownerWindow.handleHex);
+    await runUia('file-menu-exit', pid, exitMenuKey);
+    const exitPrompt = await runUia('quit-anyway', pid, undefined, 'MTA', ownerWindow.handleHex);
     assert.match(exitPrompt, /^TUS_UIA: exact-foreground-prompt-matched$/m, 'File → Exit prompt is the exact TUS dialog');
     const exitCode = await Promise.race([
       exited,
@@ -715,6 +730,7 @@ export async function quitPromptAcceptance(app, page, graphics, expectedExecutab
     ]);
     assert.equal(exitCode, 0, 'Quit anyway exits the packaged client cleanly');
   } catch (error) {
+    acceptanceError = error;
     if (launcher.exitCode === null) {
       const startedAt = Date.now();
       console.log('TUS_WINDOWS_CLOSE: taskkill-started');
@@ -735,5 +751,7 @@ export async function quitPromptAcceptance(app, page, graphics, expectedExecutab
     throw error;
   } finally {
     clearTimeout(timer);
+    try { await rm(uiaTypeAssemblyDirectory, { recursive: true, force: true }); }
+    catch { if (!acceptanceError) throw new Error('Run-scoped UIA type assembly cleanup failed.'); }
   }
 }

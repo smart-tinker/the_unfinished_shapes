@@ -160,7 +160,7 @@ try {
   }
   $setupWatch = [Diagnostics.Stopwatch]::StartNew()
   if ($null -eq ('TusUiaOutputCapture' -as [type])) {
-    Add-Type -TypeDefinition @'
+    $uiaOutputCaptureTypeDefinition = @'
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
@@ -430,6 +430,11 @@ public sealed class TusUiaOutputCapture
     }
 }
 '@
+    if (-not [string]::IsNullOrWhiteSpace($UiaTypeAssemblyDirectory)) {
+      Add-UiaTypeDefinition -Directory $UiaTypeAssemblyDirectory -Mode $UiaTypeAssemblyMode -TypeName 'TusUiaOutputCapture' -TypeDefinition $uiaOutputCaptureTypeDefinition
+    } else {
+      Add-Type -TypeDefinition $uiaOutputCaptureTypeDefinition
+    }
   }
   $ownerProbeMethod = [TusWindowLookup].GetMethod('ProbeExpectedOwnerWindow')
   $ownerWindowProbe = $ownerProbeMethod.CreateDelegate([TusExpectedWindowProbe])

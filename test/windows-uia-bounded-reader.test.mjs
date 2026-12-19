@@ -1,4 +1,8 @@
 import { test } from 'node:test';
+import { rm } from 'node:fs/promises';
+import { randomBytes } from 'node:crypto';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { EventEmitter } from 'node:events';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
@@ -72,6 +76,53 @@ function observeWaitControlTiming(child, timing) {
     });
   } catch {}
 }
+test('run-scoped UIA type assemblies load from the exact private directory', { skip: process.platform !== 'win32' }, async () => {
+  const directory = join(tmpdir(), 'tus-uia-' + randomBytes(16).toString('hex'));
+  const helper = fileURLToPath(new URL('../scripts/windows-uia-type-assembly.ps1', import.meta.url));
+  const quote = value => "'" + value.replace(/'/g, "''") + "'";
+  const runProbe = mode => {
+    const command = [
+      '. ' + quote(helper),
+      '$directory = ' + quote(directory),
+      '$mode = ' + quote(mode),
+      '$directory = Initialize-UiaTypeAssemblyDirectory -Directory $directory -Mode $mode',
+      "$source = 'public static class TusUiaTypeCacheFixture { public static int Value { get { return 37; } } }'",
+      "Add-UiaTypeDefinition -Directory $directory -Mode $mode -TypeName 'TusUiaTypeCacheFixture' -TypeDefinition $source",
+      'if ([TusUiaTypeCacheFixture]::Value -ne 37) { exit 1 }',
+      "[Console]::Out.WriteLine('TUS_UIA_TEST: type-assembly-ready')",
+    ].join('; ');
+    return run('powershell.exe', [
+      '-NoLogo', '-NoProfile', '-NonInteractive', '-Command', command,
+    ], { timeout: 15000, windowsHide: true });
+  };
+  try {
+    for (const mode of ['initialize', 'reuse']) {
+      const { stdout } = await runProbe(mode);
+      assert.equal(stdout.trim(), 'TUS_UIA_TEST: type-assembly-ready',
+        mode + ' loads the exact compiled helper without exposing its directory');
+    }
+
+    const unsafeCommand = [
+      '. ' + quote(helper),
+      '$directory = ' + quote(directory),
+      '$acl = Get-Acl -LiteralPath $directory',
+      "$everyone = [Security.Principal.SecurityIdentifier]::new('S-1-1-0')",
+      '$inheritance = [Security.AccessControl.InheritanceFlags]::ContainerInherit -bor [Security.AccessControl.InheritanceFlags]::ObjectInherit',
+      '$rule = [Security.AccessControl.FileSystemAccessRule]::new($everyone, [Security.AccessControl.FileSystemRights]::Modify, $inheritance, [Security.AccessControl.PropagationFlags]::None, [Security.AccessControl.AccessControlType]::Allow)',
+      '$acl.AddAccessRule($rule)',
+      'Set-Acl -LiteralPath $directory -AclObject $acl',
+      "try { Initialize-UiaTypeAssemblyDirectory -Directory $directory -Mode 'reuse' | Out-Null; exit 1 } catch { [Console]::Out.WriteLine('TUS_UIA_TEST: unsafe-cache-rejected') }",
+    ].join('; ');
+    const { stdout } = await run('powershell.exe', [
+      '-NoLogo', '-NoProfile', '-NonInteractive', '-Command', unsafeCommand,
+    ], { timeout: 15000, windowsHide: true });
+    assert.equal(stdout.trim(), 'TUS_UIA_TEST: unsafe-cache-rejected',
+      'a cache directory with another principal cannot load or substitute an assembly');
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
 const readerTest = fileURLToPath(new URL('./windows-uia-bounded-reader.ps1', import.meta.url));
 const productionPayloadReaderTest = fileURLToPath(new URL('./windows-uia-production-payload.ps1', import.meta.url));
 const phaseReceiptTest = fileURLToPath(new URL('./windows-uia-phase-receipts.ps1', import.meta.url));

@@ -3,7 +3,9 @@ param(
   [Parameter(Mandatory=$true)][int]$ProcessId,
   [ValidateSet('STA','MTA')][string]$Apartment = 'MTA',
   [string]$MenuKey,
-  [string]$OwnerWindowHandle
+  [string]$OwnerWindowHandle,
+  [string]$UiaTypeAssemblyDirectory,
+  [ValidateSet('initialize','reuse')][string]$UiaTypeAssemblyMode
 )
 $ErrorActionPreference = 'Stop'
 $script:uiPhase = 'startup'
@@ -16,7 +18,8 @@ trap {
   exit 2
 }
 Write-Output 'TUS_UIA: script-start'
-Add-Type -TypeDefinition @'
+. (Join-Path $PSScriptRoot 'windows-uia-type-assembly.ps1')
+$windowLookupTypeDefinition = @'
 using System;
 using System.Collections.Generic;
 using System.Globalization;
@@ -389,6 +392,15 @@ public static class TusWindowLookup {
 
 }
 '@
+if ([string]::IsNullOrWhiteSpace($UiaTypeAssemblyDirectory)) {
+  if (-not [string]::IsNullOrWhiteSpace($UiaTypeAssemblyMode)) { throw 'uia-type-assembly-mode' }
+  Add-Type -TypeDefinition $windowLookupTypeDefinition
+} else {
+  if ([string]::IsNullOrWhiteSpace($UiaTypeAssemblyMode)) { throw 'uia-type-assembly-mode' }
+  $UiaTypeAssemblyDirectory = Initialize-UiaTypeAssemblyDirectory -Directory $UiaTypeAssemblyDirectory -Mode $UiaTypeAssemblyMode
+  Add-UiaTypeDefinition -Directory $UiaTypeAssemblyDirectory -Mode $UiaTypeAssemblyMode -TypeName 'TusWindowLookup' -TypeDefinition $windowLookupTypeDefinition
+}
+
 $script:windowApiWatch.Stop()
 Write-Output "TUS_UIA_TIMING: window-api-init-ms=$($script:windowApiWatch.ElapsedMilliseconds)"
 Write-Output 'TUS_UIA: window-api-ready'
