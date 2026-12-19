@@ -78,7 +78,7 @@ jobs:
       - name: Reject stale draft from an earlier attempt
         run: node scripts/release-candidate.mjs check-attempt
       - run: npm ci
-      - run: npm run check
+      - run: npm run check -- --test-concurrency=1
       - run: npm run package:win
       - run: npm run installer:win
       - name: Freeze final installer and portable archive, then extract the archive

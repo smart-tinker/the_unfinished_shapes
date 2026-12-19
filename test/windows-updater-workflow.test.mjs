@@ -22,7 +22,7 @@ test('Windows updater workflow runs after native smoke failure only when both pa
     const packageStep = job.slice(packageStart, installerStart);
     assert.match(packageStep, /npm run package:win/, 'the standard package command remains');
     const dependenciesStart = job.indexOf('      - id: dependencies\n');
-    const checkStart = job.indexOf('      - run: npm run check\n', dependenciesStart);
+    const checkStart = job.indexOf('      - run: npm run check -- --test-concurrency=1\n', dependenciesStart);
     const metadataStart = job.indexOf('      - id: metadata\n', checkStart);
     assert.ok(dependenciesStart >= 0 && checkStart > dependenciesStart && metadataStart > checkStart && packageStart > metadataStart,
       'dependency install, required check, metadata and package remain ordered');
@@ -35,7 +35,7 @@ test('Windows updater workflow runs after native smoke failure only when both pa
     assert.ok(parseStart >= 0, 'Windows UI automation scripts are parsed before the package flow');
     assert.match(step(parseStart), /ParseFile\('scripts\/windows-nsis-wizard\.ps1'/, 'the bounded installer observer is parsed before execution');
     assert.match(step(dependenciesStart), /run: npm ci/, 'Windows dependencies must install before packaging');
-    assert.equal(step(checkStart).trim(), '- run: npm run check', 'the required check remains an ordinary failing step');
+    assert.equal(step(checkStart).trim(), '- run: npm run check -- --test-concurrency=1', 'the required check remains an ordinary failing step');
     assert.doesNotMatch(job, /continue-on-error\s*:\s*true/, 'check failures still fail Validate');
     const metadataStep = step(metadataStart);
     assert.match(metadataStep, /if:\s*\$\{\{[^}]*steps\.dependencies\.conclusion\s*==\s*'success'[^}]*\}\}/,
