@@ -154,7 +154,7 @@ public static class TusProbeWindowHost
 $windowProcess = $null
 try {
   $automationSource = Get-Content -LiteralPath (Join-Path $PSScriptRoot '..\scripts\windows-quit-prompt.ps1') -Raw
-  $sourceMarker = "Add-Type -TypeDefinition @'"
+  $sourceMarker = "$windowLookupTypeDefinition = @'"
   $sourceStart = $automationSource.IndexOf($sourceMarker, [StringComparison]::Ordinal)
   if ($sourceStart -lt 0) { throw 'production-window-lookup-unavailable' }
   $bodyStart = $automationSource.IndexOf([char]10, $sourceStart) + 1
