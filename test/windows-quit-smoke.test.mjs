@@ -358,6 +358,13 @@ test('native quit prompt body uses exact message text and bounded STA UI Automat
   assert.match(uia, /\$cacheRequest\.TreeScope = \[System\.Windows\.Automation\.TreeScope\]::Element/);
   assert.match(uia, /\$cacheRequest\.Add\(\[System\.Windows\.Automation\.AutomationElement\]::NameProperty\)/);
   assert.match(uia, /\$element\.Cached\.Name/);
+  assert.ok(uia.includes('$elements = [System.Collections.Generic.List[string]]::new()'));
+  assert.match(uia, /\$elements\.Add\(\$elementName\)/);
+  assert.doesNotMatch(uia, /\$elements\s*\+=/);
+  assert.doesNotMatch(uia, /Element\s*=\s*\$element/,
+    'the completed matcher does not retain unused UIA element references');
+  assert.match(uia, /\$elements\[\$childIndex\]/);
+  assert.match(uia, /\$elements\[\$detailIndex\]/);
   assert.match(uia, /\.GetNextSibling\(\$element,\s*\$cacheRequest\)/);
   assert.doesNotMatch(uia, /\.GetCurrentPropertyValue\(/, 'production names come only from the cached element property');
   assert.match(uia, /detail/);
