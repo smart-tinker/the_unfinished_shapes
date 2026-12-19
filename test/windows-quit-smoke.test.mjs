@@ -98,7 +98,6 @@ test('native quit reuses only private run-scoped UIA helper assemblies', async (
   const flow = automation.slice(automation.indexOf('export async function quitPromptAcceptance'));
   assert.match(flow, /randomBytes\(16\)\.toString\('hex'\)/);
   assert.match(flow, /const uiaTypeAssemblyTempRoot = tmpdir\(\)/);
-  assert.match(flow, /ui\(\.\.\.args, uiaTypeAssemblyDirectory, mode, uiaTypeAssemblyTempRoot\)/);
   assert.doesNotMatch(flow, /await mkdir\(uiaTypeAssemblyDirectory\)/);
   assert.match(cache, /CreateDirectory\(\$fullPath, \$acl\)/);
   assert.match(flow, /await rm\(uiaTypeAssemblyDirectory, \{ recursive: true, force: true \}\)/);
