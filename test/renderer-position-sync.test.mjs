@@ -20,7 +20,7 @@ function syncHarness() {
   const h = rendererHarness();
   const sent = [];
   Object.assign(h.context, {
-    scene: {}, bridge: {}, playerPosition: { x: 0, y: 0, z: 0 }, meId: null,
+    scene: {}, bridge: { onQuitDialogVisibility(callback) { h.context.quitDialogVisibilityChanged = callback; } }, playerPosition: { x: 0, y: 0, z: 0 }, meId: null,
     movementFrameEpoch: 0, lastMovementSyncFrameEpoch: -1, lastMovementSyncAt: null, performance: { now: () => 0 }, clock: { getDelta: () => 0 }, keys: new Set(),
     settingsGeneration: 0, pollRunning: false, moveRunning: false, jumpRequested: false, playerVelocityY: 0, localMovementVersion: 0, latestStateRevision: -1, worldRevision: -1, objectSnapshot: '[]',
     role: 'viewer', selectedId: null, objectData: new Map(), meshes: new Map(), otherPlayers: new Map(),
@@ -29,6 +29,7 @@ function syncHarness() {
   });
   h.element('connection').classList = { add() {}, remove() {} };
   h.context.document.hasFocus = () => true;
+  h.load('let nativeQuitDialogOpen = false, lastNativeQuitRenderAt = -Infinity;', 'let isFullscreen = false;');
   h.load('function selectObject(', 'function renderWorld(');
   h.load('function renderWorld(', 'async function command(');
   return h;
@@ -874,3 +875,48 @@ test('an applied wall fallback presents the qualifying ACK before the next RAF r
     'the next RAF retains the overshoot outside the unchanged HUD gate: ' +
     JSON.stringify({ revision: fallback.body.revision, serverX: fallback.body.position.x, nextFrameX: nextFrame.resolved.x, hudX, hudY }));
 });
+
+test('a native quit dialog caps only WebGL draws while RAF simulation and controls continue', () => {
+  const h = syncHarness();
+  let now = 0, drawCount = 0, presentationCount = 0, controlUpdates = 0, beaconUpdates = 0;
+  const scene = {}, camera = {};
+  Object.assign(h.context, {
+    scene, camera,
+    renderer: {
+      setAnimationLoop(callback) { h.context.runRafFrame = callback; },
+      render(renderedScene, renderedCamera) { assert.equal(renderedScene, scene); assert.equal(renderedCamera, camera); drawCount++; },
+    },
+    clock: { getDelta: () => .016 }, performance: { now: () => now },
+    movePlayer: (_world, current, { position }) => ({ position, velocityY: current.velocityY }), WALK_SPEED: 1,
+    playerPosition: { x: 0, y: 0, z: 0 }, playerVelocityY: 0, jumpRequested: false,
+    keys: new Set(['d']), worldState: { objects: [] },
+    updatePlayerPresentation() { presentationCount++; },
+    companion: { position: { lerp() {} }, rotation: { y: 0 } },
+    controls: { update() { controlUpdates++; } }, updateBeaconLabels() { beaconUpdates++; },
+    THREE: { Vector3: class { constructor(x, y, z) { Object.assign(this, { x, y, z }); } } },
+  });
+  assert.equal(typeof h.context.quitDialogVisibilityChanged, 'function', 'the production renderer registered the native-dialog signal');
+  const rendererSource = readFileSync(new URL('../src/renderer.mjs', import.meta.url), 'utf8');
+  const frameStart = rendererSource.indexOf('renderer.setAnimationLoop(() => {');
+  const frameEndMarker = '\\n  });';
+  const frameEnd = rendererSource.indexOf(frameEndMarker, frameStart);
+  assert.ok(frameStart >= 0 && frameEnd > frameStart, 'the production RAF callback is available');
+  h.run(rendererSource.slice(frameStart, frameEnd + frameEndMarker.length));
+  const frameAt = at => { now = at; h.run('runRafFrame()'); };
+
+  frameAt(0); frameAt(16);
+  assert.equal(drawCount, 2, 'render cadence is unchanged when no native dialog is open');
+  h.context.quitDialogVisibilityChanged(true);
+  for (const at of [32, 100, 231, 232, 431, 432]) frameAt(at);
+  assert.equal(drawCount, 5, 'an open native dialog permits only one WebGL draw per 200ms');
+  h.context.quitDialogVisibilityChanged(false);
+  frameAt(448); frameAt(464);
+  assert.equal(drawCount, 7, 'normal WebGL cadence resumes immediately after the dialog closes');
+  assert.equal(h.context.movementFrameEpoch, 10, 'RAF scheduling continues on every frame');
+  assert.equal(presentationCount, 10, 'world and HUD presentation work continues on every frame');
+  assert.equal(controlUpdates, 10, 'camera controls continue on every frame');
+  assert.equal(beaconUpdates, 10, 'beacon labels continue on every frame');
+  assert.equal(h.context.localMovementVersion, 10, 'keyboard movement continues on every frame');
+  assert.ok(h.context.playerPosition.x > .15, 'the held movement input keeps advancing during the dialog');
+});
+

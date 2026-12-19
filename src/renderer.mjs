@@ -5,6 +5,21 @@ import { placementPosition, positionUpdateCommand } from './placement.mjs';
 
 const $ = id => document.getElementById(id);
 const bridge = window.tus;
+let nativeQuitDialogOpen = false, lastNativeQuitRenderAt = -Infinity;
+try {
+  bridge?.onQuitDialogVisibility?.(visible => {
+    nativeQuitDialogOpen = visible === true;
+    lastNativeQuitRenderAt = -Infinity;
+  });
+} catch {}
+function renderSceneIfDue() {
+  if (nativeQuitDialogOpen) {
+    const now = performance.now();
+    if (now - lastNativeQuitRenderAt < 200) return;
+    lastNativeQuitRenderAt = now;
+  }
+  renderer.render(scene, camera);
+}
 let isFullscreen = false;
 let settings = { serverUrl: 'http://127.0.0.1:4317', token: '' };
 let selectedKind = 'block', selectedPreset = 'block', buildPreview = null, agentBuildPreview = null, selectedId = null, worldRevision = -1, connected = false, busy = false;
@@ -247,7 +262,7 @@ function initScene() {
     }
     updatePlayerPresentation();
     companion.position.lerp(new THREE.Vector3(playerPosition.x + 1.5, playerPosition.y + 1.7 + Math.sin(performance.now() / 700) * .12, playerPosition.z + 1.2), .05); companion.rotation.y += dt * .4;
-    controls.update(); updateBeaconLabels(); renderer.render(scene, camera);
+    controls.update(); updateBeaconLabels(); renderSceneIfDue();
   });
 }
 function updateWorldLighting(state=worldState) {
