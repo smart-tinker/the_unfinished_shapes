@@ -77,15 +77,17 @@ function observeWaitControlTiming(child, timing) {
   } catch {}
 }
 test('run-scoped UIA type assemblies load from the exact private directory', { skip: process.platform !== 'win32' }, async () => {
-  const directory = join(tmpdir(), 'tus-uia-' + randomBytes(16).toString('hex'));
+  const tempRoot = tmpdir();
+  const directory = join(tempRoot, 'tus-uia-' + randomBytes(16).toString('hex'));
   const helper = fileURLToPath(new URL('../scripts/windows-uia-type-assembly.ps1', import.meta.url));
   const quote = value => "'" + value.replace(/'/g, "''") + "'";
   const runProbe = mode => {
     const command = [
       '. ' + quote(helper),
       '$directory = ' + quote(directory),
+      '$tempRoot = ' + quote(tempRoot),
       '$mode = ' + quote(mode),
-      '$directory = Initialize-UiaTypeAssemblyDirectory -Directory $directory -Mode $mode',
+      '$directory = Initialize-UiaTypeAssemblyDirectory -Directory $directory -TempRoot $tempRoot -Mode $mode',
       "$source = 'public static class TusUiaTypeCacheFixture { public static int Value { get { return 37; } } }'",
       "Add-UiaTypeDefinition -Directory $directory -Mode $mode -TypeName 'TusUiaTypeCacheFixture' -TypeDefinition $source",
       'if ([TusUiaTypeCacheFixture]::Value -ne 37) { exit 1 }',
@@ -102,16 +104,30 @@ test('run-scoped UIA type assemblies load from the exact private directory', { s
         mode + ' loads the exact compiled helper without exposing its directory');
     }
 
+    const wrongTempRoot = join(tempRoot, 'other-' + randomBytes(8).toString('hex'));
+    const wrongRootCommand = [
+      '. ' + quote(helper),
+      '$directory = ' + quote(directory),
+      '$tempRoot = ' + quote(wrongTempRoot),
+      "try { $null = Initialize-UiaTypeAssemblyDirectory -Directory $directory -TempRoot $tempRoot -Mode 'reuse'; exit 1 } catch { if ($_.Exception.Message -ne 'uia-type-directory-location') { exit 2 }; [Console]::Out.WriteLine('TUS_UIA_TEST: temp-root-mismatch-rejected') }",
+    ].join('; ');
+    const wrongRootResult = await run('powershell.exe', [
+      '-NoLogo', '-NoProfile', '-NonInteractive', '-Command', wrongRootCommand,
+    ], { timeout: 15000, windowsHide: true });
+    assert.equal(wrongRootResult.stdout.trim(), 'TUS_UIA_TEST: temp-root-mismatch-rejected',
+      'a directory outside the Node-selected temp root is rejected without revealing the path');
+
     const unsafeCommand = [
       '. ' + quote(helper),
       '$directory = ' + quote(directory),
+      '$tempRoot = ' + quote(tempRoot),
       '$acl = Get-Acl -LiteralPath $directory',
       "$everyone = [Security.Principal.SecurityIdentifier]::new('S-1-1-0')",
       '$inheritance = [Security.AccessControl.InheritanceFlags]::ContainerInherit -bor [Security.AccessControl.InheritanceFlags]::ObjectInherit',
       '$rule = [Security.AccessControl.FileSystemAccessRule]::new($everyone, [Security.AccessControl.FileSystemRights]::Modify, $inheritance, [Security.AccessControl.PropagationFlags]::None, [Security.AccessControl.AccessControlType]::Allow)',
       '$acl.AddAccessRule($rule)',
       'Set-Acl -LiteralPath $directory -AclObject $acl',
-      "try { Initialize-UiaTypeAssemblyDirectory -Directory $directory -Mode 'reuse' | Out-Null; exit 1 } catch { [Console]::Out.WriteLine('TUS_UIA_TEST: unsafe-cache-rejected') }",
+      "try { Initialize-UiaTypeAssemblyDirectory -Directory $directory -TempRoot $tempRoot -Mode 'reuse' | Out-Null; exit 1 } catch { [Console]::Out.WriteLine('TUS_UIA_TEST: unsafe-cache-rejected') }",
     ].join('; ');
     const { stdout } = await run('powershell.exe', [
       '-NoLogo', '-NoProfile', '-NonInteractive', '-Command', unsafeCommand,

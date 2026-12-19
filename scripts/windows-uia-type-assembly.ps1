@@ -1,13 +1,17 @@
 function Initialize-UiaTypeAssemblyDirectory {
   param(
     [Parameter(Mandatory=$true)][string]$Directory,
+    [Parameter(Mandatory=$true)][string]$TempRoot,
     [Parameter(Mandatory=$true)][ValidateSet('initialize','reuse')][string]$Mode
   )
-  $fullPath = [IO.Path]::GetFullPath($Directory)
-  if (-not [string]::Equals($Directory, $fullPath, [StringComparison]::OrdinalIgnoreCase)) {
+  if ([string]::IsNullOrWhiteSpace($Directory) -or
+      [string]::IsNullOrWhiteSpace($TempRoot) -or
+      -not [IO.Path]::IsPathRooted($Directory) -or
+      -not [IO.Path]::IsPathRooted($TempRoot)) {
     throw 'uia-type-directory-path'
   }
-  $tempRoot = [IO.Path]::GetFullPath([IO.Path]::GetTempPath()).TrimEnd([char[]]@(
+  $fullPath = [IO.Path]::GetFullPath($Directory)
+  $tempRoot = [IO.Path]::GetFullPath($TempRoot).TrimEnd([char[]]@(
     [IO.Path]::DirectorySeparatorChar, [IO.Path]::AltDirectorySeparatorChar
   ))
   $parent = [IO.Path]::GetDirectoryName($fullPath)

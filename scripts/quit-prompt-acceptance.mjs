@@ -102,7 +102,7 @@ export function safeUiProcessTermination(error) {
     : typeof error?.signal === 'string' && error.signal ? 'signal' : 'unknown';
 }
 
-async function ui(action, pid, menuKey, apartment = 'MTA', ownerWindowHandle, typeAssemblyDirectory, typeAssemblyMode) {
+async function ui(action, pid, menuKey, apartment = 'MTA', ownerWindowHandle, typeAssemblyDirectory, typeAssemblyMode, typeAssemblyTempRoot) {
   const startedAt = Date.now();
   const args = [
     '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', automationScript,
@@ -112,7 +112,8 @@ async function ui(action, pid, menuKey, apartment = 'MTA', ownerWindowHandle, ty
   if (ownerWindowHandle) args.push('-OwnerWindowHandle', ownerWindowHandle);
   if (typeAssemblyDirectory) {
     if (!['initialize', 'reuse'].includes(typeAssemblyMode)) throw new Error('UIA type assembly mode is unavailable.');
-    args.push('-UiaTypeAssemblyDirectory', typeAssemblyDirectory, '-UiaTypeAssemblyMode', typeAssemblyMode);
+    if (typeof typeAssemblyTempRoot !== 'string' || typeAssemblyTempRoot.length === 0) throw new Error('UIA type assembly temp root is unavailable.');
+    args.push('-UiaTypeAssemblyDirectory', typeAssemblyDirectory, '-UiaTypeAssemblyMode', typeAssemblyMode, '-UiaTypeAssemblyTempRoot', typeAssemblyTempRoot);
   }
   const { error, stdout, stderr } = await new Promise(resolve => {
     execFile('powershell.exe', args, { timeout: 30000, windowsHide: true }, (error, stdout, stderr) => resolve({ error, stdout, stderr }));
@@ -648,12 +649,13 @@ export async function quitPromptAcceptance(app, page, graphics, expectedExecutab
   assert.ok(launcher?.pid, 'Playwright launched the packaged TUS process');
   const launcherPid = launcher.pid;
   let timer;
-  const uiaTypeAssemblyDirectory = path.join(tmpdir(), 'tus-uia-' + randomBytes(16).toString('hex'));
+  const uiaTypeAssemblyTempRoot = tmpdir();
+  const uiaTypeAssemblyDirectory = path.join(uiaTypeAssemblyTempRoot, 'tus-uia-' + randomBytes(16).toString('hex'));
   let initializeUiaTypeAssemblyDirectory = true;
   const runUia = (...args) => {
     const mode = initializeUiaTypeAssemblyDirectory ? 'initialize' : 'reuse';
     initializeUiaTypeAssemblyDirectory = false;
-    return ui(...args, uiaTypeAssemblyDirectory, mode);
+    return ui(...args, uiaTypeAssemblyDirectory, mode, uiaTypeAssemblyTempRoot);
   };
   let acceptanceError = null;
   const exited = launcher.exitCode !== null ? Promise.resolve(launcher.exitCode) : new Promise((resolve, reject) => {

@@ -5,7 +5,8 @@ param(
   [string]$MenuKey,
   [string]$OwnerWindowHandle,
   [string]$UiaTypeAssemblyDirectory,
-  [ValidateSet('initialize','reuse')][string]$UiaTypeAssemblyMode
+  [ValidateSet('initialize','reuse')][string]$UiaTypeAssemblyMode,
+  [string]$UiaTypeAssemblyTempRoot
 )
 $ErrorActionPreference = 'Stop'
 $script:uiPhase = 'startup'
@@ -393,11 +394,13 @@ public static class TusWindowLookup {
 }
 '@
 if ([string]::IsNullOrWhiteSpace($UiaTypeAssemblyDirectory)) {
-  if (-not [string]::IsNullOrWhiteSpace($UiaTypeAssemblyMode)) { throw 'uia-type-assembly-mode' }
+  if (-not [string]::IsNullOrWhiteSpace($UiaTypeAssemblyMode) -or
+      -not [string]::IsNullOrWhiteSpace($UiaTypeAssemblyTempRoot)) { throw 'uia-type-assembly-mode' }
   Add-Type -TypeDefinition $windowLookupTypeDefinition
 } else {
-  if ([string]::IsNullOrWhiteSpace($UiaTypeAssemblyMode)) { throw 'uia-type-assembly-mode' }
-  $UiaTypeAssemblyDirectory = Initialize-UiaTypeAssemblyDirectory -Directory $UiaTypeAssemblyDirectory -Mode $UiaTypeAssemblyMode
+  if ([string]::IsNullOrWhiteSpace($UiaTypeAssemblyMode) -or
+      [string]::IsNullOrWhiteSpace($UiaTypeAssemblyTempRoot)) { throw 'uia-type-assembly-mode' }
+  $UiaTypeAssemblyDirectory = Initialize-UiaTypeAssemblyDirectory -Directory $UiaTypeAssemblyDirectory -TempRoot $UiaTypeAssemblyTempRoot -Mode $UiaTypeAssemblyMode
   Add-UiaTypeDefinition -Directory $UiaTypeAssemblyDirectory -Mode $UiaTypeAssemblyMode -TypeName 'TusWindowLookup' -TypeDefinition $windowLookupTypeDefinition
 }
 

@@ -97,12 +97,15 @@ test('native quit reuses only private run-scoped UIA helper assemblies', async (
   const cache = await readFile(new URL('../scripts/windows-uia-type-assembly.ps1', import.meta.url), 'utf8');
   const flow = automation.slice(automation.indexOf('export async function quitPromptAcceptance'));
   assert.match(flow, /randomBytes\(16\)\.toString\('hex'\)/);
+  assert.match(flow, /const uiaTypeAssemblyTempRoot = tmpdir\(\)/);
+  assert.match(flow, /ui\(\.\.\.args, uiaTypeAssemblyDirectory, mode, uiaTypeAssemblyTempRoot\)/);
   assert.doesNotMatch(flow, /await mkdir\(uiaTypeAssemblyDirectory\)/);
   assert.match(cache, /CreateDirectory\(\$fullPath, \$acl\)/);
   assert.match(flow, /await rm\(uiaTypeAssemblyDirectory, \{ recursive: true, force: true \}\)/);
   assert.equal((flow.match(/\bui\(/g) || []).length, 1,
     'every acceptance action goes through the same per-run UIA assembly directory');
-  assert.match(windowsUI, /Initialize-UiaTypeAssemblyDirectory/);
+  assert.match(windowsUI, /\[string\]\$UiaTypeAssemblyTempRoot/);
+  assert.match(windowsUI, /Initialize-UiaTypeAssemblyDirectory -Directory \$UiaTypeAssemblyDirectory -TempRoot \$UiaTypeAssemblyTempRoot/);
   assert.match(windowsUI, /Add-UiaTypeDefinition[\s\S]*TusWindowLookup/);
   assert.match(childReader, /Add-UiaTypeDefinition[\s\S]*TusUiaOutputCapture/);
   assert.match(cache, /SetAccessRuleProtection\(\$true, \$false\)/);
