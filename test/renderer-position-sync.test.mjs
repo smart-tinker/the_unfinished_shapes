@@ -898,7 +898,7 @@ test('a native quit dialog caps only WebGL draws while RAF simulation and contro
   assert.equal(typeof h.context.quitDialogVisibilityChanged, 'function', 'the production renderer registered the native-dialog signal');
   const rendererSource = readFileSync(new URL('../src/renderer.mjs', import.meta.url), 'utf8');
   const frameStart = rendererSource.indexOf('renderer.setAnimationLoop(() => {');
-  const frameEndMarker = '\\n  });';
+  const frameEndMarker = '\n  });';
   const frameEnd = rendererSource.indexOf(frameEndMarker, frameStart);
   assert.ok(frameStart >= 0 && frameEnd > frameStart, 'the production RAF callback is available');
   h.run(rendererSource.slice(frameStart, frameEnd + frameEndMarker.length));
