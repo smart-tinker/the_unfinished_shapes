@@ -121,12 +121,12 @@ test('run-scoped UIA type assemblies load from the exact private directory', { s
       '. ' + quote(helper),
       '$directory = ' + quote(directory),
       '$tempRoot = ' + quote(tempRoot),
-      '$acl = Get-Acl -LiteralPath $directory',
+      '$acl = [IO.Directory]::GetAccessControl($directory)',
       "$everyone = [Security.Principal.SecurityIdentifier]::new('S-1-1-0')",
       '$inheritance = [Security.AccessControl.InheritanceFlags]::ContainerInherit -bor [Security.AccessControl.InheritanceFlags]::ObjectInherit',
       '$rule = [Security.AccessControl.FileSystemAccessRule]::new($everyone, [Security.AccessControl.FileSystemRights]::Modify, $inheritance, [Security.AccessControl.PropagationFlags]::None, [Security.AccessControl.AccessControlType]::Allow)',
       '$acl.AddAccessRule($rule)',
-      'Set-Acl -LiteralPath $directory -AclObject $acl',
+      '[IO.Directory]::SetAccessControl($directory, $acl)',
       "try { Initialize-UiaTypeAssemblyDirectory -Directory $directory -TempRoot $tempRoot -Mode 'reuse' | Out-Null; exit 1 } catch { [Console]::Out.WriteLine('TUS_UIA_TEST: unsafe-cache-rejected') }",
     ].join('; ');
     const { stdout } = await run('powershell.exe', [

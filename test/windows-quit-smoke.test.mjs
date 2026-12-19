@@ -111,6 +111,9 @@ test('native quit reuses only private run-scoped UIA helper assemblies', async (
   assert.match(cache, /SetAccessRuleProtection\(\$true, \$false\)/);
   assert.match(cache, /ReparsePoint/);
   assert.match(cache, /GetAccessRules/);
+  assert.match(cache, /\[IO\.Directory\]::GetAccessControl\(\$fullPath\)/);
+  assert.match(cache, /\[IO\.File\]::GetAccessControl\(\$assemblyPath\)/);
+  assert.doesNotMatch(cache, /Get-Acl|Set-Acl/);
   assert.match(cache, /Add-Type -LiteralPath \$assemblyPath -PassThru/);
   assert.match(cache, /-OutputAssembly \$assemblyPath -OutputType Library -PassThru/);
   assert.match(childReader, /Add-Type -AssemblyName UIAutomationTypes/);

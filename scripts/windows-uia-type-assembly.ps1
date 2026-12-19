@@ -47,7 +47,7 @@ function Initialize-UiaTypeAssemblyDirectory {
       ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) {
     throw 'uia-type-directory-reparse'
   }
-  $acl = Get-Acl -LiteralPath $fullPath
+  $acl = [IO.Directory]::GetAccessControl($fullPath)
   $rules = @($acl.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier]))
   $inheritance = [Security.AccessControl.InheritanceFlags]::ContainerInherit -bor
     [Security.AccessControl.InheritanceFlags]::ObjectInherit
@@ -91,7 +91,7 @@ function Add-UiaTypeDefinition {
       throw 'uia-type-assembly-reparse'
     }
     $currentSid = [Security.Principal.WindowsIdentity]::GetCurrent().User
-    $acl = Get-Acl -LiteralPath $assemblyPath
+    $acl = [IO.File]::GetAccessControl($assemblyPath)
     $rules = @($acl.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier]))
     if ($acl.GetOwner([Security.Principal.SecurityIdentifier]).Value -ne $currentSid.Value -or
         $rules.Count -ne 1 -or
