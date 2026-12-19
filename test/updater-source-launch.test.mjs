@@ -137,3 +137,83 @@ test('incompatible package verifier IPC is forwarded only to the packaged smoke 
 });
 
 
+
+
+test('Windows portable Settings failures report one fixed step and preserve the original error', async () => {
+  const smoke = await readFile(new URL('../scripts/updater-release-smoke.mjs', import.meta.url), 'utf8');
+  const settingsStart = smoke.indexOf("  if (process.platform === 'win32' && distribution === 'portable') updaterMarker('SOURCE_STEP', 'settings', 'starting');");
+  const settingsEnd = smoke.indexOf("  await logUpdaterReleaseFetchObservation(current, 'before-first-exit');", settingsStart);
+  const markerStart = smoke.indexOf('function updaterMarker(');
+  const markerEnd = smoke.indexOf('\nasync function finishGpuLog(', markerStart);
+  assert.ok(settingsStart >= 0 && settingsEnd > settingsStart && markerStart >= 0 && markerEnd > markerStart);
+
+  const settingsBlock = smoke.slice(settingsStart, settingsEnd);
+  const markerCode = smoke.slice(markerStart, markerEnd);
+  const steps = [
+    'settings-open-focus',
+    'settings-open-enter',
+    'settings-visible-wait',
+    'channel-selector-check',
+    'legacy-channel-check',
+    'settings-close-focus',
+    'settings-close-enter',
+    'settings-hidden-wait',
+  ];
+
+  async function failAt(step, distribution = 'portable', platform = 'win32') {
+    const messages = [];
+    const originalError = new Error('raw /private/profile sentinel');
+    let enterCount = 0;
+    const page = {
+      keyboard: {
+        press: async key => {
+          assert.equal(key, 'Enter');
+          enterCount += 1;
+          if ((step === 'settings-open-enter' && enterCount === 1) ||
+              (step === 'settings-close-enter' && enterCount === 2)) throw originalError;
+        },
+      },
+      locator: selector => ({
+        waitFor: async ({ state }) => {
+          assert.equal(selector, '#settings');
+          const waitStep = state === 'visible' ? 'settings-visible-wait' : 'settings-hidden-wait';
+          if (step === waitStep) throw originalError;
+        },
+        count: async () => {
+          assert.equal(selector, '#update-channel');
+          if (step === 'channel-selector-check') throw originalError;
+          return 0;
+        },
+      }),
+      evaluate: async () => {
+        if (step === 'legacy-channel-check') throw originalError;
+        return false;
+      },
+    };
+    const focusByKeyboard = async (_page, selector) => {
+      if ((step === 'settings-open-focus' && selector === '#settings-open') ||
+          (step === 'settings-close-focus' && selector === '#settings-close')) throw originalError;
+    };
+    const runSettings = runInNewContext(
+      markerCode + '\n;(async ({ current, distribution, focusByKeyboard }) => {\n' + settingsBlock + '\n})',
+      { assert, process: { platform }, console: { log: message => messages.push(message) } },
+    );
+
+    await assert.rejects(
+      runSettings({ current: { page }, distribution, focusByKeyboard }),
+      error => error === originalError,
+    );
+    const expectedMessages = distribution === 'portable' && platform === 'win32'
+      ? [
+          'TUS_UPDATER_SOURCE_STEP stage=settings outcome=starting',
+          'TUS_UPDATER_SOURCE_SETTINGS_FAILURE stage=settings outcome=' + step,
+        ]
+      : [];
+    assert.deepEqual(messages, expectedMessages);
+    assert.equal(messages.join('\n').includes(originalError.message), false);
+  }
+
+  for (const step of steps) await failAt(step);
+  await failAt(steps[0], 'installer');
+  await failAt(steps[0], 'portable', 'linux');
+});

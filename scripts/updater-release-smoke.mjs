@@ -1320,18 +1320,31 @@ async function updateOnce(distribution, setDiagnostic = () => {}) {
     }
   }
   if (process.platform === 'win32' && distribution === 'portable') updaterMarker('SOURCE_STEP', 'settings', 'starting');
-  await focusByKeyboard(current.page, '#settings-open');
-  await current.page.keyboard.press('Enter');
-  await current.page.locator('#settings').waitFor({ state: 'visible', timeout: 5000 });
-  assert.equal(await current.page.locator('#update-channel').count(), 0, 'the channel selector is removed');
-  assert.equal(
-    await current.page.evaluate(async () => Object.hasOwn(await window.tus.loadSettings(), 'updateChannel')),
-    false,
-    'legacy channel settings are ignored',
-  );
-  await focusByKeyboard(current.page, '#settings-close');
-  await current.page.keyboard.press('Enter');
-  await current.page.locator('#settings').waitFor({ state: 'hidden', timeout: 5000 });
+  let settingsFailureStep = 'settings-open-focus';
+  try {
+    await focusByKeyboard(current.page, '#settings-open');
+    settingsFailureStep = 'settings-open-enter';
+    await current.page.keyboard.press('Enter');
+    settingsFailureStep = 'settings-visible-wait';
+    await current.page.locator('#settings').waitFor({ state: 'visible', timeout: 5000 });
+    settingsFailureStep = 'channel-selector-check';
+    assert.equal(await current.page.locator('#update-channel').count(), 0, 'the channel selector is removed');
+    settingsFailureStep = 'legacy-channel-check';
+    assert.equal(
+      await current.page.evaluate(async () => Object.hasOwn(await window.tus.loadSettings(), 'updateChannel')),
+      false,
+      'legacy channel settings are ignored',
+    );
+    settingsFailureStep = 'settings-close-focus';
+    await focusByKeyboard(current.page, '#settings-close');
+    settingsFailureStep = 'settings-close-enter';
+    await current.page.keyboard.press('Enter');
+    settingsFailureStep = 'settings-hidden-wait';
+    await current.page.locator('#settings').waitFor({ state: 'hidden', timeout: 5000 });
+  } catch (error) {
+    if (process.platform === 'win32' && distribution === 'portable') updaterMarker('SOURCE_SETTINGS_FAILURE', 'settings', settingsFailureStep);
+    throw error;
+  }
   if (process.platform === 'win32' && distribution === 'portable') updaterMarker('SOURCE_STEP', 'before-first-exit', 'starting');
   await logUpdaterReleaseFetchObservation(current, 'before-first-exit');
   const firstProcess = current.instance.process();
