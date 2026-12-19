@@ -426,7 +426,7 @@ test('Windows quit prompt acceptance mutates message and detail independently', 
   assert.doesNotMatch(automation, /assert\.equal\(await app\.evaluate\(\(\) => process\.pid\), pid/);
   assert.match(automation, /rejecting a modified prompt leaves the same TUS main process running/);
   assert.match(automation, /TUS_QUIT_TEST: ' \+ modifiedField \+ '-probe-'/);
-  assert.match(automation, /const keepOpenOutcome = matcherRejected\s*\?\s*await safeKeepOpenOutcome\(\(\) => ui\('keep-open', pid, undefined, 'MTA', ownerWindow\.handleHex\)\)\s*:\s*'not-run'/,
+  assert.match(automation, /const keepOpenOutcome = matcherRejected\s*\?\s*await safeKeepOpenOutcome\(\(\) => runUia\('keep-open', pid, undefined, 'MTA', ownerWindow\.handleHex\)\)\s*:\s*'not-run'/,
     'the second Keep Open call runs only after a definite mismatch');
   assert.match(automation, /const keepOpenRejected = keepOpenOutcome === 'expected-body-mismatch'/,
     'only the exact safe body-mismatch outcome satisfies the rejection gate');
