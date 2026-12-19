@@ -199,6 +199,9 @@ const safeControlMarkers = new Set([
 
 const safeDiagnosticMarkers = new Set([
   'TUS_UIA_TEST: matcher-token-cases=pass',
+  'TUS_UIA_TEST: result=mismatch',
+  'TUS_UIA_TEST: serializer-roundtrip=pass',
+  'TUS_UIA_TEST: serializer-roundtrip=fail',
   ...['mismatch', 'matched-0', 'matched-1', 'unavailable', 'none-or-multiple', 'unknown']
     .map(value => 'TUS_UIA_DIAG: matcher-token=' + value),
   'TUS_UIA_TEST: result=timeout-no-phase',
@@ -461,6 +464,36 @@ test('bounded UIA child preserves only a complete safe phase after kill and reap
     'the production reader emits both safe payload timing components');
   assert.equal(/UNAPPROVED_PROMPT_TEST_PAYLOAD|phase-unapproved-test-output|phase-payload-read-start-partial/.test(stdout + stderr), false,
     'arbitrary and unterminated child output is never surfaced');
+});
+
+test('parent serializer round-trips the bounded child payload in both apartment modes', { skip: process.platform !== 'win32' }, async () => {
+  for (const apartment of ['STA', 'MTA']) {
+    const startedAt = Date.now();
+    let stdout = '';
+    let stderr = '';
+    let processFailed = false;
+    try {
+      ({ stdout, stderr } = await run('powershell.exe', [
+        '-NoLogo', '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass',
+        '-File', readerTest, '-PayloadCase', 'roundtrip', '-Apartment', apartment,
+      ], { timeout: 15000, windowsHide: true }));
+    } catch (error) {
+      processFailed = true;
+      stdout = String(error?.stdout ?? '');
+      stderr = String(error?.stderr ?? '');
+    }
+    const safeOutput = safeDiagnosticOutput(stdout);
+    const elapsed = Date.now() - startedAt;
+    assert.ok(elapsed < 8000, apartment + ' round-trip remains within the existing fixture bound');
+    assert.equal(processFailed, false, apartment + ' serializer fixture exits successfully');
+    assert.match(safeOutput, /^TUS_UIA_TEST: result=mismatch$/m,
+      apartment + ' completed a normal bounded child round-trip');
+    assert.match(safeOutput, /^TUS_UIA_TEST: serializer-roundtrip=pass$/m,
+      apartment + ' preserves Int64, arrays, JSON strings, UTF-16 and Base64');
+    assert.doesNotMatch(safeOutput, /^TUS_UIA_TEST: serializer-roundtrip=fail$/m);
+    assert.equal((stdout + stderr).includes('UNAPPROVED_SERIALIZER_PAYLOAD'), false,
+      'serializer test data is never surfaced on failure');
+  }
 });
 
 test('timeout distinguishes incomplete stdout from complete stdout without phases', { skip: process.platform !== 'win32' }, async () => {
