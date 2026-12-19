@@ -1451,6 +1451,7 @@ function showStartupUpdateNotice(result) {
     const errorCode = ['rate_limited', 'http_error', 'invalid_response', 'timeout', 'check_failed'].includes(result.errorCode)
       ? result.errorCode : 'check_failed';
     button.dataset.errorCode = errorCode;
+    if (manualUpdateNoticeApplied) return;
     button.hidden = false; button.textContent = 'Updates unavailable';
     button.title = errorCode === 'rate_limited'
       ? 'GitHub rate limit reached. Open Settings to retry later.'
@@ -1460,6 +1461,7 @@ function showStartupUpdateNotice(result) {
   const options = result?.status === 'checked' ? result.options : null;
   if (!options) { button.dataset.startupCheckState = 'unknown'; return; }
   button.dataset.startupCheckState = 'checked';
+  if (manualUpdateNoticeApplied) return;
   const stable = options.stable;
   if (!stable) {
     button.hidden = false; button.textContent = 'No stable release';
@@ -1478,6 +1480,7 @@ function showStartupUpdateNotice(result) {
   }
   button.hidden = true; button.textContent = ''; button.title = '';
 }
+let manualUpdateNoticeApplied = false;
 let checkedUpdate = null, updateDownloaded = false, updateExtracted = false, updateBusy = false, updateDownloading = false;
 function updateButtons() {
   const available = checkedUpdate?.status === 'available';
@@ -1495,6 +1498,15 @@ $('updates-check').addEventListener('click', async () => {
   updateStatus('Checking GitHub releases…');
   try {
     checkedUpdate = await bridge.checkUpdates($('update-distribution').value);
+    if (checkedUpdate.status === 'none' || checkedUpdate.status === 'available') {
+      manualUpdateNoticeApplied = true;
+      const notice = $('updates-notice');
+      notice.hidden = false;
+      notice.textContent = checkedUpdate.status === 'available' ? 'Update available' : 'No stable release';
+      notice.title = checkedUpdate.status === 'available'
+        ? 'Stable ' + checkedUpdate.version + ' is available. Open Settings to review; nothing is installed automatically.'
+        : 'No stable release has been published yet. Open Settings to check; nothing is installed automatically.';
+    }
     if (window.__tusUpdaterSmokeDiagnostic === true) {
       status.dataset.updateCheckState = ['available', 'current', 'downgrade', 'unsupported', 'none'].includes(checkedUpdate.status)
         ? checkedUpdate.status : 'unknown';
