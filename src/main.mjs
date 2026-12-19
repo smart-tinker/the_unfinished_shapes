@@ -49,6 +49,7 @@ const getMainWindow = () => win && !win.isDestroyed() ? win : null;
 const confirmQuit = createQuitConfirmation({
   dialog, getWindow: getMainWindow,
   isSmokeAutoConfirm: () => isSmokeAutoConfirmQuit(process.env, process.argv),
+  onPromptVisibility: visible => getMainWindow()?.webContents.send('window:quit-dialog-visibility', visible),
 });
 const attachQuitGuard = installQuitGuard({
   app,

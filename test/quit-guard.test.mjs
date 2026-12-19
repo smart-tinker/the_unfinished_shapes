@@ -1,6 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
+import vm from 'node:vm';
 import { confirmQuitIfUnsafe, installQuitGuard, isSmokeAutoConfirmQuit } from '../src/quit-guard.mjs';
 
 const idle = () => ({
@@ -233,3 +234,70 @@ test('a failed Codex start without a child is not treated as unknown activity', 
   await assert.rejects(createReader(() => startingBridge, async () => ({ threadId: '' }))(), /startup state is not ready/);
   assert.equal(stateReads, 1, 'a live child still requires a fresh state read');
 });
+
+test('quit-dialog visibility is a best-effort main-to-preload signal restored after resolve or rejection', async () => {
+  const { readFile } = await import('node:fs/promises');
+  const [mainSource, preloadSource] = await Promise.all([
+    readFile(new URL('../src/main.mjs', import.meta.url), 'utf8'),
+    readFile(new URL('../src/preload.cjs', import.meta.url), 'utf8'),
+  ]);
+  const sender = mainSource.match(/onPromptVisibility:\s*visible\s*=>\s*getMainWindow\(\)\?\.webContents\.send\('([^']+)',\s*visible\)/);
+  const receiver = preloadSource.match(/onQuitDialogVisibility:callback=>\{[^}]*ipcRenderer\.on\('([^']+)',fn\);return/);
+  assert.ok(sender && receiver, 'the main process sends and preload receives quit-dialog visibility');
+  assert.equal(sender[1], receiver[1], 'the main and preload use the same private event channel');
+  assert.ok(preloadSource.includes(`ipcRenderer.removeListener('${sender[1]}',fn)`), 'the preload listener can be removed');
+
+  const listeners = new Map();
+  let exposed;
+  const ipcRenderer = {
+    invoke() {},
+    on(channel, listener) { listeners.set(channel, listener); },
+    removeListener(channel, listener) { if (listeners.get(channel) === listener) listeners.delete(channel); },
+  };
+  vm.runInNewContext(preloadSource, {
+    require(name) { assert.equal(name, 'electron'); return { contextBridge: { exposeInMainWorld(name, value) { assert.equal(name, 'tus'); exposed = value; } }, ipcRenderer }; },
+    process: { platform: 'win32', argv: [] },
+  });
+  const received = [];
+  const unsubscribe = exposed.onQuitDialogVisibility(value => received.push(value));
+  const send = visible => listeners.get(sender[1])({}, visible);
+  send(true); send('true'); send(false);
+  assert.deepEqual(received, [true, false, false], 'the isolated bridge exposes only a strict visibility boolean');
+
+  const confirm = quitGuard.createQuitConfirmation({
+    dialog: { showMessageBox: async () => { assert.equal(received.at(-1), true, 'the open signal precedes the native prompt'); return { response: 0 }; } },
+    getWindow: () => ({ id: 'main-window' }),
+    isSmokeAutoConfirm: () => false,
+    onPromptVisibility: send,
+  });
+  assert.equal(await confirm(null), false, 'the existing Keep Open decision is unchanged');
+  assert.deepEqual(received.slice(-2), [true, false]);
+
+  const reject = quitGuard.createQuitConfirmation({
+    dialog: { showMessageBox: async () => { throw new Error('synthetic dialog rejection'); } },
+    getWindow: () => ({ id: 'main-window' }),
+    isSmokeAutoConfirm: () => false,
+    onPromptVisibility: send,
+  });
+  await assert.rejects(reject(null), /synthetic dialog rejection/);
+  assert.deepEqual(received.slice(-2), [true, false], 'a rejected native prompt still restores rendering');
+
+  const observerFailure = quitGuard.createQuitConfirmation({
+    dialog: { showMessageBox: async () => ({ response: 1 }) },
+    getWindow: () => ({ id: 'main-window' }),
+    isSmokeAutoConfirm: () => false,
+    onPromptVisibility: () => { throw new Error('observer unavailable'); },
+  });
+  assert.equal(await observerFailure(null), true, 'signal failure cannot change the existing Quit decision');
+
+  const beforeSmoke = received.length;
+  const smoke = quitGuard.createQuitConfirmation({
+    dialog: { showMessageBox: async () => { throw new Error('smoke must not show a prompt'); } },
+    getWindow: () => ({ id: 'main-window' }), isSmokeAutoConfirm: () => true, onPromptVisibility: send,
+  });
+  assert.equal(await smoke(null), true);
+  assert.equal(received.length, beforeSmoke, 'the smoke auto-confirm path has no native modal signal');
+  unsubscribe();
+  assert.equal(listeners.has(sender[1]), false);
+});
+
