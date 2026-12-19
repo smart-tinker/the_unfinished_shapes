@@ -107,3 +107,99 @@ test('manual updater check uses a fixed stable-only result without saving a chan
   assert.equal(h.element('updates-status').textContent, 'No stable release has been published yet.');
   assert.doesNotMatch(h.element('updates-status').textContent, /prerelease|rc/i);
 });
+
+
+function manualUpdateStateHarness() {
+  const h = rendererHarness();
+  h.run([
+    "let checkedUpdate = null, updateDownloaded = false, updateExtracted = false, updateBusy = false, updateDownloading = false;",
+    "const updateStatus = text => { $('updates-status').textContent = text; };",
+    "let startupCalls = 0, manualCalls = 0, resolveStartup;",
+    "let manualCheck = async () => ({ status: 'none' });",
+    "const bridge = {",
+    "  checkStartupUpdates() { startupCalls++; return new Promise(resolve => { resolveStartup = resolve; }); },",
+    "  checkUpdates(distribution) { manualCalls++; return manualCheck(distribution); },",
+    "};",
+    "window.__tusUpdaterSmokeDiagnostic = true;",
+  ].join('\n'));
+  h.load('function showStartupUpdateNotice(', 'let checkedUpdate = null, updateDownloaded = false');
+  h.run('let checkedUpdate = null, updateDownloaded = false, updateExtracted = false, updateBusy = false, updateDownloading = false;');
+  h.load('function updateButtons() {', "$('updates-check').addEventListener('click'");
+  h.load("$('updates-check').addEventListener('click', async () => {", "$('update-distribution').addEventListener('change'");
+  h.element('update-distribution').value = 'portable';
+  h.load("void bridge.checkStartupUpdates().then(showStartupUpdateNotice).catch(() => showStartupUpdateNotice({ status: 'unavailable' }));", 'bridge.onCodexEvent');
+  return h;
+}
+
+async function settleStartupUpdateNotice() {
+  await Promise.resolve();
+  await Promise.resolve();
+}
+
+test('manual none and available replace a startup timeout notice without changing startup diagnostics or adding checks', async () => {
+  const cases = [
+    {
+      manual: "manualCheck = async () => ({ status: 'none', currentVersion: '0.1.0' });",
+      notice: 'No stable release',
+      status: 'No stable release has been published yet.',
+    },
+    {
+      manual: "manualCheck = async () => ({ status: 'available', version: 'v0.1.1', notes: 'Release notes' });",
+      notice: 'Update available',
+      status: 'Stable: v0.1.1 is available. Review and download it when ready.\\n\\nRelease notes:\\nRelease notes',
+    },
+  ];
+
+  for (const scenario of cases) {
+    const h = manualUpdateStateHarness();
+    h.run("resolveStartup({ status: 'unavailable', errorCode: 'timeout' });");
+    await settleStartupUpdateNotice();
+    assert.equal(h.element('updates-notice').textContent, 'Updates unavailable');
+
+    h.run(scenario.manual);
+    await h.element('updates-check').listeners.click();
+
+    assert.equal(h.element('updates-notice').textContent, scenario.notice);
+    assert.equal(h.element('updates-status').textContent, scenario.status);
+    assert.equal(h.element('updates-notice').dataset.startupCheckState, 'unavailable');
+    assert.equal(h.element('updates-notice').dataset.errorCode, 'timeout');
+    assert.equal(h.run('startupCalls'), 1);
+    assert.equal(h.run('manualCalls'), 1);
+  }
+});
+
+test('a late startup timeout cannot overwrite a completed manual result', async () => {
+  const h = manualUpdateStateHarness();
+  h.run("manualCheck = async () => ({ status: 'available', version: 'v0.1.1', notes: 'Release notes' });");
+  await h.element('updates-check').listeners.click();
+  const manualStatus = h.element('updates-status').textContent;
+  assert.match(manualStatus, /Stable: v0\\.1\\.1 is available/);
+
+  h.run("resolveStartup({ status: 'unavailable', errorCode: 'timeout' });");
+  await settleStartupUpdateNotice();
+
+  assert.equal(h.element('updates-notice').textContent, 'Update available');
+  assert.match(h.element('updates-notice').title, /v0\\.1\\.1/);
+  assert.equal(h.element('updates-status').textContent, manualStatus);
+  assert.equal(h.element('updates-notice').dataset.startupCheckState, 'unavailable');
+  assert.equal(h.element('updates-notice').dataset.errorCode, 'timeout');
+  assert.equal(h.run('startupCalls'), 1);
+  assert.equal(h.run('manualCalls'), 1);
+});
+
+test('a failed manual check stays unavailable and preserves startup failure diagnostics', async () => {
+  const h = manualUpdateStateHarness();
+  h.run("resolveStartup({ status: 'unavailable', errorCode: 'timeout' });");
+  await settleStartupUpdateNotice();
+  h.run("manualCheck = async () => { throw new Error('manual request timed out'); };");
+
+  await h.element('updates-check').listeners.click();
+
+  assert.match(h.element('updates-status').textContent, /manual request timed out/);
+  assert.doesNotMatch(h.element('updates-status').textContent, /No stable release/);
+  assert.equal(h.element('updates-status').dataset.updateCheckState, 'unavailable');
+  assert.equal(h.element('updates-notice').dataset.startupCheckState, 'unavailable');
+  assert.equal(h.element('updates-notice').dataset.errorCode, 'timeout');
+  assert.equal(h.run('startupCalls'), 1);
+  assert.equal(h.run('manualCalls'), 1);
+});
