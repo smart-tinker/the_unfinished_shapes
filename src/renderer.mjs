@@ -1328,6 +1328,7 @@ window.addEventListener('keydown', event => {
   keys.add(event.key.toLowerCase());
 });
 window.addEventListener('keyup', event => keys.delete(event.key.toLowerCase())); window.addEventListener('blur', () => keys.clear());
+let pendingCodexSelection = null;
 $('find-codex').addEventListener('click', async () => {
   const button=$('find-codex'),results=$('codex-results'),status=$('codex-search-status');button.disabled=true;results.replaceChildren();status.textContent='Searching known locations…';
   try {
@@ -1337,7 +1338,12 @@ $('find-codex').addEventListener('click', async () => {
       : (candidates.length?candidates.length+' Codex candidate'+(candidates.length===1?'':'s')+' found. Select one or choose a file manually.':'No candidate was found in the searched locations. Choose a file manually.');
     for(const candidate of candidates){
       const choice=document.createElement('button');choice.type='button';choice.className='codex-candidate';const label=document.createElement('strong');label.textContent='Select '+candidate.label;choice.append(label);
-      choice.addEventListener('click',()=>{$('codex').value=candidate.path;$('settings-message').textContent='Selected '+candidate.label+'. Connect to use it.';});results.append(choice);
+      choice.addEventListener('click',()=>{
+        const message=$('settings-message');
+        if(!pendingCodexSelection)pendingCodexSelection={previous:message.textContent};
+        pendingCodexSelection.message='Selected '+candidate.label+'. Connect to use it.';
+        $('codex').value=candidate.path;message.textContent=pendingCodexSelection.message;
+      });results.append(choice);
       const disclosure=document.createElement('details'),summary=document.createElement('summary'),location=document.createElement('small');summary.textContent='Show full local path';location.className='codex-result-path';location.textContent=candidate.path;disclosure.append(summary,location);results.append(disclosure);
     }
     for(const tip of found.hints||[]){const note=document.createElement('p');note.className='muted small';note.textContent=tip;results.append(note);}
@@ -1352,6 +1358,11 @@ function openSettings() {
 function restoreSettingsForm() {
   $('workspace').value = settings.workspacePath || '';
   $('codex').value = settings.codexPath || '';
+  if (pendingCodexSelection) {
+    const message = $('settings-message');
+    if (message.textContent === pendingCodexSelection.message) message.textContent = pendingCodexSelection.previous;
+    pendingCodexSelection = null;
+  }
   $('server-url').value = settings.serverUrl || 'http://127.0.0.1:4317';
   $('token').value = settings.token || '';
   $('lighting-quality').value = settings.lightingQuality || 'full';
