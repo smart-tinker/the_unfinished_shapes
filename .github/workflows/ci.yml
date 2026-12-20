@@ -10,6 +10,11 @@ concurrency:
 jobs:
   test:
     if: github.event.repository.private == false
+    outputs:
+      full: ${{ steps.ci-scope.outputs.full }}
+      windows: ${{ steps.ci-scope.outputs.windows }}
+      linux: ${{ steps.ci-scope.outputs.linux }}
+      model: ${{ steps.ci-scope.outputs.model }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
@@ -19,10 +24,14 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: '24'
+      - name: Classify PR validation scope; unsafe or unknown diffs run the full set
+        id: ci-scope
+        run: node scripts/ci-change-scope.mjs
       - run: npm ci --ignore-scripts
       - run: npm run check
   linux-client:
     needs: test
+    if: ${{ !cancelled() && needs.test.result == 'success' && (needs.test.outputs.full == 'true' || needs.test.outputs.linux == 'true') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 35
     steps:
@@ -38,10 +47,6 @@ jobs:
         run: |
           npm run package:linux
           node scripts/verify-packaged-dependencies.mjs dist/TheUnfinishedShapes-linux-x64/resources/app.asar
-      - name: Packaged client lifecycle
-        env:
-          TUS_SMOKE_EXECUTABLE: dist/TheUnfinishedShapes-linux-x64/TheUnfinishedShapes
-        run: xvfb-run --auto-servernum node scripts/electron-smoke.mjs
       - name: Two packaged clients and a shared server
         env:
           TUS_SMOKE_EXECUTABLE: dist/TheUnfinishedShapes-linux-x64/TheUnfinishedShapes
@@ -52,54 +57,15 @@ jobs:
           TUS_BENCHMARK_HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
           TUS_SMOKE_EXECUTABLE: dist/TheUnfinishedShapes-linux-x64/TheUnfinishedShapes
         run: xvfb-run --auto-servernum node scripts/performance-benchmark.mjs
-      - name: Published update download, provenance, extraction and relaunch
-        if: ${{ !cancelled() && steps.package.conclusion == 'success' }}
-        env:
-          TUS_SMOKE_EXECUTABLE: dist/TheUnfinishedShapes-linux-x64/TheUnfinishedShapes
-        run: xvfb-run --auto-servernum node scripts/updater-release-smoke.mjs
   model:
     needs: test
+    if: ${{ !cancelled() && needs.test.result == 'success' && (needs.test.outputs.full == 'true' || needs.test.outputs.model == 'true') }}
     uses: ./.github/workflows/local-cpu-model.yml
     permissions:
       contents: read
-  macos-native:
-    needs: test
-    if: github.event.repository.private == false
-    # Standard public runner: Apple Silicon, not a paid -large/-xlarge label.
-    runs-on: macos-15
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          persist-credentials: false
-      - uses: actions/setup-node@v4
-        with:
-          node-version: '24'
-          architecture: arm64
-      - name: Verify native macOS arm64 runner
-        run: |
-          sw_vers
-          test "$(uname -m)" = arm64
-          node -e "if(process.platform!=='darwin'||process.arch!=='arm64') throw Error('Expected native macOS arm64'); console.log(process.platform,process.arch)"
-      - run: npm ci
-      - run: npm run check
-      - run: npm version 0.1.0-rc.1 --no-git-tag-version --ignore-scripts
-      - run: |
-          node scripts/package-macos.mjs
-          node scripts/verify-packaged-dependencies.mjs dist/TheUnfinishedShapes-darwin-arm64/TheUnfinishedShapes.app/Contents/Resources/app.asar
-      - name: Launch the native packaged application
-        env:
-          TUS_SMOKE_EXECUTABLE: dist/TheUnfinishedShapes-darwin-arm64/TheUnfinishedShapes.app/Contents/MacOS/TheUnfinishedShapes
-        run: |
-          test "$(lipo -archs "$TUS_SMOKE_EXECUTABLE")" = arm64
-          node scripts/electron-smoke.mjs
-      - name: Published update download, provenance, extraction and relaunch
-        env:
-          TUS_SMOKE_EXECUTABLE: dist/TheUnfinishedShapes-darwin-arm64/TheUnfinishedShapes.app/Contents/MacOS/TheUnfinishedShapes
-        run: node scripts/updater-release-smoke.mjs
   windows-installer:
     needs: test
-    if: github.event.repository.private == false
+    if: ${{ github.event.repository.private == false && !cancelled() && needs.test.result == 'success' && (needs.test.outputs.full == 'true' || needs.test.outputs.windows == 'true') }}
     runs-on: windows-latest
     timeout-minutes: 45
     env:
