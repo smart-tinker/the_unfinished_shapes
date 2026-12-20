@@ -255,7 +255,7 @@ test('Cancel discards uncommitted settings values without saving them', () => {
   const h = rendererHarness();
   h.run(`let settings = { workspacePath: '/saved-workspace', codexPath: '/saved-codex', serverUrl: 'http://saved-world', token: 'saved-token', lightingQuality: 'reduced' };
 let connected = false;`);
-  h.load('function openSettings()', 'function readSettings() {');
+  h.load('let pendingCodexSelection = null;', 'function readSettings() {');
   let closeEvents = 0;
   h.element('settings').close = () => {
     closeEvents++;
@@ -351,7 +351,7 @@ function codexSearchHarness(result, failure = null) {
     connectCodex: async () => { calls.push('connect'); },
   };
   h.context.bridge = h.context.window.tus;
-  h.load("$('find-codex').addEventListener('click', async () => {", "for(const [button,kind,input]");
+  h.load('let pendingCodexSelection = null;', "for(const [button,kind,input]");
   return { h, calls };
 }
 
