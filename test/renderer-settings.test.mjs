@@ -255,7 +255,7 @@ test('Cancel discards uncommitted settings values without saving them', () => {
   const h = rendererHarness();
   h.run(`let settings = { workspacePath: '/saved-workspace', codexPath: '/saved-codex', serverUrl: 'http://saved-world', token: 'saved-token', lightingQuality: 'reduced' };
 let connected = false;`);
-  h.load('function openSettings()', 'function readSettings() {');
+  h.load('let pendingCodexSelection = null;', 'function readSettings() {');
   let closeEvents = 0;
   h.element('settings').close = () => {
     closeEvents++;
@@ -281,6 +281,55 @@ let connected = false;`);
   assert.equal(h.element('new-game-thread').checked, false);
 });
 
+test('Cancel and Escape discard a Codex selection hint and allow a fresh selection', async () => {
+  const candidates = [
+    { label: 'Codex Desktop', path: 'C:\\fixture\\desktop.exe' },
+    { label: 'Codex CLI', path: 'C:\\fixture\\cli.exe' },
+  ];
+  const { h, calls } = codexSearchHarness({ candidates, hints: ['Search warning'], incomplete: true });
+  h.run("let settings = { workspacePath: '/saved-workspace', codexPath: '/saved-codex', serverUrl: 'http://saved-world', token: 'saved-token', lightingQuality: 'reduced' }; let connected = false; refreshAgentStatus = () => {};");
+  h.load('function openSettings()', 'function readSettings() {');
+  const dialog = h.element('settings');
+  dialog.showModal = () => { dialog.open = true; };
+  let closeEvents = 0;
+  dialog.close = () => { closeEvents++; dialog.open = false; dialog.listeners.close?.(); };
+  const warning = 'Codex executable is unavailable.';
+  h.element('settings-message').textContent = warning;
+
+  h.element('settings-open').listeners.click();
+  await h.element('find-codex').listeners.click();
+  assert.equal(h.element('codex-search-status').textContent.includes('results may be incomplete'), true);
+  let choices = h.element('codex-results').children.filter(node => node.tagName === 'BUTTON');
+  choices[0].listeners.click();
+  assert.equal(h.element('settings-message').textContent.includes(candidates[0].path), false);
+  assert.equal(h.element('settings-message').textContent, 'Selected Codex Desktop. Connect to use it.');
+  assert.equal(h.run('settings.codexPath'), '/saved-codex');
+
+  h.element('settings-close').listeners.click();
+  assert.equal(closeEvents, 1);
+  assert.equal(h.element('codex').value, '/saved-codex');
+  assert.equal(h.element('settings-message').textContent, warning);
+  assert.equal(h.element('codex-search-status').textContent.includes('results may be incomplete'), true);
+  assert.equal(h.element('codex-results').children.some(node => node.textContent === 'Search warning'), true);
+
+  h.element('settings-open').listeners.click();
+  await h.element('find-codex').listeners.click();
+  choices = h.element('codex-results').children.filter(node => node.tagName === 'BUTTON');
+  choices[1].listeners.click();
+  assert.equal(h.element('codex').value, candidates[1].path);
+  assert.equal(h.element('settings-message').textContent, 'Selected Codex CLI. Connect to use it.');
+  assert.equal(h.element('settings-message').textContent.includes(candidates[1].path), false);
+
+  const escape = { defaultPrevented: false, preventDefault() { this.defaultPrevented = true; } };
+  dialog.listeners.cancel?.(escape);
+  if (!escape.defaultPrevented) dialog.close();
+  assert.equal(closeEvents, 2);
+  assert.equal(h.element('codex').value, '/saved-codex');
+  assert.equal(h.element('settings-message').textContent, warning);
+  assert.equal(h.run('settings.codexPath'), '/saved-codex');
+  assert.deepEqual(calls, ['find', 'find']);
+});
+
 test('settings Codex results stay in the outer dialog scroll area', async () => {
   const css = await readFile(new URL('../src/style.css', import.meta.url), 'utf8');
   const rule = css.match(/#settings \.codex-results\{([^}]*)\}/)?.[1] ?? '';
@@ -302,7 +351,7 @@ function codexSearchHarness(result, failure = null) {
     connectCodex: async () => { calls.push('connect'); },
   };
   h.context.bridge = h.context.window.tus;
-  h.load("$('find-codex').addEventListener('click', async () => {", "for(const [button,kind,input]");
+  h.load('let pendingCodexSelection = null;', "for(const [button,kind,input]");
   return { h, calls };
 }
 
