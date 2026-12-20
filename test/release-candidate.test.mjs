@@ -29,6 +29,8 @@ test('current RC publication requires exactly Windows Setup, portable ZIP and ma
   assert.throws(() => validateCandidateAssets([...expected, 'candidate-macos.json'].map(name => ({ name })), context.version));
   assert.deepEqual(assetNames(context.version, 'linux'), [`TheUnfinishedShapes-${context.version}-linux-x64.tar.gz`]);
   assert.deepEqual(assetNames(context.version, 'macos'), [`TheUnfinishedShapes-${context.version}-darwin-arm64.zip`]);
+  assert.doesNotThrow(() => validateManifest(fixture('linux'), context, 'linux'));
+  assert.doesNotThrow(() => validateManifest(fixture('macos'), context, 'macos'));
 });
 
 test('only a successful empty release list permits creation; errors fail without retry', async () => {

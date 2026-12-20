@@ -20,13 +20,14 @@ test('provenance follows testing and hash-checked staging, not an automatic publ
   const stage = read('.github/workflows/stage-release.yml');
   assert.match(stage, /workflow_dispatch:/);
   assert.doesNotMatch(stage, /upload-artifact/);
-  for (const [index, job] of ['windows', 'macos', 'linux'].entries()) {
-    const next = ['macos', 'linux'][index];
-    const section = stage.split(`\n  ${job}:\n`)[1].split(next ? `\n  ${next}:\n` : '\u0000')[0];
-    assert.match(section, /id-token: write\n      attestations: write/);
-    const staged = section.indexOf(`stage ${job} dist/candidate`);
-    const attested = section.indexOf('actions/attest-build-provenance@');
-    assert.ok(staged >= 0 && attested > staged);
-    assert.match(section, /subject-path: dist\/candidate\/\*/);
-  }
+  const section = stage.split('\n  windows:\n')[1];
+  assert.ok(section, 'Windows Stage job exists');
+  assert.doesNotMatch(stage, /^  (?:macos|linux):\n/m, 'new RC Stage has no Mac/Linux package jobs');
+  assert.match(section, /contents: write/);
+  assert.match(section, /id-token: write\n      attestations: write/);
+  const tested = section.indexOf('node scripts/windows-installer-smoke.mjs');
+  const staged = section.indexOf('stage windows dist/candidate');
+  const attested = section.indexOf('actions/attest-build-provenance@');
+  assert.ok(tested >= 0 && staged > tested && attested > staged);
+  assert.match(section, /subject-path: dist\/candidate\/\*/);
 });
