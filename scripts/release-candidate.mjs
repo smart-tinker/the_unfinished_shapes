@@ -10,9 +10,18 @@ import { pathToFileURL } from 'node:url';
 import { ghRequest, verifyReleaseTag } from './verify-release-tag.mjs';
 
 const execute = promisify(execFile);
-const platforms = ['windows', 'macos', 'linux'];
+const candidatePlatforms = ['windows'];
 const maxAssetSize = 512 * 1024 * 1024;
 const manifestName = platform => `candidate-${platform}.json`;
+
+function candidateAssetNames(version) {
+  return candidatePlatforms.flatMap(platform => [...assetNames(version, platform), manifestName(platform)]);
+}
+
+export function validateCandidateAssets(assets, version) {
+  assert.deepEqual(assets.map(asset => asset.name).sort(), candidateAssetNames(version).sort(),
+    'draft must contain exactly this complete candidate');
+}
 
 export function candidateContext(version, env) {
   assert.match(version, /^\d+\.\d+\.\d+-rc\.\d+$/, 'only release candidates are supported');
@@ -201,14 +210,14 @@ async function main() {
   assert.match(runId || '', /^[1-9]\d*$/);
   const release = await findRelease(context, request);
   requireDraft(release, context);
-  const names = platforms.flatMap(platform => [...assetNames(context.version, platform), manifestName(platform)]);
-  assert.deepEqual(release.assets.map(asset => asset.name).sort(), names.sort(), 'draft must contain exactly this complete candidate');
+  const names = candidateAssetNames(context.version);
+  validateCandidateAssets(release.assets, context.version);
   for (const asset of release.assets) assert.ok(asset.state === 'uploaded' && asset.size > 0 && asset.size <= (asset.name.startsWith('candidate-') ? 16384 : maxAssetSize), `invalid release asset: ${asset.name}`);
   const download = await mkdtemp(path.join(os.tmpdir(), 'tus-publish-'));
   try {
     await gh(['release', 'download', context.tag, '--repo', context.repository, '--dir', download, ...names.flatMap(name => ['--pattern', name])]);
     let runAttempt;
-    for (const platform of platforms) {
+    for (const platform of candidatePlatforms) {
       const manifest = validateManifest(JSON.parse(await readFile(path.join(download, manifestName(platform)), 'utf8')), context, platform, runId);
       runAttempt ??= manifest.runAttempt;
       assert.equal(manifest.runAttempt, runAttempt, 'candidate mixes staging attempts');

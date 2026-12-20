@@ -46,24 +46,21 @@ for (const ending of ['LF', 'CRLF']) {
       assert.doesNotMatch(workflow, /\n\s+ref:/, 'checkout must use exact workflow commit, never a moving ref');
     }
   });
-  test(`${ending}: staging tests final archives, same installer and current CPU candidate before upload`, () => {
+  test(`${ending}: Stage contains Windows packages and the current CPU candidate before upload`, () => {
     assert.match(stage, /model:\n    needs: create-draft[\s\S]*?uses: \.\/\.github\/workflows\/local-cpu-model.yml/);
     assert.match(stage, /create-draft:\n    needs: preflight/);
     assert.match(normalized('local-cpu-model'), /  workflow_call:/);
-    for (const platform of ['windows', 'macos', 'linux']) {
-      const section = stage.split(`  ${platform}:\n`)[1].split(/^  [a-z-]+:\n/m)[0];
-      const checkCommands = section.match(/^[ \t]+- run: npm run check.*$/gm) ?? [];
-      const expectedCheck = platform === 'windows'
-        ? '      - run: npm run check -- --test-concurrency=1'
-        : '      - run: npm run check';
-      assert.deepEqual(checkCommands, [expectedCheck]);
-      assert.match(section, /contents: write/);
-      assert.match(section, /CANDIDATE_RUN_ATTEMPT: \$\{\{ needs.create-draft.outputs.run_attempt \}\}/);
-      assert.ok(section.indexOf('check-attempt') < section.indexOf('npm ci'));
-      assert.ok(section.indexOf(`record ${platform}`) < section.indexOf('node scripts/' + (platform === 'windows' ? 'windows-installer-smoke' : 'electron-smoke') + '.mjs'));
-      assert.ok(section.indexOf(`stage ${platform}`) > section.indexOf('smoke.mjs'));
-      assert.match(section, /dist\/extracted/);
-    }
+    assert.match(stage, /^  windows:\n/m);
+    assert.doesNotMatch(stage, /^  (?:macos|linux):\n/m, 'new RC Stage must not build Mac/Linux packages');
+    const section = stage.split('  windows:\n')[1].split(/^  [a-z-]+:\n/m)[0];
+    assert.deepEqual(section.match(/^[ \t]+- run: npm run check.*$/gm) ?? [],
+      ['      - run: npm run check -- --test-concurrency=1']);
+    assert.match(section, /contents: write/);
+    assert.match(section, /CANDIDATE_RUN_ATTEMPT: \$\{\{ needs.create-draft.outputs.run_attempt \}\}/);
+    assert.ok(section.indexOf('check-attempt') < section.indexOf('npm ci'));
+    assert.ok(section.indexOf('record windows') < section.indexOf('node scripts/windows-installer-smoke.mjs'));
+    assert.ok(section.indexOf('stage windows') > section.indexOf('windows-installer-smoke.mjs'));
+    assert.match(section, /dist\/extracted/);
     assert.match(stage, /TUS_SMOKE_INSTALLER: dist\/candidate\//);
     assert.match(stage, /TUS_SMOKE_PORTABLE_EXECUTABLE: dist\/extracted\//);
     assert.doesNotMatch(stage, /actions\/runs\?|head_sha|swiftshader|use-angle/);
