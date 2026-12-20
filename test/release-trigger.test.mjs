@@ -6,11 +6,31 @@ const read = name => readFileSync(new URL(`../.github/workflows/${name}.yml`, im
 for (const ending of ['LF', 'CRLF']) {
   const normalized = name => read(name).replace(/\r\n/g, '\n').replace(/\n/g, ending === 'CRLF' ? '\r\n' : '\n').replace(/\r\n/g, '\n');
   const ci = normalized('ci'), stage = normalized('stage-release'), publish = normalized('publish-release');
-  test(`${ending}: ordinary CI has no publication route or write permission`, () => {
-    assert.doesNotMatch(ci, /^  push:/m, 'PR and push must not duplicate acceptance');
+  test(`${ending}: Validate is PR/dispatch only and keeps the Windows x64 matrix`, () => {
+    assert.match(ci, /^  pull_request:\s*$/m);
+    assert.match(ci, /^  workflow_dispatch:\s*$/m);
+    assert.doesNotMatch(ci, /^  push:/m, 'integration and RC validation is selected on PRs, without a duplicate push run');
     assert.match(ci, /permissions:\n  contents: read/);
     assert.doesNotMatch(ci, /contents: write|publish_rc|publish\/|gh release|release-windows:/);
-    for (const job of ['test', 'linux-client', 'macos-native', 'windows-installer', 'model']) assert.ok(ci.includes(`  ${job}:\n`));
+    for (const job of ['test', 'linux-client', 'windows-installer', 'model']) assert.ok(ci.includes(`  ${job}:\n`));
+    assert.doesNotMatch(ci, /^  macos-native:/m);
+    assert.match(ci, /node scripts\/ci-change-scope\.mjs/);
+    assert.match(ci, /needs\.test\.outputs\.full/);
+    assert.match(ci, /needs\.test\.outputs\.windows/);
+    assert.match(ci, /needs\.test\.outputs\.linux/);
+    assert.match(ci, /needs\.test\.outputs\.model/);
+
+    const linux = ci.slice(ci.indexOf('  linux-client:\n'), ci.indexOf('  model:\n'));
+    assert.match(linux, /scripts\/verify-packaged-dependencies\.mjs/);
+    assert.match(linux, /scripts\/shared-world-smoke\.mjs/);
+    assert.match(linux, /scripts\/performance-benchmark\.mjs/);
+    assert.doesNotMatch(linux, /electron-smoke\.mjs|updater-release-smoke\.mjs/);
+
+    const windows = ci.slice(ci.indexOf('  windows-installer:\n'));
+    assert.match(windows, /npm run package:win/);
+    assert.match(windows, /npm run installer:win/);
+    assert.match(windows, /windows-installer-smoke\.mjs/);
+    assert.match(windows, /updater-release-smoke\.mjs/);
   });
   test(`${ending}: stage and publish are explicit, matching-release-branch dispatches only`, () => {
     for (const workflow of [stage, publish]) {

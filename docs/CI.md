@@ -2,34 +2,35 @@
 
 CI tests the current commit and its own build. It never imports a PASS from another run or compares gameplay with historical releases.
 
-## Pull requests: five runner allocations, at most four concurrently
+## Validate: PRs and manual dispatch
+
+Validate has no `push` trigger. Pull requests receive the always-on Linux syntax/unit/protocol/server check plus only the platform checks affected by their changed paths. The workflow-dispatch route always runs the complete Validate set.
+
+| Event or PR scope | Validate jobs |
+| --- | --- |
+| PR into `main`, PR into `release/**`, or PR from `integration/**` / `release/**` | Full set: Linux check, Linux model, Linux packaged two-client/shared-world and performance, Windows Setup/portable and native acceptance |
+| PR changing package/build/release/workflow policy | Full set |
+| Ordinary PR with a complete, known diff | Linux check plus affected Windows, Linux internal, and/or model job |
+| Empty/incomplete diff, deletion/rename, or any unknown path | Full set |
+| `workflow_dispatch` | Full set |
+
+The path classifier runs inside the Linux `test` job and adds no runner, action, token permission, cache, or artifact. Source changes route conservatively: shared client code selects Windows and Linux internal checks; model/agent paths select the CPU model; known UIA/updater files select Windows; shared-world/performance files select Linux. Package, workflow, release and classifier changes select all jobs. Deletions and renames, malformed or incomplete diff data, and paths outside the allowlist select all jobs rather than silently skipping checks.
 
 ```mermaid
 flowchart TD
-  PR[Pull request / manual Validate] --> Fast[Linux: syntax, unit, protocol, server tests]
-  Fast --> Linux[Linux: packaged client lifecycle + two clients / separate server]
-  Fast --> Win[Windows: installer + portable + manual UI + persistence]
-  Fast --> Mac[macOS arm64: native packaged app + manual UI + persistence]
-  Fast --> Model[Linux CPU: real model + Codex app-server + world server]
-  Linux --> Gate[All five jobs must succeed]
-  Win --> Gate
-  Mac --> Gate
-  Model --> Gate
+  PR[Pull request / manual Validate] --> Fast[Linux: syntax, unit, protocol, server tests + scope classification]
+  Fast -->|full or Windows affected| Win[Windows: Setup + portable + native acceptance]
+  Fast -->|full or world/perf affected| Linux[Linux: packaged ASAR + two clients / separate server + performance]
+  Fast -->|full or model affected| Model[Linux CPU: real model + Codex app-server + world server]
 ```
 
-A runner is a temporary machine. Multiple clients, server processes and model processes inside one job do not allocate additional runners. There is no duplicate push workflow. Diagnostic workflows run only when manually requested.
+Linux packaging remains a fixture for the two-client/shared-world and performance checks. Its ASAR dependency verification stays in place. The standalone Linux packaged-client lifecycle and Linux updater are removed from Validate. The macOS-native Validate job is removed; macOS application code remains in the repository.
 
-| Job | Runs inside the runner | Required evidence |
-| --- | --- | --- |
-| test | Node test runner; temporary world servers | Syntax/unit/protocol checks; two authenticated builders; server-side ownership denial through agent tools; saved state after server restart |
-| linux-client | Packaged Electron app, then two isolated packaged Electron clients and a separate Node world server under Xvfb | Real UI create/select/edit/remove; both clients observe changes; foreign edit controls disabled and direct forbidden command rejected; server restart and client reconnect preserve the same objects; late graphics errors fail |
-| windows-installer | Installer, installed app and portable app, isolated synthetic profile | Real UI create/select/edit/remove; clean install, restart, portable data access, reinstall, uninstall retention and reinstall after uninstall |
-| macos-native | Native Apple Silicon packaged app | arm64 executable; renderer sandbox; real UI create/select/edit/remove; settings/world persist across restart; graphics health |
-| model | Pinned Codex app-server, llama.cpp, Qwen3 CPU model, world server and independent authenticated observer | Genuine model invokes world_state and world_build through Codex tools; server persists the requested structure; another user's state agrees |
+The Windows job continues to build the x64 portable package and Setup installer, verify their packaged dependencies, run installer/portable persistence checks, and exercise the Windows updater. The separate Security workflow remains unchanged for pull requests, pushes to `main` and `release/**`, and its scheduled scan. Security is not invoked by Validate's manual dispatch.
 
-The observer in model acceptance is an API client, not a second LLM. The two-client Linux test uses real GUI clients but scripted actions. Together these cover protocol/model integration and shared UI behavior; they do not establish two concurrent human/LLM sessions or MMO capacity.
+A runner is temporary. The complete Validate path uses four allocations: Linux `test`, Linux two-client/performance, Linux CPU model, and Windows. The latter three wait for the baseline test. No job uses larger runners, Actions artifact storage or cache. See the separate release-staging note below before treating Validate as the release asset matrix.
 
-## Release: six staging jobs plus one publication job
+## Release staging: separate workflow, unchanged here
 
 ```mermaid
 flowchart TD
@@ -45,7 +46,7 @@ flowchart TD
   Ready --> Publish[Separate manual Linux job: verify and publish same files]
 ```
 
-Three package jobs and the model job may run concurrently: four runners at peak, seven allocations including publication. Model failure blocks publication even if packages have already reached the draft. Package jobs freeze the final archives before testing, then upload only after their checks pass. Publication verifies this candidate's manifests, hashes, source, tag and successful staging attempt and does not rebuild.
+Stage and publication are separate from Validate and are unchanged by the Windows-only Validate matrix. At this SHA Stage still builds Windows, macOS and Linux archives plus CPU-model acceptance; the candidate asset set must be narrowed by its owner before a Windows-only RC can be staged. Three package jobs and the model job may run concurrently: four runners at peak, seven allocations including publication. Model failure blocks publication even if packages have already reached the draft. Package jobs freeze the final archives before testing, then upload only after their checks pass. Publication verifies this candidate's manifests, hashes, source, tag and successful staging attempt and does not rebuild.
 
 Ordinary PR jobs are read-only. Draft creation, the entire trusted platform build/test/upload jobs and publication have repository contents write permission. No release operation runs on a PR. See [CONTRIBUTING](../CONTRIBUTING.md) for partial-draft handling.
 
