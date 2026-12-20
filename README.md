@@ -6,13 +6,13 @@ A shared 3D construction world, with your own Codex as your companion.
 
 ## Install or update
 
-Windows: use the per-user Setup installer from Releases, or keep using the portable ZIP. Both editions share the same data folder: `%APPDATA%\the-unfinished-shapes`. Installing the next version does not replace your repository path, Codex path, conversation ID or local world. Uninstalling the app also leaves this data for a later reinstall. Back it up separately when needed.
+Windows: use the per-user Setup installer from Releases, or keep using the portable ZIP. Until Stable, new release candidates include only these Windows x64 packages. Both editions share the same data folder: `%APPDATA%\the-unfinished-shapes`. Installing the next version does not replace your repository path, Codex path, conversation ID or local world. Uninstalling the app also leaves this data for a later reinstall. Back it up separately when needed.
 
 In Settings, click **Find installed Codex** to see known executable locations, select a candidate, or use **Choose file…**. Search checks PATH and common npm, Codex desktop and editor locations, without running candidates or reading login/session files. Finding a binary does not certify its version; Connect checks the app-server handshake. Use **Choose folder…** for the game repository.
 
 World access tokens remain session-only. Codex keeps its own login; the game does not copy, migrate or save its credentials. An unavailable path is not silently replaced by another installation.
 
-macOS: the candidate package targets Apple Silicon arm64 only. It uses an ad-hoc integrity signature and is not notarized. Intel Macs are not covered by this release. Linux CPU-rendering evidence and its limits are documented in [graphics validation](docs/GRAPHICS.md).
+macOS package support targets Apple Silicon arm64 only. It uses an ad-hoc integrity signature and is not notarized. Intel Macs are not covered by this release. Linux CPU-rendering evidence and its limits are documented in [graphics validation](docs/GRAPHICS.md).
 
 ## Run from source
 

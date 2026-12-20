@@ -30,23 +30,19 @@ The Windows job continues to build the x64 portable package and Setup installer,
 
 A runner is temporary. The complete Validate path uses four allocations: Linux `test`, Linux two-client/performance, Linux CPU model, and Windows. The latter three wait for the baseline test. No job uses larger runners, Actions artifact storage or cache. See the separate release-staging note below before treating Validate as the release asset matrix.
 
-## Release staging: separate workflow, unchanged here
+## Release staging: Windows x64 packages until Stable
 
 ```mermaid
 flowchart TD
   Pre[Linux: fast checks + exact tag/source preflight] --> Draft[Linux: create empty draft]
-  Draft --> L[Linux: build archive, extract, test, upload]
-  Draft --> W[Windows: build installer + archive, test, upload]
-  Draft --> M[macOS: build archive, extract, test, upload]
+  Draft --> W[Windows x64: Setup + portable, test, upload]
   Draft --> AI[Linux CPU: genuine model acceptance]
-  L --> Ready[Whole staging run succeeds]
-  W --> Ready
-  M --> Ready
+  W --> Ready[Whole staging run succeeds]
   AI --> Ready
   Ready --> Publish[Separate manual Linux job: verify and publish same files]
 ```
 
-Stage and publication are separate from Validate and are unchanged by the Windows-only Validate matrix. At this SHA Stage still builds Windows, macOS and Linux archives plus CPU-model acceptance; the candidate asset set must be narrowed by its owner before a Windows-only RC can be staged. Three package jobs and the model job may run concurrently: four runners at peak, seven allocations including publication. Model failure blocks publication even if packages have already reached the draft. Package jobs freeze the final archives before testing, then upload only after their checks pass. Publication verifies this candidate's manifests, hashes, source, tag and successful staging attempt and does not rebuild.
+Stage and publication are separate from Validate. Until Stable, new RC Stage runs build and stage only the Windows x64 Setup installer and portable ZIP, with a separate CPU-model acceptance job. Windows and model may run concurrently: two runners at peak, five allocations including preflight, draft creation and publication. Model failure blocks publication even if Windows assets have reached the draft. The Windows job freezes the final files before testing and uploads only after checks pass. Publication verifies exactly this candidate's Windows manifest, hashes, source, tag and successful staging attempt and does not rebuild. The Linux/macOS package support and ordinary Validate scope remain as documented above.
 
 Ordinary PR jobs are read-only. Draft creation, the entire trusted platform build/test/upload jobs and publication have repository contents write permission. No release operation runs on a PR. See [CONTRIBUTING](../CONTRIBUTING.md) for partial-draft handling.
 

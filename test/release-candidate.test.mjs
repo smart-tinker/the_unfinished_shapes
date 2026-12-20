@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import { assetNames, candidateContext, createDraft, findRelease, recordManifest, requireDraft, requireNewRelease, requireStagingAttempt, validateManifest, verifyFiles, verifyRun } from '../scripts/release-candidate.mjs';
+import { assetNames, candidateContext, createDraft, findRelease, recordManifest, requireDraft, requireNewRelease, requireStagingAttempt, validateCandidateAssets, validateManifest, verifyFiles, verifyRun } from '../scripts/release-candidate.mjs';
 
 const env = { GITHUB_REPOSITORY: 'owner/repo', GITHUB_SHA: 'a'.repeat(40), GITHUB_REF: 'refs/heads/release/0.1.0-rc3', GITHUB_RUN_ID: '123', GITHUB_RUN_ATTEMPT: '1' };
 const context = candidateContext('0.1.0-rc.3', env);
@@ -15,6 +15,22 @@ test('candidate identity requires exact RC version, matching branch and source S
   for (const version of ['0.1.0', '0.1.0-rc3', '../../release']) assert.throws(() => candidateContext(version, env));
   for (const change of [{ GITHUB_REF: 'refs/heads/main' }, { GITHUB_SHA: 'short' }, { GITHUB_RUN_ID: '1; echo hello' }, { GITHUB_RUN_ATTEMPT: '0' }]) assert.throws(() => candidateContext(context.version, { ...env, ...change }));
   assert.throws(() => assetNames(context.version, '../linux'));
+});
+
+test('current RC publication requires exactly Windows Setup, portable ZIP and manifest; legacy names remain', () => {
+  const expected = [
+    `TheUnfinishedShapes-${context.version}-win32-x64.zip`,
+    `TheUnfinishedShapes-${context.version}-Setup-x64.exe`,
+    'candidate-windows.json'
+  ].sort();
+  assert.doesNotThrow(() => validateCandidateAssets(expected.map(name => ({ name })), context.version));
+  assert.throws(() => validateCandidateAssets(expected.slice(1).map(name => ({ name })), context.version));
+  assert.throws(() => validateCandidateAssets([...expected, 'candidate-linux.json'].map(name => ({ name })), context.version));
+  assert.throws(() => validateCandidateAssets([...expected, 'candidate-macos.json'].map(name => ({ name })), context.version));
+  assert.deepEqual(assetNames(context.version, 'linux'), [`TheUnfinishedShapes-${context.version}-linux-x64.tar.gz`]);
+  assert.deepEqual(assetNames(context.version, 'macos'), [`TheUnfinishedShapes-${context.version}-darwin-arm64.zip`]);
+  assert.doesNotThrow(() => validateManifest(fixture('linux'), context, 'linux'));
+  assert.doesNotThrow(() => validateManifest(fixture('macos'), context, 'macos'));
 });
 
 test('only a successful empty release list permits creation; errors fail without retry', async () => {
