@@ -4,17 +4,17 @@ CI tests the current commit and its own build. It never imports a PASS from anot
 
 ## Validate: PRs and manual dispatch
 
-Validate has no `push` trigger. Pull requests receive the always-on Linux syntax/unit/protocol/server check plus only the platform checks affected by their changed paths. The workflow-dispatch route always runs the complete Validate set.
+Validate has no `push` trigger. Only ordinary pull requests into `release/**` with a complete, known diff can use scoped platform checks. Pull requests into `main` or any other base, pull requests from `integration/**` or `release/**`, and workflow dispatch run the full set. Every pull request also runs the Linux syntax/unit/protocol/server check.
 
 | Event or PR scope | Validate jobs |
 | --- | --- |
-| PR into `main`, PR into `release/**`, or PR from `integration/**` / `release/**` | Full set: Linux check, Linux model, Linux packaged two-client/shared-world and performance, Windows Setup/portable and native acceptance |
-| PR changing package/build/release/workflow policy | Full set |
-| Ordinary PR with a complete, known diff | Linux check plus affected Windows, Linux internal, and/or model job |
+| PR into `main` or any non-release base, or PR from `integration/**` / `release/**` | Full set: Linux check, Linux model, Linux packaged two-client/shared-world and performance, Windows Setup/portable and native acceptance |
+| Ordinary PR into `release/**` with a complete, known diff | Linux check plus affected Windows, Linux internal, and/or model job |
+| PR changing package/version/build/release/workflow policy | Full set |
 | Empty/incomplete diff, deletion/rename, or any unknown path | Full set |
 | `workflow_dispatch` | Full set |
 
-The path classifier runs inside the Linux `test` job and adds no runner, action, token permission, cache, or artifact. Source changes route conservatively: shared client code selects Windows and Linux internal checks; model/agent paths select the CPU model; known UIA/updater files select Windows; shared-world/performance files select Linux. Package, workflow, release and classifier changes select all jobs. Deletions and renames, malformed or incomplete diff data, and paths outside the allowlist select all jobs rather than silently skipping checks.
+The path classifier runs inside the Linux `test` job and adds no runner, action, token permission, cache, or artifact. Only explicit known file paths enter a subset: shared client files select Windows and Linux internal checks; selected agent/model files select the CPU model; listed UIA/updater files select Windows; listed shared-world/performance files select Linux. Package, version, workflow, release and classifier changes select all jobs. New or unlisted test/source files, deletions and renames, empty or incomplete diffs, malformed status data, and any other unknown path select all jobs rather than silently skipping checks.
 
 ```mermaid
 flowchart TD

@@ -6,74 +6,116 @@ import { pathToFileURL } from 'node:url';
 const full = () => ({ full: true, windows: true, linux: true, model: true });
 const empty = () => ({ full: false, windows: false, linux: false, model: false });
 
+const checkOnlyTests = new Set([
+  'test/agent-control-settings.test.mjs',
+  'test/agent-control.test.mjs',
+  'test/builder-toolset-integrity.test.mjs',
+  'test/cpu-evidence.test.mjs',
+  'test/gpu-smoke.test.mjs',
+  'test/landmarks.test.mjs',
+  'test/settings-layout.test.mjs',
+  'test/settings.test.mjs'
+]);
+
+const pathScopes = new Map([
+  ['src/codex-discovery.mjs', ['windows', 'model']],
+  ['src/codex.mjs', ['windows', 'model']],
+  ['src/game-tools.mjs', ['windows', 'model']],
+  ['src/index.html', ['windows', 'linux']],
+  ['src/main.mjs', ['windows', 'linux', 'model']],
+  ['src/movement.mjs', ['windows', 'linux', 'model']],
+  ['src/placement.mjs', ['windows', 'linux', 'model']],
+  ['src/preload.cjs', ['windows', 'linux', 'model']],
+  ['src/quit-guard.mjs', ['windows']],
+  ['src/renderer.mjs', ['windows', 'linux']],
+  ['src/server.mjs', ['windows', 'linux', 'model']],
+  ['src/settings.mjs', ['windows']],
+  ['src/style.css', ['windows', 'linux']],
+  ['src/update-package.mjs', ['windows']],
+  ['src/update-release.mjs', ['windows']],
+  ['src/world.mjs', ['windows', 'linux', 'model']],
+  ['scripts/shared-world-smoke.mjs', ['linux']],
+  ['scripts/shared-world-trace.mjs', ['linux']],
+  ['scripts/performance-benchmark.mjs', ['linux']],
+  ['scripts/verify-packaged-dependencies.mjs', ['windows', 'linux']],
+  ['scripts/windows-installer-smoke.mjs', ['windows']],
+  ['scripts/windows-nsis-wizard.ps1', ['windows']],
+  ['scripts/windows-quit-prompt.ps1', ['windows']],
+  ['scripts/windows-uia-child-reader.ps1', ['windows']],
+  ['scripts/windows-uia-type-assembly.ps1', ['windows']],
+  ['scripts/windows-uninstall.mjs', ['windows']],
+  ['scripts/windows-updater-scenarios.mjs', ['windows']],
+  ['scripts/updater-cleanup.mjs', ['windows']],
+  ['scripts/updater-release-smoke.mjs', ['windows']],
+  ['scripts/updater-smoke-diagnostics.mjs', ['windows']],
+  ['tools/local-model-e2e.mjs', ['model']],
+  ['test/windows-uia-bounded-reader.ps1', ['windows']],
+  ['test/windows-uia-phase-receipts.ps1', ['windows']],
+  ['test/windows-uia-production-payload.ps1', ['windows']],
+  ['test/windows-uia-prompt-probe.ps1', ['windows']],
+  ['test/windows-uia-wait-control.ps1', ['windows']],
+  ['test/update-fetch.test.mjs', ['windows']],
+  ['test/update-package.test.mjs', ['windows']],
+  ['test/update-release.test.mjs', ['windows']],
+  ['test/update-settings.test.mjs', ['windows']],
+  ['test/update-startup-handler.test.mjs', ['windows']],
+  ['test/update-startup.test.mjs', ['windows']],
+  ['test/updater-cleanup.test.mjs', ['windows']],
+  ['test/updater-smoke-diagnostics.test.mjs', ['windows']],
+  ['test/updater-source-launch.test.mjs', ['windows']],
+  ['test/verify-packaged-dependencies.test.mjs', ['windows', 'linux']],
+  ['test/windows-installer-smoke.test.mjs', ['windows']],
+  ['test/windows-quit-smoke.test.mjs', ['windows']],
+  ['test/windows-updater-scenarios.test.mjs', ['windows']],
+  ['test/windows-uninstall.test.mjs', ['windows']],
+  ['test/windows-zip-write-batcher.test.mjs', ['windows']],
+  ['test/multiplayer-acceptance.test.mjs', ['linux', 'model']],
+  ['test/performance-benchmark.test.mjs', ['linux']],
+  ['test/placement.test.mjs', ['windows', 'linux', 'model']],
+  ['test/renderer-construction.test.mjs', ['windows', 'linux']],
+  ['test/renderer-position-sync.test.mjs', ['windows', 'linux']],
+  ['test/server-smoke-process.test.mjs', ['linux']],
+  ['test/server.test.mjs', ['windows', 'linux', 'model']],
+  ['test/shared-world-hud-gate.test.mjs', ['linux']],
+  ['test/shared-world-trace.test.mjs', ['linux']],
+  ['test/world-request-handler.test.mjs', ['linux', 'model']],
+  ['test/world.test.mjs', ['windows', 'linux', 'model']],
+  ['test/build-acceptance.test.mjs', ['model']],
+  ['test/codex-discovery.test.mjs', ['model']],
+  ['test/codex-reconnect-guard.test.mjs', ['model']],
+  ['test/codex.test.mjs', ['model']],
+  ['test/game-tools.test.mjs', ['model']],
+  ['test/model-diagnostics.test.mjs', ['model']],
+  ['test/model-turn-snapshot.test.mjs', ['model']]
+]);
+
 function isFullPath(path) {
   return path === 'package.json' ||
     path === 'package-lock.json' ||
     path === 'docs/CI.md' ||
     path === 'scripts/ci-change-scope.mjs' ||
+    path === 'scripts/write-build-info.mjs' ||
+    path === 'scripts/verify-release-tag.mjs' ||
+    path === 'test/ci-change-scope.test.mjs' ||
+    path === 'test/release-trigger.test.mjs' ||
+    path === 'test/release-candidate.test.mjs' ||
+    path === 'test/build-info.test.mjs' ||
+    path === 'test/github-safeguards.test.mjs' ||
+    path === 'test/windows-updater-workflow.test.mjs' ||
     path.startsWith('.github/workflows/') ||
     path.startsWith('build/') ||
     path.startsWith('release/') ||
     path.startsWith('scripts/package-') ||
-    path.startsWith('scripts/release-') ||
-    path === 'scripts/verify-release-tag.mjs' ||
-    path === 'test/release-trigger.test.mjs' ||
-    path === 'test/release-candidate.test.mjs' ||
-    path === 'test/github-safeguards.test.mjs' ||
-    path === 'test/windows-updater-workflow.test.mjs' ||
-    path === 'test/ci-change-scope.test.mjs';
+    path.startsWith('scripts/release-');
 }
 
 function routePath(path) {
-  const result = empty();
-  if (path.startsWith('src/')) {
-    result.windows = true;
-    result.linux = true;
-    result.model = /^(src\/(codex-discovery|codex|game-tools|main|movement|placement|preload|server|world)\.(mjs|cjs))$/.test(path);
-    return result;
-  }
-  if (path.startsWith('tools/')) {
-    result.model = true;
-    return result;
-  }
-  if (path === 'scripts/shared-world-smoke.mjs' ||
-      path === 'scripts/shared-world-trace.mjs' ||
-      path === 'scripts/performance-benchmark.mjs') {
-    result.linux = true;
-    return result;
-  }
-  if (path === 'scripts/verify-packaged-dependencies.mjs') {
-    result.windows = true;
-    result.linux = true;
-    return result;
-  }
-  if (/^scripts\/(windows-|windows-installer-smoke\.mjs$|updater-release-smoke\.mjs$|updater-cleanup\.mjs$|updater-smoke-diagnostics\.mjs$)/.test(path)) {
-    result.windows = true;
-    return result;
-  }
-  if (path.startsWith('test/') && path.endsWith('.test.mjs')) {
-    if (/^test\/(windows-|update-|updater-)/.test(path)) result.windows = true;
-    if (path === 'test/verify-packaged-dependencies.test.mjs') {
-      result.windows = true;
-      result.linux = true;
-    }
-    if (/^test\/(multiplayer-|shared-world-|performance-benchmark|server\.test|world\.test|world-request-handler|renderer-position-sync)/.test(path)) {
-      result.linux = true;
-    }
-    if (/^test\/(build-acceptance|codex|game-tools|model-|multiplayer-|server\.test|world\.test)/.test(path)) {
-      result.model = true;
-    }
-    if (/^test\/renderer-/.test(path)) {
-      result.windows = true;
-      result.linux = true;
-    }
-    return result;
-  }
-  if (/^test\/(windows-uia-|windows-)/.test(path) || path.startsWith('test/windows-')) {
-    result.windows = true;
-    return result;
-  }
-  return null;
+  if (checkOnlyTests.has(path)) return empty();
+  const jobs = pathScopes.get(path);
+  if (!jobs) return null;
+  const scope = empty();
+  for (const job of jobs) scope[job] = true;
+  return scope;
 }
 
 export function parseNameStatus(raw) {
@@ -102,13 +144,14 @@ export function parseNameStatus(raw) {
 export function classifyCiScope({ eventName, baseRef = '', headRef = '', entries, complete = true }) {
   if (eventName === 'workflow_dispatch') return full();
   if (eventName !== 'pull_request') return full();
-  if (baseRef === 'main' || baseRef.startsWith('release/') ||
+  if (!baseRef || !headRef || baseRef === 'main' ||
       headRef.startsWith('integration/') || headRef.startsWith('release/')) return full();
+  if (!baseRef.startsWith('release/')) return full();
   if (!complete || !Array.isArray(entries) || entries.length === 0) return full();
 
   const result = empty();
   for (const entry of entries) {
-    if (!entry || (entry.status !== 'A' && entry.status !== 'M') ||
+    if (!entry || entry.status !== 'M' ||
         typeof entry.path !== 'string' || entry.path.length === 0) return full();
     const path = entry.path;
     if (isFullPath(path)) return full();
@@ -136,8 +179,9 @@ function readScope() {
   try {
     const context = readPullRequestEvent();
     if (context.eventName !== 'pull_request') return full();
-    if (context.baseRef === 'main' || context.baseRef.startsWith('release/') ||
+    if (!context.baseRef || !context.headRef || context.baseRef === 'main' ||
         context.headRef.startsWith('integration/') || context.headRef.startsWith('release/')) return full();
+    if (!context.baseRef.startsWith('release/')) return full();
     if (!/^[a-f0-9]{40}$/.test(context.baseSha) ||
         !/^[a-f0-9]{40}$/.test(context.headSha)) return full();
     execFileSync('git', ['fetch', '--no-tags', 'origin', context.baseSha], { stdio: 'ignore' });
