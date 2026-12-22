@@ -44,7 +44,7 @@ function projectView(state,project) {
   const waiting=criteria.some(criterion=>criterion.status==='waiting');
   const phase=project.status==='cancelled'?'cancelled':criteria.every(criterion=>criterion.status==='verified')?'completed':
     waiting?'waiting':steps.length?'executing':'designing';
-  return {...structuredClone(project),siteNotes:project.siteNotes??'',progress:{phase,reason:phase==='waiting'?'required_object_missing':null,criteria,steps}};
+  return {...structuredClone(project),siteNotes:project.siteNotes?.trim()?project.siteNotes:'',progress:{phase,reason:phase==='waiting'?'required_object_missing':null,criteria,steps}};
 }
 function validateProjectApply(input,criterionCount) {
   const keys=['operationId','worldId','catalogVersion','actions'];
@@ -158,7 +158,7 @@ export async function createWorldServer({dataPath, users, host = '127.0.0.1', po
           const legacyShape=exactKeys(input,['goal','criteria']),notesShape=exactKeys(input,['goal','criteria','siteNotes']);
           if ((!legacyShape&&!notesShape) || !projectText(input.goal,2000,true) || !Array.isArray(input.criteria) ||
               input.criteria.length < 1 || input.criteria.length > 32 || input.criteria.some(item=>!projectText(item,240)) ||
-              (notesShape&&(typeof input.siteNotes!=='string'||[...input.siteNotes].length>1000||
+              (notesShape&&(typeof input.siteNotes!=='string'||[...input.siteNotes].length>1000||/[\u0000-\u0009\u000b-\u001f\u007f-\u009f]/.test(input.siteNotes)||
                 (input.siteNotes.trim().length>0&&!projectText(input.siteNotes,1000,true)))))
             throw new WorldError('schema_mismatch','Project goal, criteria, or site notes are invalid.');
           if (state.projects.length >= 1000) throw new WorldError('project_capacity','Project capacity reached.',409);

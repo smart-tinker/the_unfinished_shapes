@@ -111,6 +111,13 @@ test('project creation rejects too many criteria and site notes before sending',
  await h.element('personal-project-form').listeners.submit({preventDefault(){}});
  assert.deepEqual(calls,[['/projects','GET']]);
  assert.match(h.element('personal-project-message').textContent,/1,000 characters/);
+ h.context.projectResponse={id:'33333333-3333-4333-8333-333333333333',ownerId:'alice',worldId:'world-a',goal:'A safe goal',criteria:['criterion'],siteNotes:'\t',status:'active',revision:0,operations:[]};
+ assert.equal(h.run("validPersonalProject(projectResponse,'alice','world-a')"),false);
+ h.context.projectResponse.siteNotes='one\ntwo';
+ assert.equal(h.run("validPersonalProject(projectResponse,'alice','world-a')"),true);
+ h.element('personal-project-site-notes-input').value=' \t ';
+ await h.element('personal-project-form').listeners.submit({preventDefault(){}});
+ assert.deepEqual(calls,[['/projects','GET']]);
 });
 
 test('project cancellation uses only the cancel endpoint and does not remove a world build',async()=>{

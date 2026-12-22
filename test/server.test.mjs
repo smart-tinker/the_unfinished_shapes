@@ -123,7 +123,7 @@ test('optional private site notes validate, survive restart, and leave legacy v3
  let disk=await readFile(f.dataPath,'utf8'),saved=JSON.parse(disk);
  assert.equal(saved.version,3);
  assert.equal(Object.hasOwn(saved.projects.find(item=>item.id===legacy.id),'siteNotes'),false);
- const blankResponse=await post('/projects',{goal:'Blank notes',criteria:['No notes'],siteNotes:' \\n '});
+ const blankResponse=await post('/projects',{goal:'Blank notes',criteria:['No notes'],siteNotes:' \n '});
  assert.equal(blankResponse.status,200);
  const blank=await blankResponse.json();assert.equal(blank.siteNotes,'');
  saved=JSON.parse(await readFile(f.dataPath,'utf8'));
@@ -152,7 +152,7 @@ test('optional private site notes validate, survive restart, and leave legacy v3
  const maxText='🙂'.repeat(1000),maxResponse=await post('/projects',{goal:'Unicode boundary',criteria:['One criterion'],siteNotes:maxText});
  assert.equal(maxResponse.status,200);
  assert.equal([...(await maxResponse.json()).siteNotes].length,1000);
- for(const siteNotes of [3,'🙂'.repeat(1001),'bad\u0001']){
+ for(const siteNotes of [3,'🙂'.repeat(1001),'bad\u0001','\t',' \t ']){
   const rejected=await post('/projects',{goal:'Invalid site notes',criteria:['One criterion'],siteNotes});
   assert.equal(rejected.status,400);assert.equal((await rejected.json()).error,'schema_mismatch');
  }
@@ -165,6 +165,11 @@ test('optional private site notes validate, survive restart, and leave legacy v3
  assert.equal(restored.projects.find(project=>project.id===created.id).siteNotes,noteText);
  assert.deepEqual(await (await read('/projects','test-only-bob-token')).json(),{projects:[]});
  assert.equal((await read('/projects/'+created.id,'test-only-bob-token')).status,404);
+ const invalidSaved=JSON.parse(await readFile(f.dataPath,'utf8'));
+ invalidSaved.projects.find(project=>project.id===created.id).siteNotes=' \t ';
+ await app.shutdown();
+ await writeFile(f.dataPath,JSON.stringify(invalidSaved));
+ await assert.rejects(createWorldServer({dataPath:f.dataPath,users,port:0}),/Invalid saved project/);
 });
 
 test('private projects apply atomically, replay one receipt after restart, and remain owner-only',async t=>{
