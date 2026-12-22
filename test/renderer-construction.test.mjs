@@ -6,6 +6,22 @@ import {mkdtemp,rm} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import path from 'node:path';
 import {createWorldServer} from '../src/server.mjs';
+import {createGameToolSession} from '../src/game-tools.mjs';
+
+function prepareProjectRenderer(h,{storage,request,bridge,worldId,ownerId,includeProjects=true}={}) {
+ h.context.localStorage=storage||{getItem:()=>null,setItem(){},removeItem(){}};
+ h.context.settings={threadId:'thread-1'};h.context.connected=true;h.context.busy=false;
+ h.context.settingsGeneration=0;h.context.worldConnectionGeneration=0;h.context.worldState={worldId,catalogVersion:1,me:{id:ownerId}};
+ h.context.crypto={randomUUID:()=> '33333333-3333-4333-8333-333333333333'};
+ h.context.scene={add(){},remove(){}};h.context.previewLampLights=new Map();
+ h.context.objectMesh=object=>({object,userData:{},traverse(callback){callback({material:{clone(){return {color:{set(){}},transparent:false,opacity:1,depthWrite:true};}}});}});
+ h.context.disposeGroup=()=>{};h.context.updateWorldLighting=()=>{};
+ h.context.addMessage=text=>{const card=h.context.document.createElement('article');card.textContent=text;h.element('chat').append(card);return card;};
+ if(request)h.context.request=request;if(bridge)h.context.bridge=bridge;
+ if(includeProjects)h.load('const personalProjectIdPattern=','const positionKeyCoordinate');
+ h.load('function clearAgentBuildPreview(','function buildDesign()');
+ return h;
+}
 
 test('construction palette exposes stairs, ramps, direction and preview/apply controls',()=>{
  const html=readFileSync(new URL('../src/index.html',import.meta.url),'utf8');
@@ -29,6 +45,7 @@ test('every construction palette kind is unique for the packaged client controls
 });
 
 test('personal projects create, restore selection from a server list, and show only confirmed progress',async()=>{
+ assert.match(readFileSync(new URL('../src/index.html',import.meta.url),'utf8'),/id="personal-project-resume-apply"/);
  const h=rendererHarness(),stored=new Map(),calls=[];
  const project={id:'11111111-1111-4111-8111-111111111111',worldId:'world-a',ownerId:'alice',goal:'Build a sheltered plaza.',criteria:['A player can enter.','A light is installed.'],status:'active',revision:2,
   operations:[{id:'op-1',fingerprint:'opaque',revision:2,objectIds:['shape-1','lamp-1']}]};
@@ -270,6 +287,135 @@ test('canceling an agent preview clears only local ghosts and never calls Apply'
  assert.equal(h.context.agentBuildPreview,null);
 });
 
+test('project-linked Apply records the full selected group and restores a lost response without another POST',async t=>{
+ const directory=await mkdtemp(path.join(tmpdir(),'shapes-project-apply-')),token='test-only-alice-token';
+ let app;t.after(async()=>{if(app?.listening)await app.shutdown();await rm(directory,{recursive:true,force:true});});
+ app=await createWorldServer({dataPath:path.join(directory,'world.json'),users:{[token]:{id:'alice',role:'builder'}},port:0});await app.start();
+ const url='http://127.0.0.1:'+app.address().port,headers={Authorization:'Bearer '+token,'Content-Type':'application/json'};
+ const api=async(path,method='GET',body)=>{const response=await fetch(url+path,{method,headers,body:method==='POST'?JSON.stringify(body):undefined});return {status:response.status,value:await response.json()};};
+ const state=(await api('/state')).value,created=await api('/projects','POST',{goal:'Build a sheltered plaza.',criteria:['A player can enter.','A complete group is installed.']});
+ assert.equal(created.status,200);const project=created.value;
+ const legacy={operationId:'11111111-1111-4111-8111-111111111111',worldId:state.worldId,catalogVersion:state.catalogVersion,actions:[{capabilityId:'block',action:'build',input:{position:{x:-8,y:1,z:0},size:{x:2,y:2,z:2},color:'#123456'}}]};
+ assert.equal((await api('/projects/'+project.id+'/apply','POST',legacy)).status,200);
+ const storageValues=new Map([['tus.personal-project-selection',JSON.stringify({ownerId:'alice',worldId:state.worldId,projectId:project.id})]]);
+ const storage={getItem:key=>storageValues.get(key)??null,setItem:(key,value)=>storageValues.set(key,value),removeItem:key=>storageValues.delete(key)};
+ let applyPosts=0,loseNextResponse=true;
+ const request=async(path,method='GET',body)=>{
+  const response=await fetch(url+path,{method,headers,body:method==='POST'?JSON.stringify(body):undefined}),value=await response.json();
+  assert.equal(response.ok,true);
+  if(method==='POST'&&path.endsWith('/apply')){applyPosts++;if(loseNextResponse){loseNextResponse=false;throw new Error('synthetic lost response');}}
+  return value;
+ };
+ const session=createGameToolSession({url,token}),decisions=[];
+ const h=prepareProjectRenderer(rendererHarness(),{storage,request,bridge:{decideBuildPreview:(...args)=>{decisions.push(args);return session.decide(...args);}},worldId:state.worldId,ownerId:'alice'});
+ await h.run("syncPersonalProjectContext({worldId:"+JSON.stringify(state.worldId)+",me:{id:'alice'}})");
+ const designs=[
+  {objectType:'block',position:{x:0,y:1,z:0},size:{x:2,y:2,z:2},color:'#654321'},
+  {objectType:'stairs',direction:'east',position:{x:6,y:1,z:0},size:{x:8,y:2,z:4},color:'#abcdef'},
+ ];
+ const tool=await session.execute({name:'world_preview',threadId:'thread-1',arguments:{objects:designs}});
+ assert.equal(tool.success,true);
+ const value=JSON.parse(tool.contentItems[0].text);h.context.previewValue=value;
+ assert.equal(h.run("showAgentBuildPreview(previewValue,'thread-1')"),true);
+ const card=h.element('chat').children.at(-1),target=card.children.find(node=>node.tagName==='SELECT');
+ assert.ok(target);assert.equal(target.value,'');
+ const apply=card.children.find(node=>node.tagName==='BUTTON'&&node.textContent==='Choose an Apply target');
+ assert.equal(apply.disabled,true);
+ target.value='criterion:1';target.listeners.change();
+ const applySelected=card.children.find(node=>node.tagName==='BUTTON'&&node.textContent==='Apply complete group to criterion');
+ assert.equal(applySelected.disabled,false);
+ await applySelected.listeners.click();
+ assert.deepEqual(decisions,[[value.previewId,'cancel','thread-1']],'project Apply clears the old world_apply approval instead of approving it');
+ assert.equal(applyPosts,1,'the initial project request is sent once');
+ const pendingKey='tus.personal-project-apply:'+encodeURIComponent('alice')+':'+encodeURIComponent(state.worldId);
+ const pending=JSON.parse(storageValues.get(pendingKey));
+ assert.equal(pending.criterionIndex,1);assert.equal(pending.body.actions.length,2);
+ assert.doesNotMatch(storageValues.get(pendingKey),/test-only-alice-token|sheltered plaza|A player can enter/);
+ const oldApply=await session.execute({name:'world_apply',threadId:'thread-1',arguments:{previewId:value.previewId}});
+ assert.equal(oldApply.success,false,'the old world_apply cannot duplicate a linked project group');
+ const persisted=(await api('/projects')).value.projects[0];
+ assert.equal(persisted.operations.length,2);
+ const linked=persisted.operations.find(operation=>operation.criterionIndex===1);
+ assert.equal(linked.objectIds.length,2);assert.deepEqual(persisted.progress.criteria.map(item=>item.status),['pending','verified']);
+ assert.equal(persisted.progress.steps.filter(step=>step.status==='verified').length,1);
+ const after=(await api('/state')).value;assert.equal(after.objects.length,3);
+ const restartCalls=[],restarted=prepareProjectRenderer(rendererHarness(),{storage,worldId:state.worldId,ownerId:'alice',request:async(path,method='GET',body)=>{restartCalls.push({path,method,body});const response=await fetch(url+path,{method,headers,body:method==='POST'?JSON.stringify(body):undefined});assert.equal(response.ok,true);return response.json();}});
+ await restarted.run("syncPersonalProjectContext({worldId:"+JSON.stringify(state.worldId)+",me:{id:'alice'}})");
+ assert.equal(applyPosts,1,'reload does not replay a write');
+ assert.equal(restartCalls.filter(call=>call.method==='POST').length,0,'restoration is read-only');
+ assert.equal(storageValues.has(pendingKey),false,'the saved server receipt clears the local unknown marker');
+ assert.match(restarted.element('personal-project-progress').textContent,/1 complete linked group; 1\/2 criteria verified; 1 legacy unlinked operation not counted; phase executing/);
+ assert.match(restarted.element('personal-project-message').textContent,/previously submitted project Apply is confirmed/i);
+ await app.shutdown();app=null;
+});
+
+test('resuming an unknown project Apply is an explicit click with the same operation id and body',async()=>{
+ const projectId='44444444-4444-4444-8444-444444444444',worldId='world-a',operationId='55555555-5555-4555-8555-555555555555';
+ const body={operationId,worldId,catalogVersion:1,criterionIndex:0,actions:[{capabilityId:'block',action:'build',input:{position:{x:0,y:1,z:0},size:{x:2,y:2,z:2},color:'#123456'}}]};
+ let project={id:projectId,worldId,ownerId:'alice',goal:'A private goal.',criteria:['A complete group exists.'],status:'active',revision:0,operations:[],progress:{phase:'designing',reason:null,criteria:[{index:0,status:'pending'}],steps:[]}};
+ const pending={projectId,operationId,criterionIndex:0,body},calls=[];
+ const storageValues=new Map([
+  ['tus.personal-project-selection',JSON.stringify({ownerId:'alice',worldId,projectId})],
+  ['tus.personal-project-apply:'+encodeURIComponent('alice')+':'+encodeURIComponent(worldId),JSON.stringify(pending)],
+ ]);
+ const storage={getItem:key=>storageValues.get(key)??null,setItem:(key,value)=>storageValues.set(key,value),removeItem:key=>storageValues.delete(key)};
+ const h=prepareProjectRenderer(rendererHarness(),{storage,worldId,ownerId:'alice',request:async(path,method='GET',value)=>{
+  calls.push({path,method,body:value});
+  if(method==='GET')return {projects:[project]};
+  assert.deepEqual(value,body);
+  project={...project,revision:1,operations:[{id:operationId,criterionIndex:0,objectIds:['shape-a']}],progress:{phase:'completed',reason:null,criteria:[{index:0,status:'verified'}],steps:[{stepId:operationId,criterionIndex:0,objectIds:['shape-a'],missingObjectIds:[],status:'verified',reason:null}]}};
+  return {projectId,operationId,revision:1,objectIds:['shape-a']};
+ }});
+ await h.run("syncPersonalProjectContext({worldId:'world-a',me:{id:'alice'}})");
+ assert.equal(calls.filter(call=>call.method==='POST').length,0,'startup only reads; it never retries unknown work');
+ const resume=h.element('personal-project-resume-apply');
+ assert.equal(resume.hidden,false);
+ await resume.listeners.click();
+ assert.equal(calls.filter(call=>call.method==='POST').length,1,'the user click sends the single same-id resume');
+ assert.equal(calls[1].path,'/projects/'+projectId+'/apply');
+ assert.equal(calls[1].body.operationId,operationId);
+ assert.deepEqual(JSON.parse(JSON.stringify(calls[1].body)),body);
+ assert.equal(storageValues.has('tus.personal-project-apply:'+encodeURIComponent('alice')+':'+encodeURIComponent(worldId)),false);
+});
+
+test('an operation in a different project cannot reconcile a pending Apply',async()=>{
+ const projectId='11111111-1111-4111-8111-111111111111',otherProjectId='22222222-2222-4222-8222-222222222222',worldId='world-a',operationId='33333333-3333-4333-8333-333333333333';
+ const body={operationId,worldId,catalogVersion:1,criterionIndex:0,actions:[{capabilityId:'block',action:'build',input:{position:{x:0,y:1,z:0},size:{x:2,y:2,z:2},color:'#123456'}}]};
+ const pending={projectId,operationId,criterionIndex:0,body};
+ const otherProject={id:otherProjectId,worldId,ownerId:'alice',goal:'Another project.',criteria:['A complete group exists.'],status:'active',revision:1,
+  operations:[{id:operationId,criterionIndex:0,objectIds:['shape-other']}]};
+ const key='tus.personal-project-apply:'+encodeURIComponent('alice')+':'+encodeURIComponent(worldId);
+ const values=new Map([
+  ['tus.personal-project-selection',JSON.stringify({ownerId:'alice',worldId,projectId})],
+  [key,JSON.stringify(pending)],
+ ]);
+ const storage={getItem:name=>values.get(name)??null,setItem:(name,value)=>values.set(name,value),removeItem:name=>values.delete(name)};
+ const h=prepareProjectRenderer(rendererHarness(),{storage,worldId,ownerId:'alice',request:async()=>({projects:[otherProject]})});
+ await h.run("syncPersonalProjectContext({worldId:'world-a',me:{id:'alice'}})");
+ assert.equal(values.has(key),true,'a matching operation under another project cannot clear pending recovery');
+ assert.doesNotMatch(h.element('personal-project-message').textContent,/previously submitted project Apply is confirmed/i);
+});
+
+
+test('a group preview without a selected project keeps the explicit legacy world_apply approval path',async()=>{
+ const decisions=[];
+ const h=rendererHarness();
+ h.context.settings={threadId:'thread-1'};h.context.connected=true;h.context.busy=false;
+ h.context.scene={add(){},remove(){}};h.context.previewLampLights=new Map();h.context.objectMesh=object=>({object,userData:{},traverse(callback){callback({material:{clone(){return {color:{set(){}}};}}});}});
+ h.context.disposeGroup=()=>{};h.context.updateWorldLighting=()=>{};h.context.startActivity=()=>{};h.context.updateChatControls=()=>{};
+ h.context.addMessage=text=>{const card=h.context.document.createElement('article');card.textContent=text;h.element('chat').append(card);return card;};
+ h.context.bridge={decideBuildPreview:async(...args)=>{decisions.push(args);}};
+ h.load('function clearAgentBuildPreview(','function buildDesign()');
+ h.context.previewValue={previewId:'preview-legacy',objects:[
+  {objectType:'block',position:{x:0,y:1,z:0},size:{x:2,y:2,z:2},color:'#123456'},
+  {objectType:'block',position:{x:4,y:1,z:0},size:{x:2,y:2,z:2},color:'#654321'},
+ ]};
+ assert.equal(h.run("showAgentBuildPreview(previewValue,'thread-1')"),true);
+ const card=h.element('chat').children.at(-1),apply=card.children.find(node=>node.tagName==='BUTTON'&&node.textContent==='Approve and Apply');
+ assert.ok(apply);assert.equal(card.children.some(node=>node.tagName==='SELECT'),false);
+ await apply.listeners.click();
+ assert.deepEqual(decisions,[['preview-legacy','apply','thread-1']]);
+});
 test('stairs and ramps render as four-step and continuous profiles in their saved direction',()=>{
  class Shape {
   constructor(){this.points=[];}
