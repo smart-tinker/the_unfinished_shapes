@@ -378,6 +378,25 @@ test('resuming an unknown project Apply is an explicit click with the same opera
  assert.equal(storageValues.has('tus.personal-project-apply:'+encodeURIComponent('alice')+':'+encodeURIComponent(worldId)),false);
 });
 
+test('an operation in a different project cannot reconcile a pending Apply',async()=>{
+ const projectId='11111111-1111-4111-8111-111111111111',otherProjectId='22222222-2222-4222-8222-222222222222',worldId='world-a',operationId='33333333-3333-4333-8333-333333333333';
+ const body={operationId,worldId,catalogVersion:1,criterionIndex:0,actions:[{capabilityId:'block',action:'build',input:{position:{x:0,y:1,z:0},size:{x:2,y:2,z:2},color:'#123456'}}]};
+ const pending={projectId,operationId,criterionIndex:0,body};
+ const otherProject={id:otherProjectId,worldId,ownerId:'alice',goal:'Another project.',criteria:['A complete group exists.'],status:'active',revision:1,
+  operations:[{id:operationId,criterionIndex:0,objectIds:['shape-other']}]};
+ const key='tus.personal-project-apply:'+encodeURIComponent('alice')+':'+encodeURIComponent(worldId);
+ const values=new Map([
+  ['tus.personal-project-selection',JSON.stringify({ownerId:'alice',worldId,projectId})],
+  [key,JSON.stringify(pending)],
+ ]);
+ const storage={getItem:name=>values.get(name)??null,setItem:(name,value)=>values.set(name,value),removeItem:name=>values.delete(name)};
+ const h=prepareProjectRenderer(rendererHarness(),{storage,worldId,ownerId:'alice',request:async()=>({projects:[otherProject]})});
+ await h.run("syncPersonalProjectContext({worldId:'world-a',me:{id:'alice'}})");
+ assert.equal(values.has(key),true,'a matching operation under another project cannot clear pending recovery');
+ assert.doesNotMatch(h.element('personal-project-message').textContent,/previously submitted project Apply is confirmed/i);
+});
+
+
 test('a group preview without a selected project keeps the explicit legacy world_apply approval path',async()=>{
  const decisions=[];
  const h=rendererHarness();

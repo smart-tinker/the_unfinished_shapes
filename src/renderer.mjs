@@ -1112,7 +1112,7 @@ function personalProjectApplyReceiptMatches(result,pending){
     Array.isArray(result.objectIds)&&result.objectIds.length===pending.body.actions.length&&result.objectIds.every(id=>typeof id==='string'&&id.length>0);
 }
 function personalProjectOperationMatches(project,pending){
-  return project?.operations?.some(operation=>operation.id===pending.operationId&&operation.criterionIndex===pending.criterionIndex&&operation.objectIds.length===pending.body.actions.length)===true;
+  return project?.id===pending.projectId&&project.operations?.some(operation=>operation.id===pending.operationId&&operation.criterionIndex===pending.criterionIndex&&operation.objectIds.length===pending.body.actions.length)===true;
 }
 let personalProjectReadSequence=0,personalProjectsLoading=false,personalProjectLoadAttempted=false,personalProjectMutation=null;
 let personalProjectMessage='Connect to a world to view saved projects.';
