@@ -165,6 +165,7 @@ export async function createWorldServer({dataPath, users, host = '127.0.0.1', po
             return {projectId:current.id,operationId:previous.id,revision:previous.revision,objectIds:[...previous.objectIds]};
           }
           if (current.status!=='active') throw new WorldError('project_cancelled','Cancelled projects cannot apply new actions.',409);
+          if (current.operations.length >= 1000) throw new WorldError('project_capacity','Project operation capacity reached.',409);
           if (current.revision >= Number.MAX_SAFE_INTEGER) throw new WorldError('revision_exhausted','Project revision limit reached.',409);
           if (actor.role==='viewer') throw new WorldError('forbidden','Viewers cannot build.',403);
           if (input.worldId!==state.worldId) throw new WorldError('wrong_world','Request targets a different world.',409);

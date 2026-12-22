@@ -191,6 +191,24 @@ test('private projects apply atomically, replay one receipt after restart, and r
  assert.equal(world.objects.length,3);assert.equal(world.revision,2);assert.equal(world.projects,undefined);
  assert.equal(JSON.stringify(world).includes('Build the same arch twice'),false);
 });
+test('project receipt capacity fails before a new world action is applied',async t=>{
+ const f=await fixture(t);await f.app.shutdown();
+ const saved=JSON.parse(await readFile(f.dataPath,'utf8')),uuid=(prefix,i)=>prefix+'-0000-4000-8000-'+i.toString(16).padStart(12,'0');
+ const project={id:'99999999-9999-4999-8999-999999999999',worldId:saved.worldId,ownerId:'alice',goal:'Full project',criteria:['one more action'],
+  status:'active',revision:0,operations:Array.from({length:1000},(_,i)=>({id:uuid('00000000',i),fingerprint:'a'.repeat(64),revision:0,objectIds:[uuid('10000000',i)]}))};
+ saved.projects=[project];await writeFile(f.dataPath,JSON.stringify(saved));
+ const app=await createWorldServer({dataPath:f.dataPath,users,port:0});await app.start();
+ t.after(async()=>{if(app.listening)await app.shutdown();});
+ const url='http://127.0.0.1:'+app.address().port,headers={Authorization:'Bearer '+token,'Content-Type':'application/json'};
+ const catalog=await (await fetch(url+'/catalog',{headers})).json();
+ const response=await fetch(url+'/projects/'+project.id+'/apply',{method:'POST',headers,body:JSON.stringify({
+  operationId:'ffffffff-ffff-4fff-bfff-ffffffffffff',worldId:catalog.worldId,catalogVersion:catalog.catalogVersion,
+  actions:[{capabilityId:'block',action:'build',input:{position:{x:0,y:0,z:0},size:{x:2,y:2,z:2},color:'#123456'}}],
+ })});
+ assert.equal(response.status,409);assert.equal((await response.json()).error,'project_capacity');
+ const after=JSON.parse(await readFile(f.dataPath,'utf8'));
+ assert.equal(after.revision,0);assert.deepEqual(after.objects,[]);assert.equal(after.projects[0].operations.length,1000);
+});
 test('same live catalog interface sees updates, while unsupported capabilities remain unimplemented',async t=>{
  const f=await fixture(t),read=()=>fetch(f.url+'/catalog',{headers:{Authorization:'Bearer '+token}}).then(r=>r.json()),
   post=(route,body)=>fetch(f.url+route,{method:'POST',headers:{Authorization:'Bearer '+token,'Content-Type':'application/json'},body:JSON.stringify(body)});
