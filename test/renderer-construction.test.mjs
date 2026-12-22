@@ -61,7 +61,7 @@ test('personal projects create, restore selection from a server list, and show o
  assert.equal(restarted.element('personal-project-goal-display').textContent,project.goal);
  assert.deepEqual(restarted.element('personal-project-criteria-display').children.map(item=>item.textContent),project.criteria);
  assert.match(restarted.element('personal-project-progress').textContent,/1 confirmed Apply operation; 2 shared objects created/);
- assert.match(restarted.element('personal-project-waiting').textContent,/not reported by the server/i);
+ assert.match(restarted.element('personal-project-waiting').textContent,/server has not reported a waiting reason/i);
  assert.match(restarted.element('personal-project-progress').textContent,/completion is not reported/i);
 });
 
