@@ -17,9 +17,9 @@ async function fixture(t, options={}) {
  return {app,url,dataPath,send};
 }
 
-async function sendAndDropResponse(url,body,auth=token){
+async function sendAndDropResponse(url,body,auth=token,route='/command'){
  await new Promise((resolve,reject)=>{
-  const req=httpRequest(new URL('/command',url),{method:'POST',headers:{Authorization:`Bearer ${auth}`,'Content-Type':'application/json'}},res=>{
+  const req=httpRequest(new URL(route,url),{method:'POST',headers:{Authorization:`Bearer ${auth}`,'Content-Type':'application/json'}},res=>{
    res.on('error',()=>{});res.destroy();resolve();
   });
   req.on('error',error=>{if(['ECONNRESET','EPIPE'].includes(error.code))resolve();else reject(error);});
@@ -32,7 +32,7 @@ test('new world identity is saved before listen and survives restart before a ga
  t.after(()=>rm(dir,{recursive:true,force:true}));
  const app=await createWorldServer({dataPath,users,port:0});t.after(async()=>{if(app.listening)await app.shutdown();});
  const savedBeforeListen=JSON.parse(await readFile(dataPath,'utf8'));
- assert.equal(savedBeforeListen.version,2);assert.equal(savedBeforeListen.catalogVersion,1);
+ assert.equal(savedBeforeListen.version,3);assert.equal(savedBeforeListen.catalogVersion,1);assert.deepEqual(savedBeforeListen.projects,[]);
  const worldId=savedBeforeListen.worldId;
  await app.start();
  const state=await (await fetch('http://127.0.0.1:'+app.address().port+'/state',{headers:{Authorization:'Bearer '+token}})).json();
@@ -52,7 +52,7 @@ test('legacy world migration is persisted before listen and preserves saved obje
  await writeFile(dataPath,JSON.stringify(legacy));
  const app=await createWorldServer({dataPath,users,port:0});t.after(async()=>{if(app.listening)await app.shutdown();});
  const migrated=JSON.parse(await readFile(dataPath,'utf8')),worldId=migrated.worldId;
- assert.equal(migrated.version,2);assert.equal(migrated.catalogVersion,1);assert.equal(migrated.revision,7);
+ assert.equal(migrated.version,3);assert.equal(migrated.catalogVersion,1);assert.equal(migrated.revision,7);assert.deepEqual(migrated.projects,[]);
  assert.deepEqual(migrated.objects,legacy.objects);assert.deepEqual(migrated.players,legacy.players);assert.deepEqual(migrated.lighting,legacy.lighting);
  await app.start();await app.shutdown();
  const restarted=await createWorldServer({dataPath,users,port:0});await restarted.start();
@@ -60,6 +60,19 @@ test('legacy world migration is persisted before listen and preserves saved obje
  const restored=await (await fetch('http://127.0.0.1:'+restarted.address().port+'/state',{headers:{Authorization:'Bearer '+token}})).json();
  assert.equal(restored.worldId,worldId);assert.equal(restored.revision,7);
  assert.deepEqual(restored.objects,legacy.objects);assert.deepEqual(restored.players,legacy.players);
+});
+test('version two migration is persisted before listen with identity and saved state intact',async t=>{
+ const f=await fixture(t);
+ const original=JSON.parse(await readFile(f.dataPath,'utf8'));await f.app.shutdown();
+ const v2={...original,version:2};delete v2.projects;await writeFile(f.dataPath,JSON.stringify(v2));
+ const migratedServer=await createWorldServer({dataPath:f.dataPath,users,port:0});
+ t.after(async()=>{if(migratedServer.listening)await migratedServer.shutdown();});
+ const saved=JSON.parse(await readFile(f.dataPath,'utf8'));
+ assert.equal(saved.version,3);assert.equal(saved.worldId,original.worldId);assert.equal(saved.revision,original.revision);
+ assert.deepEqual(saved.objects,original.objects);assert.deepEqual(saved.projects,[]);
+ await migratedServer.start();
+ const projects=await (await fetch('http://127.0.0.1:'+migratedServer.address().port+'/projects',{headers:{Authorization:'Bearer '+token}})).json();
+ assert.deepEqual(projects,{projects:[]});
 });
 test('independent server worlds keep distinct IDs at the same catalog version',async t=>{
  const first=await fixture(t),second=await fixture(t);
@@ -99,6 +112,103 @@ test('world catalog schema and preview are read-only; Apply rechecks identity, v
  const restored=await (await fetch('http://127.0.0.1:'+restarted.address().port+'/state',{headers:{Authorization:'Bearer '+token}})).json();
  assert.equal(restored.worldId,alice.worldId);assert.equal(restored.revision,1);assert.deepEqual(restored.objects,[applied.object]);
 });
+test('private projects apply atomically, replay one receipt after restart, and remain owner-only',async t=>{
+ let catalogSawPrivateData=false;
+ const catalogReader=snapshot=>{
+  catalogSawPrivateData ||= Object.hasOwn(snapshot,'projects');
+  return snapshot.catalog;
+ };
+ const f=await fixture(t,{catalogReader});
+ let url=f.url,app=f.app;
+ const post=(route,body,auth=token)=>fetch(url+route,{method:'POST',headers:{Authorization:'Bearer '+auth,'Content-Type':'application/json'},body:JSON.stringify(body)});
+ const read=(route,auth=token)=>fetch(url+route,{headers:{Authorization:'Bearer '+auth}});
+ const created=await post('/projects',{goal:'Build the same arch twice',criteria:['two supports and a span']});
+ assert.equal(created.status,200);
+ const project=await created.json(),catalog=await (await read('/catalog')).json();
+ assert.equal(project.ownerId,'alice');assert.equal(project.status,'active');assert.equal(project.worldId,catalog.worldId);
+ assert.equal(JSON.stringify(catalog).includes(project.id),false);
+ assert.deepEqual(await (await read('/projects','test-only-bob-token')).json(),{projects:[]});
+ assert.equal((await read('/projects/'+project.id,'test-only-bob-token')).status,404);
+ assert.equal(JSON.stringify(await (await read('/state')).json()).includes(project.id),false);
+ const action=(capabilityId,x)=>({capabilityId,action:'build',input:{position:{x,y:0,z:0},size:{x:2,y:2,z:2},color:'#123456'}});
+ const preview={worldId:catalog.worldId,catalogVersion:catalog.catalogVersion,capabilityId:'block',action:'build',input:action('block',0).input};
+ assert.equal((await post('/preview',preview)).status,200);
+ const beforePreview=JSON.parse(await readFile(f.dataPath,'utf8'));
+ assert.equal(beforePreview.objects.length,0);assert.equal(beforePreview.revision,0);
+ const operation={operationId:'11111111-1111-4111-8111-111111111111',worldId:catalog.worldId,catalogVersion:catalog.catalogVersion,
+  actions:[action('block',0),action('bridge',5)]};
+ for(const [payload,auth,code] of [
+  [{...operation,worldId:'00000000-0000-4000-8000-000000000000'},token,'wrong_world'],
+  [{...operation,catalogVersion:catalog.catalogVersion+1},token,'stale_version'],
+  [operation,'test-only-bob-token','not_found'],
+  [{...operation,extra:true},token,'schema_mismatch'],
+ ]) {
+  const denied=await post('/projects/'+project.id+'/apply',payload,auth);
+  assert.equal(denied.status,auth==='test-only-bob-token'?404:code==='schema_mismatch'?400:409);
+  assert.equal((await denied.json()).error,code);
+ }
+ await sendAndDropResponse(url,operation,token,'/projects/'+project.id+'/apply');
+ const afterLostReply=JSON.parse(await readFile(f.dataPath,'utf8'));
+ assert.equal(afterLostReply.revision,1);assert.equal(afterLostReply.objects.length,2);assert.equal(afterLostReply.projects[0].operations.length,1);
+ await app.replaceCatalog([...catalog.capabilities,{id:'test-lamp',actions:['build']}]);
+ await app.shutdown();
+ app=await createWorldServer({dataPath:f.dataPath,users,port:0,catalogReader});await app.start();
+ t.after(async()=>{if(app.listening)await app.shutdown();});
+ url='http://127.0.0.1:'+app.address().port;
+ const privateRead=await (await read('/projects/'+project.id)).json();
+ assert.equal(privateRead.operations[0].id,operation.operationId);assert.equal(privateRead.operations[0].objectIds.length,2);
+ assert.equal((await read('/projects/'+project.id,'test-only-bob-token')).status,404);
+ assert.equal(catalogSawPrivateData,false);
+ const replayed=await Promise.all(Array.from({length:3},()=>post('/projects/'+project.id+'/apply',operation)));
+ assert.ok(replayed.every(response=>response.status===200));
+ const receipts=await Promise.all(replayed.map(response=>response.json()));
+ assert.deepEqual(receipts[0],receipts[1]);assert.deepEqual(receipts[1],receipts[2]);
+ assert.equal(receipts[0].revision,1);assert.equal(receipts[0].objectIds.length,2);
+ const changed={...operation,actions:[action('block',1),operation.actions[1]]};
+ const conflict=await post('/projects/'+project.id+'/apply',changed);
+ assert.equal(conflict.status,409);assert.equal((await conflict.json()).error,'conflict');
+ const canceled=await post('/projects/'+project.id+'/cancel',{});
+ assert.equal((await canceled.json()).status,'cancelled');
+ const afterCancelReplay=await (await post('/projects/'+project.id+'/apply',operation)).json();
+ assert.deepEqual(afterCancelReplay,receipts[0]);
+ const newAfterCancel=await post('/projects/'+project.id+'/apply',{...operation,operationId:'22222222-2222-4222-8222-222222222222'});
+ assert.equal(newAfterCancel.status,409);assert.equal((await newAfterCancel.json()).error,'project_cancelled');
+ const sameText=await (await post('/projects',{goal:'Build the same arch twice',criteria:['two supports and a span']})).json();
+ const nextCatalog=await (await read('/catalog')).json();
+ const separateRequest={operationId:'33333333-3333-4333-8333-333333333333',worldId:nextCatalog.worldId,catalogVersion:nextCatalog.catalogVersion,
+  actions:[action('block',10)]};
+ const concurrent=await Promise.all(Array.from({length:3},()=>post('/projects/'+sameText.id+'/apply',separateRequest)));
+ assert.ok(concurrent.every(response=>response.status===200));
+ const separateResults=await Promise.all(concurrent.map(response=>response.json())),separate=separateResults[0];
+ assert.deepEqual(separateResults[1],separate);assert.deepEqual(separateResults[2],separate);
+ assert.equal(separate.objectIds.length,1);assert.equal(separate.revision,2);assert.notEqual(separate.objectIds[0],receipts[0].objectIds[0]);
+ const cancelledBeforeApply=await (await post('/projects',{goal:'Cancelled before Apply',criteria:['no object']})).json();
+ await post('/projects/'+cancelledBeforeApply.id+'/cancel',{});
+ const refused=await post('/projects/'+cancelledBeforeApply.id+'/apply',{operationId:'44444444-4444-4444-8444-444444444444',
+  worldId:nextCatalog.worldId,catalogVersion:nextCatalog.catalogVersion,actions:[action('block',20)]});
+ assert.equal(refused.status,409);assert.equal((await refused.json()).error,'project_cancelled');
+ const world=await (await read('/state','test-only-bob-token')).json();
+ assert.equal(world.objects.length,3);assert.equal(world.revision,2);assert.equal(world.projects,undefined);
+ assert.equal(JSON.stringify(world).includes('Build the same arch twice'),false);
+});
+test('project receipt capacity fails before a new world action is applied',async t=>{
+ const f=await fixture(t);await f.app.shutdown();
+ const saved=JSON.parse(await readFile(f.dataPath,'utf8')),uuid=(prefix,i)=>prefix+'-0000-4000-8000-'+i.toString(16).padStart(12,'0');
+ const project={id:'99999999-9999-4999-8999-999999999999',worldId:saved.worldId,ownerId:'alice',goal:'Full project',criteria:['one more action'],
+  status:'active',revision:0,operations:Array.from({length:1000},(_,i)=>({id:uuid('00000000',i),fingerprint:'a'.repeat(64),revision:0,objectIds:[uuid('10000000',i)]}))};
+ saved.projects=[project];await writeFile(f.dataPath,JSON.stringify(saved));
+ const app=await createWorldServer({dataPath:f.dataPath,users,port:0});await app.start();
+ t.after(async()=>{if(app.listening)await app.shutdown();});
+ const url='http://127.0.0.1:'+app.address().port,headers={Authorization:'Bearer '+token,'Content-Type':'application/json'};
+ const catalog=await (await fetch(url+'/catalog',{headers})).json();
+ const response=await fetch(url+'/projects/'+project.id+'/apply',{method:'POST',headers,body:JSON.stringify({
+  operationId:'ffffffff-ffff-4fff-bfff-ffffffffffff',worldId:catalog.worldId,catalogVersion:catalog.catalogVersion,
+  actions:[{capabilityId:'block',action:'build',input:{position:{x:0,y:0,z:0},size:{x:2,y:2,z:2},color:'#123456'}}],
+ })});
+ assert.equal(response.status,409);assert.equal((await response.json()).error,'project_capacity');
+ const after=JSON.parse(await readFile(f.dataPath,'utf8'));
+ assert.equal(after.revision,0);assert.deepEqual(after.objects,[]);assert.equal(after.projects[0].operations.length,1000);
+});
 test('same live catalog interface sees updates, while unsupported capabilities remain unimplemented',async t=>{
  const f=await fixture(t),read=()=>fetch(f.url+'/catalog',{headers:{Authorization:'Bearer '+token}}).then(r=>r.json()),
   post=(route,body)=>fetch(f.url+route,{method:'POST',headers:{Authorization:'Bearer '+token,'Content-Type':'application/json'},body:JSON.stringify(body)});
@@ -130,10 +240,18 @@ test('unavailable catalog fails closed without exposing provider details or chan
  await app.start();t.after(async()=>{if(app.listening)await app.shutdown();});
  const url='http://127.0.0.1:'+app.address().port,headers={Authorization:'Bearer '+token,'Content-Type':'application/json'},
   binding={worldId:'00000000-0000-4000-8000-000000000000',catalogVersion:1,capabilityId:'block',action:'build',input:{position:{x:0,y:0,z:0},size:{x:2,y:2,z:2},color:'#123456'}};
- const responses=[await fetch(url+'/catalog',{headers:{Authorization:'Bearer '+token}}),...await Promise.all(['/schema','/preview','/action'].map(route=>fetch(url+route,{method:'POST',headers,body:JSON.stringify(route==='/schema'?{worldId:binding.worldId,catalogVersion:binding.catalogVersion,capabilityId:binding.capabilityId,action:binding.action}:binding)})))];
+ const created=await fetch(url+'/projects',{method:'POST',headers,body:JSON.stringify({goal:'private goal',criteria:['first step']})});
+ const project=await created.json();
+ const projectApply={operationId:'55555555-5555-4555-8555-555555555555',worldId:project.worldId,catalogVersion:1,
+  actions:[{capabilityId:'block',action:'build',input:binding.input}]};
+ const responses=[await fetch(url+'/catalog',{headers:{Authorization:'Bearer '+token}}),...await Promise.all(['/schema','/preview','/action','/projects/'+project.id+'/apply'].map(route=>{
+  const body=route==='/schema'?{worldId:binding.worldId,catalogVersion:binding.catalogVersion,capabilityId:binding.capabilityId,action:binding.action}:route.startsWith('/projects/')?projectApply:binding;
+  return fetch(url+route,{method:'POST',headers,body:JSON.stringify(body)});
+ }))];
  for(const response of responses){assert.equal(response.status,503);const result=await response.json();assert.equal(result.error,'catalog_unavailable');assert.equal(result.message,'World catalog is unavailable.');assert.equal(result.message.includes('private'),false);}
  const state=await (await fetch(url+'/state',{headers:{Authorization:'Bearer '+token}})).json();
- assert.equal(state.revision,0);assert.deepEqual(state.objects,[]);assert.equal(JSON.parse(await readFile(dataPath,'utf8')).revision,0);
+ assert.equal(state.revision,0);assert.deepEqual(state.objects,[]);const saved=JSON.parse(await readFile(dataPath,'utf8'));
+ assert.equal(saved.revision,0);assert.equal(saved.projects[0].operations.length,0);
 });
 
 test('auth, persisted builds, and concurrent updates',async t=>{

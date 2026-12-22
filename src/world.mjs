@@ -47,16 +47,39 @@ function validateLighting(value) {
   if (!exactKeys(value,['version','ambientIntensity','sunIntensity']) || !Number.isSafeInteger(value.version) || value.version < 0 ||
       !inRange(value.ambientIntensity,0,4) || !inRange(value.sunIntensity,0,5)) fail('invalid_state','Invalid saved world lighting.',500);
 }
-export function emptyWorld() { return { version: 2, worldId: randomUUID(), catalogVersion: 1, catalog: defaultCatalog(), revision: 0, lighting:defaultLighting(), objects: [], players: [] }; }
+export function emptyWorld() { return { version: 3, worldId: randomUUID(), catalogVersion: 1, catalog: defaultCatalog(), revision: 0, lighting:defaultLighting(), objects: [], players: [], projects: [] }; }
 export function migrateWorld(state) {
-  if (state?.version === 1) return validateWorld({...state,version:2,worldId:randomUUID(),catalogVersion:1,catalog:defaultCatalog()});
+  if (state?.version === 1) return migrateWorld(validateWorld({...state,version:2,worldId:randomUUID(),catalogVersion:1,catalog:defaultCatalog()}));
+  if (state?.version === 2) return validateWorld({...validateWorld(state),version:3,projects:[]});
   return validateWorld(state);
 }
 function validLandmarkLabel(value, max, multiline = false) {
   return typeof value === 'string' && value.trim().length > 0 && [...value].length <= max && !/[\u0000-\u0008\u000b-\u001f\u007f]/.test(value) && (multiline || !/[\r\n]/.test(value));
 }
+function validateProject(project, worldId, worldRevision) {
+  const uuid = worldIdPattern;
+  if (!exactKeys(project,['id','worldId','ownerId','goal','criteria','status','revision','operations']) ||
+      typeof project.id !== 'string' || !uuid.test(project.id) || project.worldId !== worldId ||
+      typeof project.ownerId !== 'string' || !/^[a-zA-Z0-9_-]{1,64}$/.test(project.ownerId) ||
+      !validLandmarkLabel(project.goal,2000,true) || !Array.isArray(project.criteria) || project.criteria.length < 1 || project.criteria.length > 32 ||
+      project.criteria.some(item => !validLandmarkLabel(item,240)) || !['active','cancelled'].includes(project.status) ||
+      !Number.isSafeInteger(project.revision) || project.revision < 0 || !Array.isArray(project.operations) || project.operations.length > 1000)
+    fail('invalid_state','Invalid saved project.',500);
+  const operationIds = new Set();
+  for (const operation of project.operations) {
+    if (!exactKeys(operation,['id','fingerprint','revision','objectIds']) || typeof operation.id !== 'string' || !uuid.test(operation.id) ||
+        operationIds.has(operation.id) || typeof operation.fingerprint !== 'string' || !/^[a-f0-9]{64}$/.test(operation.fingerprint) ||
+        !Number.isSafeInteger(operation.revision) || operation.revision < 0 || operation.revision > worldRevision ||
+        !Array.isArray(operation.objectIds) || operation.objectIds.length < 1 || operation.objectIds.length > 32 ||
+        operation.objectIds.some(id => typeof id !== 'string' || !uuid.test(id)) || new Set(operation.objectIds).size !== operation.objectIds.length)
+      fail('invalid_state','Invalid saved project operation.',500);
+    operationIds.add(operation.id);
+  }
+}
 export function validateWorld(state) {
-  if (!state || ![1,2].includes(state.version) || (state.version === 2 && (typeof state.worldId !== 'string' || !worldIdPattern.test(state.worldId) || !Number.isSafeInteger(state.catalogVersion) || state.catalogVersion < 1 || !validCatalog(state.catalog))) || !Number.isSafeInteger(state.revision) || state.revision < 0 || !Array.isArray(state.objects) || state.objects.length > 5000 || !Array.isArray(state.players) || state.players.length > 1000) fail('invalid_state', 'Invalid saved world. Refusing to overwrite it.', 500);
+  if (!state || ![1,2,3].includes(state.version) || (state.version >= 2 && (typeof state.worldId !== 'string' || !worldIdPattern.test(state.worldId) || !Number.isSafeInteger(state.catalogVersion) || state.catalogVersion < 1 || !validCatalog(state.catalog))) ||
+      (state.version === 3 && (!Array.isArray(state.projects) || state.projects.length > 1000)) ||
+      !Number.isSafeInteger(state.revision) || state.revision < 0 || !Array.isArray(state.objects) || state.objects.length > 5000 || !Array.isArray(state.players) || state.players.length > 1000) fail('invalid_state', 'Invalid saved world. Refusing to overwrite it.', 500);
   state = structuredClone(state);
   if (!Object.hasOwn(state,'lighting')) state.lighting = defaultLighting();
   else validateLighting(state.lighting);
@@ -110,6 +133,14 @@ export function validateWorld(state) {
     players.add(p.id); vector(p.position);
     if (!Object.hasOwn(p, 'velocityY')) { p.position.y = 0; p.velocityY = 0; }
     else if (typeof p.velocityY !== 'number' || !Number.isFinite(p.velocityY) || Math.abs(p.velocityY) > 20) fail('invalid_state', 'Invalid saved player movement.', 500);
+  }
+  if (state.version === 3) {
+    const projectIds = new Set();
+    for (const project of state.projects) {
+      validateProject(project,state.worldId,state.revision);
+      if (projectIds.has(project.id)) fail('invalid_state','Duplicate saved project.',500);
+      projectIds.add(project.id);
+    }
   }
   return state;
 }
@@ -178,6 +209,20 @@ export function previewWorldAction(state, actor, payload, catalog = state.catalo
 }
 export function applyWorldAction(state, actor, payload, catalog = state.catalog) {
   return applyCommand(state,actor,boundAction(state,payload,catalog));
+}
+export function applyWorldActions(state, actor, payload, catalog = state.catalog) {
+  if (!exactKeys(payload,['worldId','catalogVersion','actions']) || typeof payload.worldId !== 'string' ||
+      !Number.isSafeInteger(payload.catalogVersion) || payload.catalogVersion < 1 || !Array.isArray(payload.actions) ||
+      payload.actions.length < 1 || payload.actions.length > 32) actionError('Project Apply needs a world binding and 1–32 build actions.');
+  if (payload.worldId !== state.worldId) fail('wrong_world','Request targets a different world.',409);
+  if (payload.catalogVersion !== state.catalogVersion) fail('stale_version','The world catalog changed. Read it again before applying.',409);
+  const commands = payload.actions.map(action => {
+    if (!exactKeys(action,['capabilityId','action','input'])) actionError('Project Apply action does not match its schema.');
+    return boundAction(state,{worldId:payload.worldId,catalogVersion:payload.catalogVersion,...action},catalog);
+  });
+  if (commands.length === 1) return applyCommand(state,actor,commands[0]);
+  return applyCommand(state,actor,{type:'build_group',objects:commands.map(({objectType,position,size,color,direction,text,name}) =>
+    ({objectType,position,size,color,...(direction === undefined ? {} : {direction}),...(text === undefined ? {} : {text}),...(name === undefined ? {} : {name})}))});
 }
 function buildObject(actor, command, defaultsAllowed = true) {
   if (!mechanics.includes(command.objectType)) fail('new_mechanic_required','This mechanic is not implemented. Develop it in the repository and pass CI before deployment.',409);
