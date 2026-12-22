@@ -27,10 +27,32 @@ function ownedProject(state,actor,id) {
   if (!project || project.ownerId!==actor.id) throw new WorldError('not_found','Project not found.',404);
   return project;
 }
-function validateProjectApply(input) {
-  if (!exactKeys(input,['operationId','worldId','catalogVersion','actions']) || typeof input.operationId !== 'string' ||
+function projectView(state,project) {
+  const objects=new Set(state.objects.map(object=>object.id));
+  const steps=project.operations.filter(operation=>Object.hasOwn(operation,'criterionIndex')).map(operation=>{
+    const missingObjectIds=operation.objectIds.filter(id=>!objects.has(id));
+    return {stepId:operation.id,criterionIndex:operation.criterionIndex,objectIds:[...operation.objectIds],missingObjectIds,
+      status:missingObjectIds.length?'waiting':'verified',reason:missingObjectIds.length?'required_object_missing':null};
+  });
+  const criteria=project.criteria.map((_,index)=>{
+    const linked=steps.filter(step=>step.criterionIndex===index),verified=linked.some(step=>step.status==='verified');
+    return {index,status:verified?'verified':linked.length?'waiting':'pending',stepIds:linked.map(step=>step.stepId),
+      objectIds:[...new Set(linked.flatMap(step=>step.objectIds))],
+      missingObjectIds:[...new Set(linked.flatMap(step=>step.missingObjectIds))],
+      reason:!verified&&linked.length?'required_object_missing':null};
+  });
+  const waiting=criteria.some(criterion=>criterion.status==='waiting');
+  const phase=project.status==='cancelled'?'cancelled':criteria.every(criterion=>criterion.status==='verified')?'completed':
+    waiting?'waiting':steps.length?'executing':'designing';
+  return {...structuredClone(project),progress:{phase,reason:phase==='waiting'?'required_object_missing':null,criteria,steps}};
+}
+function validateProjectApply(input,criterionCount) {
+  const keys=['operationId','worldId','catalogVersion','actions'];
+  const hasCriterionIndex=input&&typeof input==='object'&&Object.hasOwn(input,'criterionIndex');
+  if ((!exactKeys(input,keys)&&!exactKeys(input,[...keys,'criterionIndex'])) || typeof input.operationId !== 'string' ||
       !projectIdPattern.test(input.operationId) || typeof input.worldId !== 'string' || !Number.isSafeInteger(input.catalogVersion) ||
-      input.catalogVersion < 1 || !Array.isArray(input.actions) || input.actions.length < 1 || input.actions.length > 32)
+      input.catalogVersion < 1 || !Array.isArray(input.actions) || input.actions.length < 1 || input.actions.length > 32 ||
+      (hasCriterionIndex&&(!Number.isSafeInteger(input.criterionIndex)||input.criterionIndex<0||input.criterionIndex>=criterionCount)))
     throw new WorldError('schema_mismatch','Project Apply request is invalid.');
 }
 
@@ -106,12 +128,12 @@ export async function createWorldServer({dataPath, users, host = '127.0.0.1', po
         return;
       }
       if (req.url === '/projects' && req.method === 'GET') {
-        json(res,200,{projects:state.projects.filter(project=>project.ownerId===actor.id).map(project=>structuredClone(project))});
+        json(res,200,{projects:state.projects.filter(project=>project.ownerId===actor.id).map(project=>projectView(state,project))});
         return;
       }
       const projectMatch=/^\/projects\/([0-9a-f-]{36})(?:\/(apply|cancel))?$/i.exec(req.url);
       if (projectMatch && req.method === 'GET' && !projectMatch[2]) {
-        json(res,200,structuredClone(ownedProject(state,actor,projectMatch[1])));
+        json(res,200,projectView(state,ownedProject(state,actor,projectMatch[1])));
         return;
       }
       if (req.url === '/catalog' && req.method === 'GET') {
@@ -142,22 +164,22 @@ export async function createWorldServer({dataPath, users, host = '127.0.0.1', po
           next.projects.push(project);
           await save(next);
           state=next;
-          return structuredClone(project);
+          return projectView(state,project);
         }
         if (projectMatch && projectMatch[2]==='cancel') {
           if (!exactKeys(input,[])) throw new WorldError('schema_mismatch','Cancel accepts an empty object.');
           const current=ownedProject(state,actor,projectMatch[1]);
-          if (current.status==='cancelled') return structuredClone(current);
+          if (current.status==='cancelled') return projectView(state,current);
           if (current.revision >= Number.MAX_SAFE_INTEGER) throw new WorldError('revision_exhausted','Project revision limit reached.',409);
           const next=structuredClone(state),project=ownedProject(next,actor,projectMatch[1]);
           project.status='cancelled';project.revision++;
           await save(next);
           state=next;
-          return structuredClone(project);
+          return projectView(state,project);
         }
         if (projectMatch && projectMatch[2]==='apply') {
           const current=ownedProject(state,actor,projectMatch[1]);
-          validateProjectApply(input);
+          validateProjectApply(input,current.criteria.length);
           const fingerprint=operationFingerprint(input);
           const previous=current.operations.find(operation=>operation.id===input.operationId);
           if (previous) {
@@ -175,7 +197,8 @@ export async function createWorldServer({dataPath, users, host = '127.0.0.1', po
           const created=update.result.object ? [update.result.object] : update.result.objects;
           const objectIds=created.map(object=>object.id);
           const next=update.state,project=ownedProject(next,actor,current.id);
-          project.operations.push({id:input.operationId,fingerprint,revision:update.result.revision,objectIds});
+          project.operations.push({id:input.operationId,fingerprint,revision:update.result.revision,objectIds,
+            ...(Object.hasOwn(input,'criterionIndex')?{criterionIndex:input.criterionIndex}:{})});
           project.revision++;
           await save(next,created.length===1?'build':'build_group');
           state=next;

@@ -67,11 +67,12 @@ function validateProject(project, worldId, worldRevision) {
     fail('invalid_state','Invalid saved project.',500);
   const operationIds = new Set();
   for (const operation of project.operations) {
-    if (!exactKeys(operation,['id','fingerprint','revision','objectIds']) || typeof operation.id !== 'string' || !uuid.test(operation.id) ||
+    if ((!exactKeys(operation,['id','fingerprint','revision','objectIds'])&&!exactKeys(operation,['id','fingerprint','revision','objectIds','criterionIndex'])) || typeof operation.id !== 'string' || !uuid.test(operation.id) ||
         operationIds.has(operation.id) || typeof operation.fingerprint !== 'string' || !/^[a-f0-9]{64}$/.test(operation.fingerprint) ||
         !Number.isSafeInteger(operation.revision) || operation.revision < 0 || operation.revision > worldRevision ||
         !Array.isArray(operation.objectIds) || operation.objectIds.length < 1 || operation.objectIds.length > 32 ||
-        operation.objectIds.some(id => typeof id !== 'string' || !uuid.test(id)) || new Set(operation.objectIds).size !== operation.objectIds.length)
+        operation.objectIds.some(id => typeof id !== 'string' || !uuid.test(id)) || new Set(operation.objectIds).size !== operation.objectIds.length ||
+        (Object.hasOwn(operation,'criterionIndex')&&(!Number.isSafeInteger(operation.criterionIndex)||operation.criterionIndex<0||operation.criterionIndex>=project.criteria.length)))
       fail('invalid_state','Invalid saved project operation.',500);
     operationIds.add(operation.id);
   }
