@@ -226,7 +226,7 @@ test('a world switch clears a manual project preview before it can be applied',a
  const project={id:'11111111-1111-4111-8111-111111111111',worldId:'world-a',ownerId:'alice',goal:'Build a plaza.',criteria:['A light is installed.'],status:'active',revision:1,operations:[]};
  const requests=[],values=new Map([['tus.personal-project-selection',JSON.stringify({ownerId:'alice',worldId:'world-a',projectId:project.id})]]),storage={getItem:key=>values.get(key)??null,setItem:(key,value)=>values.set(key,value),removeItem:key=>values.delete(key)};
  const h=prepareProjectRenderer(rendererHarness(),{storage,ownerId:'alice',worldId:'world-a',request:async(path,method='GET',body)=>{
-  requests.push({path,method,body});return path==='/projects'?{projects:h.context.personalProjectWorldId==='world-a'?[project]:[]}:{};
+  requests.push({path,method,body});return path==='/projects'?{projects:requests.filter(item=>item.path==='/projects').length===1?[project]:[]}:{};
  }});
  h.context.document.querySelectorAll=()=>[];h.context.buildPreview=null;h.context.editing=false;h.context.selectedPreset='block';h.context.feedback=()=>{};
  h.context.command=async()=>{throw new Error('unlinked Apply must not occur in this test');};
@@ -234,10 +234,12 @@ test('a world switch clears a manual project preview before it can be applied',a
  h.load('function buildDesign()','function pointerRay(');
  h.load("for (const button of document.querySelectorAll('[data-kind]'))","$('remove').addEventListener('click'");
  await h.run("syncPersonalProjectContext({worldId:'world-a',me:{id:'alice'}})");
+ assert.equal(requests.filter(item=>item.path==='/projects').length,1,'the original world projects are read before Preview');
  await h.element('build-form').listeners.submit({preventDefault(){}});
  assert.deepEqual(h.element('build-project-criterion').children.map(option=>option.value),['','criterion:0']);
  h.context.worldConnectionGeneration=1;
  await h.run("syncPersonalProjectContext({worldId:'world-b',me:{id:'alice'}})");
+ assert.equal(requests.filter(item=>item.path==='/projects').length,2,'projects are read again after switching worlds');
  assert.equal(h.context.buildPreview,null,'the stale local preview is discarded on a world switch');
  assert.equal(h.element('build-project-target').hidden,true);
  await h.element('build-apply').listeners.click();
