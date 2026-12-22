@@ -22,6 +22,30 @@ function registerWorldRequest(source, fetchImpl) {
 const request=(path,method='GET',body)=>({
   serverUrl:'https://world.example/',token:'ipc-test-token',path,method,body,
 });
+test('catalog preview and Apply routes use only their fixed methods',async()=>{
+  const main=await readFile(new URL('../src/main.mjs',import.meta.url),'utf8'),calls=[];
+  const {requestHandler}=registerWorldRequest(worldRequestHandlerSource(main),async(url,init)=>{
+    calls.push({url,init});return {ok:true,status:200,json:async()=>({ok:true})};
+  });
+  const binding={worldId:'world-1',catalogVersion:1,capabilityId:'block',action:'build'};
+  const inputs=[
+    request('/catalog'),
+    request('/schema','POST',binding),
+    request('/preview','POST',{...binding,input:{}}),
+    request('/action','POST',{...binding,input:{}}),
+  ];
+  for(const input of inputs)assert.deepEqual(JSON.parse(JSON.stringify(await requestHandler(input))),{ok:true});
+  assert.deepEqual(calls.map(call=>[call.url,call.init.method]),[
+    ['https://world.example/catalog','GET'],['https://world.example/schema','POST'],
+    ['https://world.example/preview','POST'],['https://world.example/action','POST'],
+  ]);
+  assert.equal(calls[0].init.body,undefined);
+  for(let index=1;index<inputs.length;index++)assert.deepEqual(JSON.parse(calls[index].init.body),inputs[index].body);
+  for(const invalid of [request('/catalog','POST',{}),request('/schema'),request('/preview','GET'),request('/action','GET')])
+    await assert.rejects(requestHandler(invalid),/Unsupported world request/);
+  assert.equal(calls.length,4,'invalid route/method pairs never reach the server');
+});
+
 test('only an explicit client Remove HTTP 4xx becomes a structured refusal',async()=>{
   const main=await readFile(new URL('../src/main.mjs',import.meta.url),'utf8'),calls=[];
   const {requestHandler,timeouts}=registerWorldRequest(worldRequestHandlerSource(main),async(url,init)=>{

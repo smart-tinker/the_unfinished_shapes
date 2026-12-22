@@ -1,6 +1,6 @@
 import * as THREE from 'three';
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
-import { movePlayer, WALK_SPEED, WORLD_SIZE, PLAYER_BOUNDARY, SHAPE_DEFAULT_SIZES } from './movement.mjs';
+import { movePlayer, WALK_SPEED, WORLD_SIZE, PLAYER_BOUNDARY, SHAPE_DEFAULT_SIZES, SHAPE_TYPES, SHAPE_DIRECTIONS } from './movement.mjs';
 import { placementPosition, positionUpdateCommand } from './placement.mjs';
 
 const $ = id => document.getElementById(id);
@@ -466,12 +466,30 @@ function updateAgentBuildPreviewControls() {
   const current=agentBuildPreview,valid=connected&&settings.threadId===current.threadId&&!current.attempted;
   current.applyButton.disabled=!valid||busy;current.cancelButton.disabled=!valid||busy;
 }
+function catalogActionMatchesPreview(design,apply) {
+  const exact=(value,keys)=>value&&typeof value==='object'&&!Array.isArray(value)&&Object.keys(value).length===keys.length&&keys.every(key=>Object.hasOwn(value,key));
+  const vectorMatches=(a,b,size=false)=>exact(a,['x','y','z'])&&exact(b,['x','y','z'])&&['x','y','z'].every(axis=>Number.isFinite(a[axis])&&a[axis]===b[axis]&&(size?a[axis]>=.25&&a[axis]<=50:Math.abs(a[axis])<=1000));
+  const type=design?.objectType;
+  if(!['block','bridge','port','stairs','ramp','sign','beacon','door','gate','button','lamp'].includes(type))return false;
+  const shape=SHAPE_TYPES.includes(type);
+  const fields=['position','size','color',...(shape?['direction']:[]),...(type==='sign'?['text']:[]),...(type==='beacon'?['name']:[])];
+  const previewKeys=['objectType',...fields];
+  const worldId=/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+  return exact(design,previewKeys)&&exact(apply,['worldId','catalogVersion','capabilityId','action','input'])&&
+    worldId.test(apply.worldId)&&Number.isSafeInteger(apply.catalogVersion)&&apply.catalogVersion>0&&apply.capabilityId===type&&apply.action==='build'&&
+    exact(apply.input,fields)&&vectorMatches(design.position,apply.input.position)&&vectorMatches(design.size,apply.input.size,true)&&
+    typeof design.color==='string'&&/^#[a-f0-9]{6}$/i.test(design.color)&&apply.input.color===design.color&&
+    (!shape||(SHAPE_DIRECTIONS.includes(design.direction)&&apply.input.direction===design.direction))&&
+    (type!=='sign'||(typeof design.text==='string'&&[...design.text].length<=240&&apply.input.text===design.text))&&
+    (type!=='beacon'||(typeof design.name==='string'&&[...design.name].length<=48&&apply.input.name===design.name));
+}
 function showAgentBuildPreview(value, threadId = settings.threadId) {
-  if(!value||typeof value.previewId!=='string'||!Array.isArray(value.objects)||value.objects.length<1||value.objects.length>32||typeof threadId!=='string'||!scene) { addMessage('The agent preview could not be displayed, so it cannot be approved.','error');return; }
+  const applyPayload=value?.applyPayload,objects=value?.objects;
+  if(!value||typeof value.previewId!=='string'||!Array.isArray(objects)||objects.length<1||objects.length>32||(applyPayload&&(objects.length!==1||!catalogActionMatchesPreview(objects[0],applyPayload)))||typeof threadId!=='string'||!scene) { addMessage('The agent preview could not be displayed, so it cannot be approved.','error');return false; }
   clearAgentBuildPreview('Replaced by a newer proposal. No shared-world changes were made.');
   const meshes=[],lampIds=[];
   try {
-    for(const [index,design] of value.objects.entries()){
+    for(const [index,design] of objects.entries()){
       if(!design||!['block','bridge','port','stairs','ramp','sign','beacon','door','gate','button','lamp'].includes(design.objectType)||!design.position||!design.size)throw new Error('Invalid preview object.');
       const object={id:'agent-preview:'+value.previewId+':'+index,type:design.objectType,direction:design.direction,position:design.position,size:design.size,color:design.color,text:design.text,name:design.name,...(design.objectType==='lamp'?{on:true,intensity:2,range:8}:{})};
       const mesh=objectMesh(object);
@@ -479,28 +497,46 @@ function showAgentBuildPreview(value, threadId = settings.threadId) {
       meshes.push(mesh);scene.add(mesh);
       if(object.type==='lamp'){if(!registerPreviewLampLight(object.id,object,mesh))throw new Error('Lamp preview light is unavailable.');lampIds.push(object.id);}
     }
-  } catch(error){clearPreviewLampLights(lampIds);for(const mesh of meshes){scene.remove(mesh);disposeGroup(mesh);}addMessage('The agent preview could not be displayed: '+error.message,'error');return;}
-  const card=addMessage('The agent proposes '+value.objects.length+' shapes. Does the complete set look right?','system');
+  } catch(error){clearPreviewLampLights(lampIds);for(const mesh of meshes){scene.remove(mesh);disposeGroup(mesh);}addMessage('The agent preview could not be displayed: '+error.message,'error');return false;}
+  const card=addMessage('The agent proposes '+objects.length+' shapes. Does the complete set look right?','system');
   const status=document.createElement('p');status.textContent='Amber shapes are local previews only; nothing has changed on the server.';
   const applyButton=document.createElement('button');applyButton.type='button';applyButton.textContent='Approve and Apply';
   const cancelButton=document.createElement('button');cancelButton.type='button';cancelButton.textContent='Cancel';
   card.append(status);card.append(applyButton);card.append(cancelButton);
-  const preview={previewId:value.previewId,threadId,meshes,lampIds,card,status,applyButton,cancelButton,attempted:false};agentBuildPreview=preview;
+  const preview={previewId:value.previewId,threadId,meshes,lampIds,card,status,applyButton,cancelButton,applyPayload,attempted:false};agentBuildPreview=preview;
   updateWorldLighting();
   cancelButton.addEventListener('click',async()=>{
     if(agentBuildPreview!==preview||preview.attempted)return;
     cancelButton.disabled=true;applyButton.disabled=true;
+    if(preview.applyPayload){clearAgentBuildPreview('Canceled. No shared-world changes were made.');return;}
     try { await bridge.decideBuildPreview(preview.previewId,'cancel',preview.threadId);clearAgentBuildPreview('Canceled. No shared-world changes were made.'); }
     catch(error){status.textContent='Could not confirm cancellation: '+error.message;}
   });
   applyButton.addEventListener('click',async()=>{
     if(agentBuildPreview!==preview||preview.attempted||busy||!connected||settings.threadId!==preview.threadId)return;
-    preview.attempted=true;updateAgentBuildPreviewControls();ordinaryTurn=true;busy=true;startActivity();updateChatControls();
+    preview.attempted=true;updateAgentBuildPreviewControls();
+    if(preview.applyPayload){
+      const generation=settingsGeneration;
+      status.textContent='Applying the exact server preview once…';
+      try {
+        const result=await request('/action','POST',preview.applyPayload);
+        if(generation!==settingsGeneration||agentBuildPreview!==preview)return;
+        if(!Number.isSafeInteger(result?.revision)||result.revision<latestStateRevision||typeof result.object?.id!=='string'||!result.object.id||result.object.type!==preview.applyPayload.capabilityId)throw new Error('The server did not confirm this exact action.');
+        clearAgentBuildPreview('Server confirmed 1 object · revision '+result.revision+'.');void poll();
+      } catch(error) {
+        if(generation!==settingsGeneration||agentBuildPreview!==preview)return;
+        status.textContent='Apply outcome is unknown or conflicted. No retry was sent; inspect the shared world before another proposal.';
+        addMessage(error.message,'error');
+      }
+      return;
+    }
+    ordinaryTurn=true;busy=true;startActivity();updateChatControls();
     addMessage('You approved the complete agent preview. Asking the agent to apply this exact set.','user');
     try { await bridge.decideBuildPreview(preview.previewId,'apply',preview.threadId);status.textContent='Approval sent. Waiting for the agent and server to confirm the result.'; }
     catch(error){status.textContent='Apply outcome is unknown. Check the Codex chat and shared world before taking further action.';addMessage(error.message,'error');ordinaryTurn=false;busy=false;updateChatControls();updateAgentBuildPreviewControls();}
   });
   updateAgentBuildPreviewControls();
+  return true;
 }
 function buildDesign() {
   const presets = {
@@ -1669,6 +1705,9 @@ function toolArguments(event) {
 }
 function toolLabel(event) {
   if (event.name === 'world_state') return 'Read world state';
+  if (event.name === 'world_catalog') return 'Read world catalog';
+  if (event.name === 'world_schema') return 'Read build schema';
+  if (event.name === 'world_action') return 'Preview single build action';
   if (event.name === 'world_preview') return 'Preview construction set';
   if (event.name === 'world_apply') return 'Apply approved construction';
   if (event.name !== 'world_command') return 'Requested tool';
@@ -1700,9 +1739,13 @@ function toolActivity(event) {
   }
   const revision = Number.isSafeInteger(response?.revision) && response.revision >= 0 ? ' · revision ' + response.revision : '';
   if (event.name === 'world_preview') {
-    if (success && typeof response?.previewId === 'string' && Array.isArray(response.objects)) showAgentBuildPreview(response,event.threadId);
-    row.textContent = success ? 'Complete set previewed locally · waiting for your decision' : label + ' · failed';
-    row.dataset.status = success ? 'completed' : 'failed';
+    const shown=success&&typeof response?.previewId==='string'&&Array.isArray(response.objects)&&showAgentBuildPreview(response,event.threadId);
+    row.textContent = shown ? 'Complete set previewed locally · waiting for your decision' : label + (success?' · preview not confirmed':' · failed');
+    row.dataset.status = shown ? 'completed' : 'failed';
+  } else if (event.name === 'world_action') {
+    const shown=success&&response?.preview&&response?.apply&&showAgentBuildPreview({previewId:'catalog-action',objects:[response.preview],applyPayload:response.apply},event.threadId);
+    row.textContent=shown?'Single action previewed locally · waiting for your decision':label+(success?' · preview not confirmed':' · failed');
+    row.dataset.status=shown?'completed':'failed';
   } else if (event.name === 'world_apply') {
     const created = response?.objects;
     const confirmed = success && Array.isArray(created) && created.length > 0 && created.length <= 32 && created.every(object => typeof object?.id === 'string' && object.id.length > 0) && revision;
@@ -1786,7 +1829,7 @@ function sceneContextForPrompt() {
 $('chat-form').addEventListener('submit',async event=>{
   event.preventDefault();const text=$('prompt').value.trim();
   if(!text||!connected||busy)return;
-  if(agentBuildPreview){const preview=agentBuildPreview;if(!preview.attempted)void bridge.decideBuildPreview(preview.previewId,'cancel',preview.threadId).catch(()=>{});clearAgentBuildPreview('A new request replaced this local proposal. No shared-world changes were made.');}
+  if(agentBuildPreview){const preview=agentBuildPreview;if(!preview.attempted&&!preview.applyPayload)void bridge.decideBuildPreview(preview.previewId,'cancel',preview.threadId).catch(()=>{});clearAgentBuildPreview('A new request replaced this local proposal. No shared-world changes were made.');}
   ordinaryTurn=true;busy=true;startActivity();updateChatControls();addMessage(text,'user');$('prompt').value='';streamMessage=null;
   try{
     const result=await bridge.sendPrompt(text,sceneContextForPrompt()),context=result?.sceneContext;

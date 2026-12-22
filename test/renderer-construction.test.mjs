@@ -221,6 +221,62 @@ test('agent build preview is visible locally and only its approval button grants
 });
 
 
+test('catalog preview sends only the exact returned action after one explicit Apply click',async()=>{
+ const h=rendererHarness(),removed=[],requests=[];h.context.settings={threadId:'thread-1'};h.context.connected=true;h.context.busy=false;
+ h.context.settingsGeneration=4;h.context.latestStateRevision=0;h.context.agentBuildPreview=null;
+ h.context.SHAPE_TYPES=['stairs','ramp'];h.context.SHAPE_DIRECTIONS=['north','east','south','west'];
+ h.context.scene={add(){},remove(mesh){removed.push(mesh);}};
+ h.context.objectMesh=object=>({object,traverse(callback){callback({material:{clone(){return {color:{set(){}},transparent:false,opacity:1,depthWrite:true};}}});}});
+ h.context.disposeGroup=()=>{};h.context.updateWorldLighting=()=>{};h.context.request=async(...args)=>{requests.push(args);return {revision:1,object:{id:'server-object',type:'block'}};};
+ h.context.poll=async()=>{};h.load('function addMessage(text, kind =','function updateChatControls()');h.load('function clearAgentBuildPreview(','function buildDesign()');
+ const design={objectType:'block',position:{x:3,y:1,z:4},size:{x:2,y:2,z:2},color:'#3366cc'};
+ const apply={worldId:'00000000-0000-4000-8000-000000000001',catalogVersion:1,capabilityId:'block',action:'build',
+  input:{position:{x:3,y:1,z:4},size:{x:2,y:2,z:2},color:'#3366cc'}};
+ h.context.proposal={previewId:'catalog-action',objects:[design],applyPayload:apply};
+ assert.equal(h.run('showAgentBuildPreview(proposal)'),true);
+ const card=h.element('chat').children[0],button=card.children.find(node=>/approve/i.test(node.textContent));
+ assert.ok(button);assert.equal(requests.length,0,'showing a server preview never applies it');
+ await button.listeners.click();
+ assert.equal(requests.length,1);assert.equal(requests[0][0],'/action');assert.equal(requests[0][1],'POST');
+ assert.strictEqual(requests[0][2],apply,'Apply sends the exact server-returned payload without rebuilding it');
+ assert.equal(h.context.agentBuildPreview,null);assert.equal(removed.length,1);
+ await button.listeners.click();assert.equal(requests.length,1,'the same preview cannot be submitted twice');
+});
+
+test('cancel is local and an uncertain catalog Apply cannot be retried',async()=>{
+ const h=rendererHarness(),requests=[];h.context.settings={threadId:'thread-1'};h.context.connected=true;h.context.busy=false;
+ h.context.settingsGeneration=4;h.context.latestStateRevision=0;h.context.agentBuildPreview=null;
+ h.context.SHAPE_TYPES=['stairs','ramp'];h.context.SHAPE_DIRECTIONS=['north','east','south','west'];
+ h.context.scene={add(){},remove(){}};h.context.objectMesh=object=>({object,traverse(){}});
+ h.context.disposeGroup=()=>{};h.context.updateWorldLighting=()=>{};
+ h.context.request=async(...args)=>{requests.push(args);throw new Error('connection lost');};
+ h.load('function addMessage(text, kind =','function updateChatControls()');h.load('function clearAgentBuildPreview(','function buildDesign()');
+ const design={objectType:'block',position:{x:0,y:1,z:0},size:{x:2,y:2,z:2},color:'#123456'};
+ const apply={worldId:'00000000-0000-4000-8000-000000000001',catalogVersion:1,capabilityId:'block',action:'build',
+  input:{position:{x:0,y:1,z:0},size:{x:2,y:2,z:2},color:'#123456'}};
+ h.context.proposal={previewId:'catalog-action',objects:[design],applyPayload:apply};
+ h.run('showAgentBuildPreview(proposal)');
+ const card=h.element('chat').children[0],cancel=card.children.find(node=>/cancel/i.test(node.textContent));
+ await cancel.listeners.click();assert.equal(requests.length,0);assert.equal(h.context.agentBuildPreview,null,'Cancel clears only the local preview');
+ h.run('showAgentBuildPreview(proposal)');
+ const secondCard=h.element('chat').children.at(-1),button=secondCard.children.find(node=>/approve/i.test(node.textContent));
+ await button.listeners.click();await button.listeners.click();
+ assert.equal(requests.length,1,'an uncertain Apply is not retried');
+ assert.match(secondCard.textContent,/No retry was sent/);
+});
+
+test('a catalog preview whose apply payload differs from the visible design is rejected',()=>{
+ const h=rendererHarness();h.context.settings={threadId:'thread-1'};h.context.connected=true;h.context.scene={add(){throw Error('should not render');},remove(){}};
+ h.context.SHAPE_TYPES=['stairs','ramp'];h.context.SHAPE_DIRECTIONS=['north','east','south','west'];
+ h.context.updateWorldLighting=()=>{};h.context.disposeGroup=()=>{};
+ h.load('function addMessage(text, kind =','function updateChatControls()');h.load('function clearAgentBuildPreview(','function buildDesign()');
+ h.context.proposal={previewId:'catalog-action',objects:[{objectType:'block',position:{x:0,y:1,z:0},size:{x:2,y:2,z:2},color:'#123456'}],
+  applyPayload:{worldId:'00000000-0000-4000-8000-000000000001',catalogVersion:1,capabilityId:'block',action:'build',
+   input:{position:{x:0,y:1,z:0},size:{x:2,y:2,z:2},color:'#654321'}}};
+ assert.equal(h.run('showAgentBuildPreview(proposal)'),false);
+ assert.equal(h.context.agentBuildPreview,null);
+});
+
 test('interactive object palette and inspector controls are present in the client',()=>{
  const html=readFileSync(new URL('../src/index.html',import.meta.url),'utf8');
  for(const kind of ['door','gate','button'])assert.match(html,new RegExp('data-kind="'+kind+'"'));

@@ -141,17 +141,26 @@ export function createGameToolSession(connection) {
   };
 }
 export async function executeGameTool(event,{url,token,connectionId}) {
-  if(!['world_state','world_command'].includes(event.name))return toolResult(false,{error:'Unknown game tool'});
-  const isRead=event.name==='world_state';
+  const routes={
+    world_state:{path:'/state',method:'GET'},
+    world_catalog:{path:'/catalog',method:'GET'},
+    world_command:{path:'/command',method:'POST'},
+    world_schema:{path:'/schema',method:'POST'},
+    world_action:{path:'/preview',method:'POST'},
+  };
+  const route=routes[event.name];
+  if(!route)return toolResult(false,{error:'Unknown game tool'});
+  const isState=event.name==='world_state';
   const command=event.arguments?.command;
-  if(!isRead&&command?.type==='set_lighting')return toolResult(false,{error:'World lighting changes must use the in-game local preview and explicit Apply.'});
-  if(!isRead&&['build','build_group'].includes(command?.type))return toolResult(false,{error:'Agent construction must use world_preview, wait for the player to approve it, then call world_apply.'});
+  if(event.name==='world_command'&&command?.type==='set_lighting')return toolResult(false,{error:'World lighting changes must use the in-game local preview and explicit Apply.'});
+  if(event.name==='world_command'&&['build','build_group'].includes(command?.type))return toolResult(false,{error:'Agent construction must use the catalog preview and player Apply, or the atomic world_preview/world_apply group flow.'});
   // Flat tool schemas cannot express conditional requirements; never drop edit guards.
-  if(!isRead&&command?.type==='update'&&(!command.expected||typeof command.expected!=='object'||Array.isArray(command.expected)||!Object.keys(command.expected).length))return toolResult(false,{error:'Update requires expected original values from world_state for the edited fields. Refresh before editing.'});
+  if(event.name==='world_command'&&command?.type==='update'&&(!command.expected||typeof command.expected!=='object'||Array.isArray(command.expected)||!Object.keys(command.expected).length))return toolResult(false,{error:'Update requires expected original values from world_state for the edited fields. Refresh before editing.'});
+  const body=event.name==='world_command'?command:event.arguments;
   try{
-    const response=await fetch(url+(isRead?'/state':'/command'),{method:isRead?'GET':'POST',headers:{Authorization:`Bearer ${token}`,'Content-Type':'application/json'},body:isRead?undefined:JSON.stringify(command),signal:AbortSignal.timeout(5000),redirect:'error'});
+    const response=await fetch(url+route.path,{method:route.method,headers:{Authorization:`Bearer ${token}`,'Content-Type':'application/json'},body:route.method==='POST'?JSON.stringify(body):undefined,signal:AbortSignal.timeout(5000),redirect:'error'});
     const value=await response.json();
-    if(!response.ok||!isRead)return toolResult(response.ok,value);
+    if(!response.ok||!isState)return toolResult(response.ok,value);
     const online=Array.isArray(value.onlinePlayerIds)?new Set(value.onlinePlayerIds):null;
     return toolResult(true,{...value,...(online?{players:value.players.filter(player=>online.has(player.id))}:{}),worldConnectionId:connectionId});
   }catch(error){return toolResult(false,{error:error.message});}
