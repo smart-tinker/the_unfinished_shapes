@@ -1187,6 +1187,7 @@ function savePersonalProjectSelection(){
 function validPersonalProject(project,ownerId,worldId){
   return project&&typeof project.id==='string'&&personalProjectIdPattern.test(project.id)&&project.ownerId===ownerId&&project.worldId===worldId&&
     typeof project.goal==='string'&&Array.isArray(project.criteria)&&project.criteria.every(item=>typeof item==='string')&&
+    (project.siteNotes===undefined||(typeof project.siteNotes==='string'&&[...project.siteNotes].length<=1000&&!/[\u0000-\u0009\u000b-\u001f\u007f-\u009f]/.test(project.siteNotes)))&&
     ['active','cancelled'].includes(project.status)&&Number.isSafeInteger(project.revision)&&Array.isArray(project.operations)&&
     project.operations.every(operation=>Array.isArray(operation?.objectIds)&&operation.objectIds.every(id=>typeof id==='string'));
 }
@@ -1198,7 +1199,7 @@ function clearPersonalProjectState(forgetSelection=false){
   personalProjectReadSequence++;personalProjects=[];selectedPersonalProjectId=null;personalProjectOwnerId=null;personalProjectWorldId=null;
   personalProjectsLoading=false;personalProjectLoadAttempted=false;personalProjectMutation=null;
   personalProjectMessage='Connect to a world to view saved projects.';
-  $('personal-project-goal').value='';$('personal-project-criteria').value='';
+  $('personal-project-goal').value='';$('personal-project-criteria').value='';$('personal-project-site-notes-input').value='';
   if(forgetSelection)try{localStorage.removeItem(personalProjectSelectionKey);}catch{}
   renderPersonalProjects();
 }
@@ -1217,6 +1218,7 @@ function renderPersonalProjects(){
   if(selected){
     $('personal-project-status').textContent=selected.status;
     $('personal-project-goal-display').textContent=selected.goal;
+    $('personal-project-site-notes-display').textContent=selected.siteNotes?.trim()?selected.siteNotes:'Not specified.';
     $('personal-project-criteria-display').replaceChildren(...selected.criteria.map(text=>{const item=document.createElement('li');item.textContent=text;return item;}));
     const operations=selected.operations.length,objects=selected.operations.reduce((total,operation)=>total+operation.objectIds.length,0);
     const legacy=selected.operations.filter(operation=>!Number.isSafeInteger(operation.criterionIndex)).length,progress=selected.progress;
@@ -1229,7 +1231,7 @@ function renderPersonalProjects(){
     }else $('personal-project-progress').textContent=operations+' confirmed Apply operation'+(operations===1?'':'s')+'; '+objects+' shared object'+(objects===1?'':'s')+' created. Criteria completion is not reported by this server response.';
     $('personal-project-waiting').textContent=selected.status==='cancelled'?'This project is cancelled; no further project actions are accepted.':progress?.reason==='required_object_missing'?'A required object from a linked group is missing.':phase==='waiting'?'A complete linked group is still required.':'The server has not reported a waiting reason.';
   }else{
-    $('personal-project-status').textContent='';$('personal-project-goal-display').textContent='';
+    $('personal-project-status').textContent='';$('personal-project-goal-display').textContent='';$('personal-project-site-notes-display').textContent='';
     $('personal-project-criteria-display').replaceChildren();$('personal-project-progress').textContent='';$('personal-project-waiting').textContent='';
   }
   const pending=readPendingPersonalProjectApply(),resume=$('personal-project-resume-apply');
@@ -1241,6 +1243,7 @@ function renderPersonalProjects(){
   $('personal-project-message').textContent=personalProjectMessage;
   $('personal-project-goal').disabled=Boolean(personalProjectMutation);
   $('personal-project-criteria').disabled=Boolean(personalProjectMutation);
+  $('personal-project-site-notes-input').disabled=Boolean(personalProjectMutation);
   $('personal-project-create').disabled=!personalProjectOwnerId||!personalProjectWorldId||Boolean(personalProjectMutation);
   $('personal-project-refresh').disabled=!personalProjectOwnerId||!personalProjectWorldId||personalProjectsLoading||Boolean(personalProjectMutation);
   select.disabled=!personalProjectOwnerId||!personalProjects.length||Boolean(personalProjectMutation);
@@ -1318,18 +1321,20 @@ async function createPersonalProject(event){
   if(!personalProjectOwnerId||!personalProjectWorldId||personalProjectMutation)return;
   const goal=$('personal-project-goal').value.trim();
   const criteria=$('personal-project-criteria').value.split(/\r?\n/).map(item=>item.trim()).filter(Boolean);
-  if(!goal||goal.length>2000||criteria.length<1||criteria.length>32||criteria.some(item=>item.length>240)){
-    personalProjectMessage='Enter a goal (up to 2,000 characters) and 1–32 criteria (up to 240 characters each).';renderPersonalProjects();return;
+  const siteNotes=$('personal-project-site-notes-input').value;
+  if(!goal||goal.length>2000||criteria.length<1||criteria.length>32||criteria.some(item=>item.length>240)||[...siteNotes].length>1000||/[\u0000-\u0009\u000b-\u001f\u007f-\u009f]/.test(siteNotes)){
+    personalProjectMessage='Enter a goal (up to 2,000 characters), 1–32 criteria (up to 240 characters each), and optional site and constraints text of up to 1,000 characters.';renderPersonalProjects();return;
   }
   const ownerId=personalProjectOwnerId,worldId=personalProjectWorldId,generation=worldConnectionGeneration,mutation={};
   personalProjectMutation=mutation;personalProjectMessage='Saving the personal project…';renderPersonalProjects();
   try{
-    const project=await request('/projects','POST',{goal,criteria});
+    const body={goal,criteria};if(siteNotes.trim())body.siteNotes=siteNotes;
+    const project=await request('/projects','POST',body);
     if(!personalProjectContextIsCurrent(ownerId,worldId,generation)||personalProjectMutation!==mutation)return;
     if(!validPersonalProject(project,ownerId,worldId))throw new Error('invalid project response');
     personalProjects=[...personalProjects.filter(item=>item.id!==project.id),project];selectedPersonalProjectId=project.id;
     personalProjectLoadAttempted=true;savePersonalProjectSelection();
-    $('personal-project-goal').value='';$('personal-project-criteria').value='';
+    $('personal-project-goal').value='';$('personal-project-criteria').value='';$('personal-project-site-notes-input').value='';
     personalProjectMessage='Project saved privately on the server.';
   }catch{
     if(personalProjectContextIsCurrent(ownerId,worldId,generation)&&personalProjectMutation===mutation)
