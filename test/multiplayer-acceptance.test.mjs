@@ -100,3 +100,70 @@ test('two clients observe identical door state and the open state survives resta
  await server.shutdown();server=await createWorldServer(config);await server.start();url='http://127.0.0.1:'+server.address().port;
  for(const id of ['alice','bob']){const restored=await state(id);const shared=restored.objects.find(object=>object.id===door.id);assert.equal(shared.state,'open');assert.equal(shared.version,1);}
 });
+
+test('two clients observe a catalog preview only after Apply and retain the committed world across restart', async t => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'tus-two-client-catalog-'));
+  const users = { 'synthetic-alice-token': { id: 'alice', role: 'builder' }, 'synthetic-bob-token': { id: 'bob', role: 'builder' } };
+  const config = { dataPath: path.join(dir, 'world.json'), users, port: 0 };
+  let server = await createWorldServer(config); await server.start();
+  t.after(async () => { if (server.listening) await server.shutdown(); await rm(dir, { recursive: true, force: true }); });
+  let url = 'http://127.0.0.1:' + server.address().port;
+  const connection = id => ({ url, token: 'synthetic-' + id + '-token' });
+  const call = async (id, name, args = {}) => {
+    const result = await executeGameTool({ name, arguments: args }, connection(id));
+    assert.equal(result.success, true, name + ' succeeds for ' + id);
+    return JSON.parse(result.contentItems.find(item => item.type === 'inputText').text);
+  };
+  const state = async id => call(id, 'world_state');
+  const [aliceCatalog, bobCatalog] = await Promise.all([call('alice', 'world_catalog'), call('bob', 'world_catalog')]);
+  assert.equal(aliceCatalog.worldId, bobCatalog.worldId);
+  assert.equal(aliceCatalog.catalogVersion, bobCatalog.catalogVersion);
+  assert.ok(aliceCatalog.capabilities.some(capability => capability.id === 'block' && capability.actions.includes('build')));
+  const binding = { worldId: aliceCatalog.worldId, catalogVersion: aliceCatalog.catalogVersion, capabilityId: 'block', action: 'build' };
+  const schema = await call('alice', 'world_schema', binding);
+  assert.equal(schema.worldId, binding.worldId);
+  assert.equal(schema.catalogVersion, binding.catalogVersion);
+  assert.deepEqual(schema.inputSchema.required, ['position', 'size', 'color']);
+  const input = { position: { x: 3, y: 1, z: 4 }, size: { x: 2, y: 2, z: 2 }, color: '#3366cc' };
+  const preview = await call('alice', 'world_action', { ...binding, input });
+  assert.deepEqual(preview.preview, { objectType: 'block', ...input });
+  assert.deepEqual(preview.apply, { ...binding, input });
+  const [beforeAlice, beforeBob] = await Promise.all([state('alice'), state('bob')]);
+  assert.equal(beforeAlice.worldId, binding.worldId);
+  assert.equal(beforeAlice.revision, 0);
+  assert.deepEqual(beforeAlice.objects, []);
+  assert.equal(beforeBob.worldId, binding.worldId);
+  assert.equal(beforeBob.revision, beforeAlice.revision);
+  assert.deepEqual(beforeBob.objects, beforeAlice.objects);
+  const appliedResponse = await fetch(url + '/action', {
+    method: 'POST',
+    headers: { Authorization: 'Bearer ' + connection('alice').token, 'Content-Type': 'application/json' },
+    body: JSON.stringify(preview.apply),
+    redirect: 'error',
+  });
+  assert.equal(appliedResponse.status, 200);
+  const applied = await appliedResponse.json();
+  assert.equal(applied.revision, beforeAlice.revision + 1);
+  assert.equal(applied.object.type, 'block');
+  const [alice, bob] = await Promise.all([state('alice'), state('bob')]);
+  assert.equal(alice.worldId, binding.worldId);
+  assert.equal(alice.catalogVersion, binding.catalogVersion);
+  assert.equal(alice.objects.length, 1);
+  assert.equal(alice.objects[0].ownerId, 'alice');
+  assert.deepEqual(alice.objects[0].position, input.position);
+  assert.deepEqual(bob.objects, alice.objects);
+  assert.equal(bob.revision, alice.revision);
+  await server.shutdown(); server = await createWorldServer(config); await server.start();
+  url = 'http://127.0.0.1:' + server.address().port;
+  for (const id of ['alice', 'bob']) {
+    const restored = await state(id);
+    const catalog = await call(id, 'world_catalog');
+    assert.equal(restored.worldId, binding.worldId);
+    assert.equal(restored.catalogVersion, binding.catalogVersion);
+    assert.equal(restored.revision, alice.revision);
+    assert.deepEqual(restored.objects, alice.objects);
+    assert.equal(catalog.worldId, binding.worldId);
+    assert.equal(catalog.catalogVersion, binding.catalogVersion);
+  }
+});
+
