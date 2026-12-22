@@ -44,7 +44,7 @@ function projectView(state,project) {
   const waiting=criteria.some(criterion=>criterion.status==='waiting');
   const phase=project.status==='cancelled'?'cancelled':criteria.every(criterion=>criterion.status==='verified')?'completed':
     waiting?'waiting':steps.length?'executing':'designing';
-  return {...structuredClone(project),progress:{phase,reason:phase==='waiting'?'required_object_missing':null,criteria,steps}};
+  return {...structuredClone(project),siteNotes:project.siteNotes??'',progress:{phase,reason:phase==='waiting'?'required_object_missing':null,criteria,steps}};
 }
 function validateProjectApply(input,criterionCount) {
   const keys=['operationId','worldId','catalogVersion','actions'];
@@ -155,12 +155,16 @@ export async function createWorldServer({dataPath, users, host = '127.0.0.1', po
       catch { throw new WorldError('invalid_json','Malformed JSON.'); }
       const result = await enqueue(async()=>{
         if (req.url === '/projects') {
-          if (!exactKeys(input,['goal','criteria']) || !projectText(input.goal,2000,true) || !Array.isArray(input.criteria) ||
-              input.criteria.length < 1 || input.criteria.length > 32 || input.criteria.some(item=>!projectText(item,240)))
-            throw new WorldError('schema_mismatch','Project goal and criteria are invalid.');
+          const legacyShape=exactKeys(input,['goal','criteria']),notesShape=exactKeys(input,['goal','criteria','siteNotes']);
+          if ((!legacyShape&&!notesShape) || !projectText(input.goal,2000,true) || !Array.isArray(input.criteria) ||
+              input.criteria.length < 1 || input.criteria.length > 32 || input.criteria.some(item=>!projectText(item,240)) ||
+              (notesShape&&(typeof input.siteNotes!=='string'||[...input.siteNotes].length>1000||
+                (input.siteNotes.trim().length>0&&!projectText(input.siteNotes,1000,true)))))
+            throw new WorldError('schema_mismatch','Project goal, criteria, or site notes are invalid.');
           if (state.projects.length >= 1000) throw new WorldError('project_capacity','Project capacity reached.',409);
           const next=structuredClone(state);
-          const project={id:randomUUID(),worldId:state.worldId,ownerId:actor.id,goal:input.goal,criteria:input.criteria,status:'active',revision:0,operations:[]};
+          const siteNotes=notesShape&&input.siteNotes.trim().length>0?input.siteNotes:undefined;
+          const project={id:randomUUID(),worldId:state.worldId,ownerId:actor.id,goal:input.goal,criteria:input.criteria,...(siteNotes?{siteNotes}:{}),status:'active',revision:0,operations:[]};
           next.projects.push(project);
           await save(next);
           state=next;

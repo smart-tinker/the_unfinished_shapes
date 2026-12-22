@@ -50,8 +50,10 @@ test('every construction palette kind is unique for the packaged client controls
 
 test('personal projects create, restore selection from a server list, and show only confirmed progress',async()=>{
  assert.match(readFileSync(new URL('../src/index.html',import.meta.url),'utf8'),/id="personal-project-resume-apply"/);
+ assert.match(readFileSync(new URL('../src/index.html',import.meta.url),'utf8'),/id="personal-project-site-notes-input"/);
  const h=rendererHarness(),stored=new Map(),calls=[];
- const project={id:'11111111-1111-4111-8111-111111111111',worldId:'world-a',ownerId:'alice',goal:'Build a sheltered plaza.',criteria:['A player can enter.','A light is installed.'],status:'active',revision:2,
+ const noteText='<b>North ridge</b>\nLeave the shared land unchanged.';
+ const project={id:'11111111-1111-4111-8111-111111111111',worldId:'world-a',ownerId:'alice',goal:'Build a sheltered plaza.',criteria:['A player can enter.','A light is installed.'],siteNotes:noteText,status:'active',revision:2,
   operations:[{id:'op-1',fingerprint:'opaque',revision:2,objectIds:['shape-1','lamp-1']}]};
  const storage={getItem:key=>stored.get(key)??null,setItem:(key,value)=>stored.set(key,value),removeItem:key=>stored.delete(key)};
  h.context.localStorage=storage;
@@ -64,29 +66,36 @@ test('personal projects create, restore selection from a server list, and show o
  await h.run("syncPersonalProjectContext({worldId:'world-a',me:{id:'alice'}})");
  h.element('personal-project-goal').value=project.goal;
  h.element('personal-project-criteria').value=project.criteria.join('\n');
+ h.element('personal-project-site-notes-input').value=noteText;
  await h.element('personal-project-form').listeners.submit({preventDefault(){}});
  assert.deepEqual(calls.map(({path,method})=>[path,method]),[['/projects','GET'],['/projects','POST']]);
- assert.deepEqual(JSON.parse(JSON.stringify(calls[1].body)),{goal:project.goal,criteria:project.criteria});
+ assert.deepEqual(JSON.parse(JSON.stringify(calls[1].body)),{goal:project.goal,criteria:project.criteria,siteNotes:noteText});
+ assert.equal(h.element('personal-project-site-notes-input').value,'');
  assert.equal(h.element('personal-project-select').value,project.id);
  const pointer=JSON.parse(stored.values().next().value);
  assert.deepEqual(Object.keys(pointer).sort(),['ownerId','projectId','worldId']);
- assert.doesNotMatch(JSON.stringify(pointer),/sheltered|criteria/i);
+ assert.doesNotMatch(JSON.stringify(pointer),/sheltered|criteria|North ridge|shared land/i);
 
  const restarted=rendererHarness();restarted.context.localStorage=storage;
- restarted.context.request=async()=>({projects:[project]});
+ const legacyProject={...project,id:'22222222-2222-4222-8222-222222222222',goal:'Legacy project.'};delete legacyProject.siteNotes;
+ restarted.context.request=async()=>({projects:[project,legacyProject]});
  restarted.load('const personalProjectIdPattern=', 'const positionKeyCoordinate');
  await restarted.run("syncPersonalProjectContext({worldId:'world-a',me:{id:'alice'}})");
  assert.equal(restarted.element('personal-project-select').value,project.id);
  assert.equal(restarted.element('personal-project-detail').hidden,false);
  assert.equal(restarted.element('personal-project-status').textContent,'active');
  assert.equal(restarted.element('personal-project-goal-display').textContent,project.goal);
+ assert.equal(restarted.element('personal-project-site-notes-display').textContent,noteText);
+ assert.equal(restarted.element('personal-project-site-notes-display').children.length,0);
  assert.deepEqual(restarted.element('personal-project-criteria-display').children.map(item=>item.textContent),project.criteria);
  assert.match(restarted.element('personal-project-progress').textContent,/1 confirmed Apply operation; 2 shared objects created/);
  assert.match(restarted.element('personal-project-waiting').textContent,/server has not reported a waiting reason/i);
  assert.match(restarted.element('personal-project-progress').textContent,/completion is not reported/i);
+ restarted.element('personal-project-select').value=legacyProject.id;restarted.element('personal-project-select').listeners.change();
+ assert.equal(restarted.element('personal-project-site-notes-display').textContent,'Not specified.');
 });
 
-test('project creation rejects more than 32 criteria before sending',async()=>{
+test('project creation rejects too many criteria and site notes before sending',async()=>{
  const h=rendererHarness(),calls=[];
  h.context.localStorage={getItem:()=>null,setItem(){},removeItem(){}};
  h.context.request=async(path,method='GET')=>{calls.push([path,method]);return {projects:[]};};
@@ -97,6 +106,11 @@ test('project creation rejects more than 32 criteria before sending',async()=>{
  await h.element('personal-project-form').listeners.submit({preventDefault(){}});
  assert.deepEqual(calls,[['/projects','GET']]);
  assert.match(h.element('personal-project-message').textContent,/1–32 criteria/);
+ h.element('personal-project-criteria').value='one criterion';
+ h.element('personal-project-site-notes-input').value='🙂'.repeat(1001);
+ await h.element('personal-project-form').listeners.submit({preventDefault(){}});
+ assert.deepEqual(calls,[['/projects','GET']]);
+ assert.match(h.element('personal-project-message').textContent,/1,000 characters/);
 });
 
 test('project cancellation uses only the cancel endpoint and does not remove a world build',async()=>{

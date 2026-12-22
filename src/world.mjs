@@ -58,7 +58,9 @@ function validLandmarkLabel(value, max, multiline = false) {
 }
 function validateProject(project, worldId, worldRevision) {
   const uuid = worldIdPattern;
-  if (!exactKeys(project,['id','worldId','ownerId','goal','criteria','status','revision','operations']) ||
+  const projectKeys=['id','worldId','ownerId','goal','criteria','status','revision','operations'];
+  if ((!exactKeys(project,projectKeys)&&!exactKeys(project,[...projectKeys,'siteNotes'])) ||
+      (Object.hasOwn(project,'siteNotes')&&project.siteNotes!==''&&!validLandmarkLabel(project.siteNotes,1000,true)) ||
       typeof project.id !== 'string' || !uuid.test(project.id) || project.worldId !== worldId ||
       typeof project.ownerId !== 'string' || !/^[a-zA-Z0-9_-]{1,64}$/.test(project.ownerId) ||
       !validLandmarkLabel(project.goal,2000,true) || !Array.isArray(project.criteria) || project.criteria.length < 1 || project.criteria.length > 32 ||

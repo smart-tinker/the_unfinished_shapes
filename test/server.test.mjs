@@ -112,6 +112,61 @@ test('world catalog schema and preview are read-only; Apply rechecks identity, v
  const restored=await (await fetch('http://127.0.0.1:'+restarted.address().port+'/state',{headers:{Authorization:'Bearer '+token}})).json();
  assert.equal(restored.worldId,alice.worldId);assert.equal(restored.revision,1);assert.deepEqual(restored.objects,[applied.object]);
 });
+test('optional private site notes validate, survive restart, and leave legacy v3 reads untouched',async t=>{
+ const f=await fixture(t);let app=f.app,url=f.url;
+ t.after(async()=>{if(app.listening)await app.shutdown();});
+ const post=(route,body,auth=token)=>fetch(url+route,{method:'POST',headers:{Authorization:'Bearer '+auth,'Content-Type':'application/json'},body:JSON.stringify(body)});
+ const read=(route,auth=token)=>fetch(url+route,{headers:{Authorization:'Bearer '+auth}});
+ const legacyResponse=await post('/projects',{goal:'Legacy project',criteria:['Keep the old v3 shape']});
+ assert.equal(legacyResponse.status,200);
+ const legacy=await legacyResponse.json();assert.equal(legacy.siteNotes,'');
+ let disk=await readFile(f.dataPath,'utf8'),saved=JSON.parse(disk);
+ assert.equal(saved.version,3);
+ assert.equal(Object.hasOwn(saved.projects.find(item=>item.id===legacy.id),'siteNotes'),false);
+ const blankResponse=await post('/projects',{goal:'Blank notes',criteria:['No notes'],siteNotes:' \\n '});
+ assert.equal(blankResponse.status,200);
+ const blank=await blankResponse.json();assert.equal(blank.siteNotes,'');
+ saved=JSON.parse(await readFile(f.dataPath,'utf8'));
+ assert.equal(Object.hasOwn(saved.projects.find(item=>item.id===blank.id),'siteNotes'),false);
+
+ await app.shutdown();
+ app=await createWorldServer({dataPath:f.dataPath,users,port:0});await app.start();
+ url='http://127.0.0.1:'+app.address().port;
+ const beforeRead=await readFile(f.dataPath,'utf8');
+ assert.equal((await (await read('/projects/'+legacy.id)).json()).siteNotes,'');
+ const legacyList=await (await read('/projects')).json();
+ assert.deepEqual(legacyList.projects.map(project=>project.siteNotes),['','']);
+ assert.equal(await readFile(f.dataPath,'utf8'),beforeRead,'reading old v3 projects must not rewrite storage');
+
+ const noteText='<b>North ridge</b>\nLeave the shared land unchanged.';
+ const createdResponse=await post('/projects',{goal:'A personal site plan',criteria:['One sheltered group'],siteNotes:noteText});
+ assert.equal(createdResponse.status,200);
+ const created=await createdResponse.json();assert.equal(created.siteNotes,noteText);
+ assert.equal(JSON.parse(await readFile(f.dataPath,'utf8')).projects.find(item=>item.id===created.id).siteNotes,noteText);
+ assert.deepEqual(await (await read('/projects','test-only-bob-token')).json(),{projects:[]});
+ assert.equal((await read('/projects/'+created.id,'test-only-bob-token')).status,404);
+ const catalog=await (await read('/catalog')).json(),world=await (await read('/state')).json();
+ assert.equal(JSON.stringify(catalog).includes(noteText),false);
+ assert.equal(JSON.stringify(world).includes(noteText),false);
+
+ const maxText='🙂'.repeat(1000),maxResponse=await post('/projects',{goal:'Unicode boundary',criteria:['One criterion'],siteNotes:maxText});
+ assert.equal(maxResponse.status,200);
+ assert.equal([...(await maxResponse.json()).siteNotes].length,1000);
+ for(const siteNotes of [3,'🙂'.repeat(1001),'bad\u0001']){
+  const rejected=await post('/projects',{goal:'Invalid site notes',criteria:['One criterion'],siteNotes});
+  assert.equal(rejected.status,400);assert.equal((await rejected.json()).error,'schema_mismatch');
+ }
+
+ await app.shutdown();
+ app=await createWorldServer({dataPath:f.dataPath,users,port:0});await app.start();
+ url='http://127.0.0.1:'+app.address().port;
+ const restored=await (await read('/projects')).json();
+ assert.equal(restored.projects.find(project=>project.id===legacy.id).siteNotes,'');
+ assert.equal(restored.projects.find(project=>project.id===created.id).siteNotes,noteText);
+ assert.deepEqual(await (await read('/projects','test-only-bob-token')).json(),{projects:[]});
+ assert.equal((await read('/projects/'+created.id,'test-only-bob-token')).status,404);
+});
+
 test('private projects apply atomically, replay one receipt after restart, and remain owner-only',async t=>{
  let catalogSawPrivateData=false;
  const catalogReader=snapshot=>{
