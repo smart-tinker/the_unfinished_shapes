@@ -1,12 +1,12 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {emptyWorld,applyCommand,validateWorld,migrateWorld,validateCatalog,worldCatalog,worldSchema,previewWorldAction,applyWorldAction,mechanics} from '../src/world.mjs';
+import {emptyWorld,applyCommand,applyWorldActions,validateWorld,migrateWorld,validateCatalog,worldCatalog,worldSchema,previewWorldAction,applyWorldAction,mechanics} from '../src/world.mjs';
 const builder={id:'alice',role:'builder'};
 const build={type:'build',objectType:'block',position:{x:0,y:1,z:0}};
 
-test('version-two worlds have distinct persisted identity and migrate legacy mechanics without loss',()=>{
+test('version-three worlds have distinct persisted identity and migrate legacy mechanics without loss',()=>{
  const first=emptyWorld(),second=emptyWorld();
- assert.equal(first.version,2);assert.equal(first.catalogVersion,1);assert.notEqual(first.worldId,second.worldId);
+ assert.equal(first.version,3);assert.equal(first.catalogVersion,1);assert.deepEqual(first.projects,[]);assert.notEqual(first.worldId,second.worldId);
  assert.deepEqual(first.catalog.map(item=>item.id),mechanics);
  const objects=[
   ...['block','bridge','port','door','gate','button','lamp'].map(objectType=>({objectType,position:{x:0,y:1,z:0},size:{x:2,y:2,z:2},color:'#123456'})),
@@ -19,7 +19,7 @@ test('version-two worlds have distinct persisted identity and migrate legacy mec
  const withPlayer=applyCommand(world,builder,{type:'move',position:{x:3,y:0,z:4}}).state;
  const legacy={...withPlayer,version:1};delete legacy.worldId;delete legacy.catalogVersion;delete legacy.catalog;
  const migrated=migrateWorld(legacy);
- assert.equal(migrated.version,2);assert.equal(migrated.catalogVersion,1);assert.notEqual(migrated.worldId,first.worldId);
+ assert.equal(migrated.version,3);assert.equal(migrated.catalogVersion,1);assert.deepEqual(migrated.projects,[]);assert.notEqual(migrated.worldId,first.worldId);
  assert.equal(migrated.revision,withPlayer.revision);assert.deepEqual(migrated.objects,withPlayer.objects);
  assert.deepEqual(migrated.players,withPlayer.players);assert.deepEqual(migrated.lighting,withPlayer.lighting);
  assert.equal(migrateWorld(migrated).worldId,migrated.worldId);validateWorld(migrated);
@@ -44,6 +44,25 @@ test('catalog schemas and previews preserve mechanic-specific fields and do not 
  assert.equal(applied.result.object.direction,'east');assert.equal(applied.state.objects.length,1);
  assert.throws(()=>previewWorldAction(world,builder,{...action,input:{...action.input,ownerId:'bob'}}),{code:'schema_mismatch'});
  assert.throws(()=>previewWorldAction(world,{id:'viewer',role:'viewer'},action),{code:'forbidden'});
+});
+test('project catalog actions apply a group in one revision and reject stale or unauthorized requests',()=>{
+ const state=emptyWorld(),action=(capabilityId,x)=>({capabilityId,action:'build',input:{position:{x,y:0,z:0},size:{x:2,y:2,z:2},color:'#123456'}});
+ const payload={worldId:state.worldId,catalogVersion:state.catalogVersion,actions:[action('block',0),action('bridge',4)]};
+ const applied=applyWorldActions(state,builder,payload);
+ assert.equal(applied.result.revision,1);assert.equal(applied.result.objects.length,2);assert.equal(applied.state.revision,1);
+ assert.equal(state.objects.length,0);assert.deepEqual(applied.state.objects.map(object=>object.ownerId),['alice','alice']);
+ assert.throws(()=>applyWorldActions(state,builder,{...payload,worldId:'00000000-0000-4000-8000-000000000000'}),{code:'wrong_world'});
+ assert.throws(()=>applyWorldActions(state,builder,{...payload,catalogVersion:2}),{code:'stale_version'});
+ assert.throws(()=>applyWorldActions(state,{id:'viewer',role:'viewer'},payload),{code:'forbidden'});
+ assert.throws(()=>applyWorldActions(state,builder,{...payload,actions:[{...payload.actions[0],input:{...payload.actions[0].input,ownerId:'bob'}}]}),{code:'schema_mismatch'});
+ assert.equal(state.revision,0);assert.deepEqual(state.objects,[]);
+});
+test('version two migration preserves its world identity and all existing shared state',()=>{
+ const v2=emptyWorld();v2.version=2;delete v2.projects;
+ v2.revision=4;v2.objects=[{id:'legacy',type:'port',position:{x:1,y:0,z:2},size:{x:12,y:1,z:8},color:'#abcdef',ownerId:'alice',blocksMovement:true,supportsPlayer:true}];
+ const migrated=migrateWorld(v2);
+ assert.equal(migrated.version,3);assert.equal(migrated.worldId,v2.worldId);assert.equal(migrated.catalogVersion,v2.catalogVersion);
+ assert.equal(migrated.revision,4);assert.deepEqual(migrated.objects,v2.objects);assert.deepEqual(migrated.projects,[]);
 });
 test('catalog validation rejects malformed and duplicate capabilities',()=>{
  const catalog=emptyWorld().catalog;

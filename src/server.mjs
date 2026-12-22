@@ -2,9 +2,37 @@ import http from 'node:http';
 import { readFile, writeFile, rename, mkdir, unlink } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { performance } from 'node:perf_hooks';
-import { applyCommand, applyWorldAction, emptyWorld, migrateWorld, validateCatalog, worldCatalog, worldSchema, previewWorldAction, mechanics, WorldError } from './world.mjs';
+import { applyCommand, applyWorldAction, applyWorldActions, emptyWorld, migrateWorld, validateCatalog, worldCatalog, worldSchema, previewWorldAction, mechanics, WorldError } from './world.mjs';
+
+const projectIdPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+function exactKeys(value,keys) { return value && typeof value === 'object' && !Array.isArray(value) && Object.keys(value).length === keys.length && keys.every(key=>Object.hasOwn(value,key)); }
+function publicWorld(state) { const {projects,...world}=state; return world; }
+function stableJSON(value) {
+  if (Array.isArray(value)) return '['+value.map(stableJSON).join(',')+']';
+  if (value && typeof value === 'object') return '{'+Object.keys(value).sort().map(key=>JSON.stringify(key)+':'+stableJSON(value[key])).join(',')+'}';
+  return JSON.stringify(value);
+}
+function operationFingerprint(input) {
+  const {operationId,...request}=input;
+  return createHash('sha256').update(stableJSON(request)).digest('hex');
+}
+function projectText(value,max,multiline=false) {
+  return typeof value === 'string' && value.trim().length > 0 && [...value].length <= max &&
+    !/[\u0000-\u0008\u000b-\u001f\u007f]/.test(value) && (multiline || !/[\r\n]/.test(value));
+}
+function ownedProject(state,actor,id) {
+  const project=state.projects.find(item=>item.id===id);
+  if (!project || project.ownerId!==actor.id) throw new WorldError('not_found','Project not found.',404);
+  return project;
+}
+function validateProjectApply(input) {
+  if (!exactKeys(input,['operationId','worldId','catalogVersion','actions']) || typeof input.operationId !== 'string' ||
+      !projectIdPattern.test(input.operationId) || typeof input.worldId !== 'string' || !Number.isSafeInteger(input.catalogVersion) ||
+      input.catalogVersion < 1 || !Array.isArray(input.actions) || input.actions.length < 1 || input.actions.length > 32)
+    throw new WorldError('schema_mismatch','Project Apply request is invalid.');
+}
 
 export async function createWorldServer({dataPath, users, host = '127.0.0.1', port = 4174, onPersistenceSample, catalogReader = state => state.catalog} = {}) {
   if (!dataPath || typeof dataPath !== 'string') throw new Error('dataPath is required.');
@@ -21,7 +49,7 @@ export async function createWorldServer({dataPath, users, host = '127.0.0.1', po
   try {
     const saved = JSON.parse(await readFile(dataPath,'utf8'));
     state = migrateWorld(saved);
-    persistStartup = saved.version === 1;
+    persistStartup = saved.version !== 3;
   } catch (error) { if (error.code === 'ENOENT') { state = emptyWorld(); persistStartup = true; } else throw error; }
   let queue = Promise.resolve();
   const limits = new Map();
@@ -48,7 +76,7 @@ export async function createWorldServer({dataPath, users, host = '127.0.0.1', po
   }
   if (persistStartup) await save(state);
   async function currentCatalog(snapshot) {
-    try { return validateCatalog(await catalogReader(structuredClone(snapshot))); }
+    try { return validateCatalog(await catalogReader(structuredClone(publicWorld(snapshot)))); }
     catch { throw new WorldError('catalog_unavailable','World catalog is unavailable.',503); }
   }
   function enqueue(operation) {
@@ -74,7 +102,16 @@ export async function createWorldServer({dataPath, users, host = '127.0.0.1', po
       if (req.url === '/state' && req.method === 'GET') {
         for (const [id, seenAt] of presence) if (now - seenAt >= 10_000) presence.delete(id);
         presence.set(actor.id, now);
-        json(res,200,{...state,onlinePlayerIds:[...presence.keys()],mechanics,me:{id:actor.id,role:actor.role}});
+        json(res,200,{...publicWorld(state),onlinePlayerIds:[...presence.keys()],mechanics,me:{id:actor.id,role:actor.role}});
+        return;
+      }
+      if (req.url === '/projects' && req.method === 'GET') {
+        json(res,200,{projects:state.projects.filter(project=>project.ownerId===actor.id).map(project=>structuredClone(project))});
+        return;
+      }
+      const projectMatch=/^\/projects\/([0-9a-f-]{36})(?:\/(apply|cancel))?$/i.exec(req.url);
+      if (projectMatch && req.method === 'GET' && !projectMatch[2]) {
+        json(res,200,structuredClone(ownedProject(state,actor,projectMatch[1])));
         return;
       }
       if (req.url === '/catalog' && req.method === 'GET') {
@@ -82,7 +119,8 @@ export async function createWorldServer({dataPath, users, host = '127.0.0.1', po
         json(res,200,catalog);return;
       }
       const routes = {'/command':'POST','/schema':'POST','/preview':'POST','/action':'POST'};
-      if (routes[req.url] !== req.method) throw new WorldError('not_found','Unknown endpoint.',404);
+      const projectWrite=req.method==='POST'&&(req.url==='/projects'||(projectMatch&&['apply','cancel'].includes(projectMatch[2])));
+      if (routes[req.url] !== req.method && !projectWrite) throw new WorldError('not_found','Unknown endpoint.',404);
       if (!req.headers['content-type']?.startsWith('application/json')) throw new WorldError('invalid_content_type','Use application/json.',415);
       let bytes=0, chunks=[];
       for await (const chunk of req) {
@@ -94,6 +132,54 @@ export async function createWorldServer({dataPath, users, host = '127.0.0.1', po
       try { input=JSON.parse(Buffer.concat(chunks).toString('utf8')); }
       catch { throw new WorldError('invalid_json','Malformed JSON.'); }
       const result = await enqueue(async()=>{
+        if (req.url === '/projects') {
+          if (!exactKeys(input,['goal','criteria']) || !projectText(input.goal,2000,true) || !Array.isArray(input.criteria) ||
+              input.criteria.length < 1 || input.criteria.length > 32 || input.criteria.some(item=>!projectText(item,240)))
+            throw new WorldError('schema_mismatch','Project goal and criteria are invalid.');
+          if (state.projects.length >= 1000) throw new WorldError('project_capacity','Project capacity reached.',409);
+          const next=structuredClone(state);
+          const project={id:randomUUID(),worldId:state.worldId,ownerId:actor.id,goal:input.goal,criteria:input.criteria,status:'active',revision:0,operations:[]};
+          next.projects.push(project);
+          await save(next);
+          state=next;
+          return structuredClone(project);
+        }
+        if (projectMatch && projectMatch[2]==='cancel') {
+          if (!exactKeys(input,[])) throw new WorldError('schema_mismatch','Cancel accepts an empty object.');
+          const current=ownedProject(state,actor,projectMatch[1]);
+          if (current.status==='cancelled') return structuredClone(current);
+          if (current.revision >= Number.MAX_SAFE_INTEGER) throw new WorldError('revision_exhausted','Project revision limit reached.',409);
+          const next=structuredClone(state),project=ownedProject(next,actor,projectMatch[1]);
+          project.status='cancelled';project.revision++;
+          await save(next);
+          state=next;
+          return structuredClone(project);
+        }
+        if (projectMatch && projectMatch[2]==='apply') {
+          const current=ownedProject(state,actor,projectMatch[1]);
+          validateProjectApply(input);
+          const fingerprint=operationFingerprint(input);
+          const previous=current.operations.find(operation=>operation.id===input.operationId);
+          if (previous) {
+            if (previous.fingerprint!==fingerprint) throw new WorldError('conflict','This operation ID was already used for different content.',409);
+            return {projectId:current.id,operationId:previous.id,revision:previous.revision,objectIds:[...previous.objectIds]};
+          }
+          if (current.status!=='active') throw new WorldError('project_cancelled','Cancelled projects cannot apply new actions.',409);
+          if (current.revision >= Number.MAX_SAFE_INTEGER) throw new WorldError('revision_exhausted','Project revision limit reached.',409);
+          if (actor.role==='viewer') throw new WorldError('forbidden','Viewers cannot build.',403);
+          if (input.worldId!==state.worldId) throw new WorldError('wrong_world','Request targets a different world.',409);
+          if (input.catalogVersion!==state.catalogVersion) throw new WorldError('stale_version','The world catalog changed. Read it again before applying.',409);
+          const snapshot=state,catalog=await currentCatalog(snapshot);
+          const update=applyWorldActions(snapshot,actor,{worldId:input.worldId,catalogVersion:input.catalogVersion,actions:input.actions},catalog);
+          const created=update.result.object ? [update.result.object] : update.result.objects;
+          const objectIds=created.map(object=>object.id);
+          const next=update.state,project=ownedProject(next,actor,current.id);
+          project.operations.push({id:input.operationId,fingerprint,revision:update.result.revision,objectIds});
+          project.revision++;
+          await save(next,created.length===1?'build':'build_group');
+          state=next;
+          return {projectId:project.id,operationId:input.operationId,revision:update.result.revision,objectIds};
+        }
         if (req.url === '/command') {
           const movedAt=Date.now(), previousMove=movementTimes.get(actor.id);
           const deltaSeconds=input?.type==='move'&&previousMove!==undefined ? Math.min(.25,Math.max(0,(movedAt-previousMove)/1000)) : 0;
