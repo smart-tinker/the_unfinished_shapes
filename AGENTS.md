@@ -30,3 +30,5 @@ Read README.md and docs/server.md before changing mechanics. This is a desktop E
 - Keep client rendering/input, command validation and persistence/schema compatibility aligned. For changed world behavior, verify two-client agreement and save/reload where applicable; preserve old saves without silent resets.
 - Applied multiplayer changes require explicit follow-up actions (for example remove). Do not introduce a general undo/rollback of shared history.
 - Do not silently decide undefined world semantics such as boundaries, walking versus teleporting, or disconnected-player physics. Record the open decision and its effect on acceptance before implementing it.
+
+- Follow [docs/RELEASING.md](docs/RELEASING.md) for the canonical version, tag, RC and stable-release lifecycle; never treat source CI as native package acceptance.

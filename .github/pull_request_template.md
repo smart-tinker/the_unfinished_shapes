@@ -1,7 +1,7 @@
 ## Issue and scope
 Refs #
 
-Target main for repository configuration changes (issue forms, Dependabot, scheduled workflows and safeguards). Target the current RC branch for application changes. One issue, one bounded change.
+Target main for repository-wide configuration changes (issue forms, Dependabot, scheduled workflows and safeguards). Target the current RC branch for application changes. Include repository-wide changes in an RC only through a coordinated preparation or integration PR. One issue, one bounded change.
 
 ## Behavior and risk
 <!-- Expected behavior, invariants, compatibility/data-loss/security risk and rollback. -->

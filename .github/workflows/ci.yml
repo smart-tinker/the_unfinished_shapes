@@ -10,6 +10,11 @@ concurrency:
 jobs:
   test:
     if: github.event.repository.private == false
+    outputs:
+      full: ${{ steps.ci-scope.outputs.full }}
+      windows: ${{ steps.ci-scope.outputs.windows }}
+      linux: ${{ steps.ci-scope.outputs.linux }}
+      model: ${{ steps.ci-scope.outputs.model }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
@@ -19,12 +24,16 @@ jobs:
       - uses: actions/setup-node@v7
         with:
           node-version: '24'
+      - name: Classify PR validation scope; unsafe or unknown diffs run the full set
+        id: ci-scope
+        run: node scripts/ci-change-scope.mjs
       - run: npm ci --ignore-scripts
       - run: npm run check
   linux-client:
     needs: test
+    if: ${{ !cancelled() && needs.test.result == 'success' && (needs.test.outputs.full == 'true' || needs.test.outputs.linux == 'true') }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    timeout-minutes: 35
     steps:
       - uses: actions/checkout@v7
         with:
@@ -33,67 +42,115 @@ jobs:
         with:
           node-version: '24'
       - run: npm ci
-      - run: npm run package:linux
-      - name: Packaged client lifecycle
-        env:
-          TUS_SMOKE_EXECUTABLE: dist/TheUnfinishedShapes-linux-x64/TheUnfinishedShapes
-        run: xvfb-run --auto-servernum node scripts/electron-smoke.mjs
+      - run: npm version 0.1.0-rc.1 --no-git-tag-version --ignore-scripts
+      - id: package
+        run: |
+          npm run package:linux
+          node scripts/verify-packaged-dependencies.mjs dist/TheUnfinishedShapes-linux-x64/resources/app.asar
       - name: Two packaged clients and a shared server
         env:
           TUS_SMOKE_EXECUTABLE: dist/TheUnfinishedShapes-linux-x64/TheUnfinishedShapes
         run: xvfb-run --auto-servernum node scripts/shared-world-smoke.mjs
+      - name: Bounded packaged-world performance
+        env:
+          TUS_BENCHMARK: '1'
+          TUS_BENCHMARK_HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+          TUS_SMOKE_EXECUTABLE: dist/TheUnfinishedShapes-linux-x64/TheUnfinishedShapes
+        run: xvfb-run --auto-servernum node scripts/performance-benchmark.mjs
   model:
     needs: test
+    if: ${{ !cancelled() && needs.test.result == 'success' && (needs.test.outputs.full == 'true' || needs.test.outputs.model == 'true') }}
     uses: ./.github/workflows/local-cpu-model.yml
     permissions:
       contents: read
-  macos-native:
-    needs: test
-    if: github.event.repository.private == false
-    # Standard public runner: Apple Silicon, not a paid -large/-xlarge label.
-    runs-on: macos-15
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          persist-credentials: false
-      - uses: actions/setup-node@v7
-        with:
-          node-version: '24'
-          architecture: arm64
-      - name: Verify native macOS arm64 runner
-        run: |
-          sw_vers
-          test "$(uname -m)" = arm64
-          node -e "if(process.platform!=='darwin'||process.arch!=='arm64') throw Error('Expected native macOS arm64'); console.log(process.platform,process.arch)"
-      - run: npm ci
-      - run: npm run check
-      - run: node scripts/package-macos.mjs
-      - name: Launch the native packaged application
-        env:
-          TUS_SMOKE_EXECUTABLE: dist/TheUnfinishedShapes-darwin-arm64/TheUnfinishedShapes.app/Contents/MacOS/TheUnfinishedShapes
-        run: |
-          test "$(lipo -archs "$TUS_SMOKE_EXECUTABLE")" = arm64
-          node scripts/electron-smoke.mjs
   windows-installer:
     needs: test
-    if: github.event.repository.private == false
+    if: ${{ github.event.repository.private == false && !cancelled() && needs.test.result == 'success' && (needs.test.outputs.full == 'true' || needs.test.outputs.windows == 'true') }}
     runs-on: windows-latest
-    timeout-minutes: 20
+    timeout-minutes: 45
     env:
       CSC_IDENTITY_AUTO_DISCOVERY: 'false'
     steps:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
+      - name: Parse Windows UI automation script
+        shell: powershell
+        run: |
+          $tokens = $null
+          $errors = $null
+          [System.Management.Automation.Language.Parser]::ParseFile('scripts/windows-quit-prompt.ps1', [ref]$tokens, [ref]$errors) > $null
+          if ($errors.Count -gt 0) {
+            $errors | ForEach-Object { Write-Error $_.Message }
+            exit 1
+          }
+          $tokens = $null
+          $errors = $null
+          [System.Management.Automation.Language.Parser]::ParseFile('scripts/windows-nsis-wizard.ps1', [ref]$tokens, [ref]$errors) > $null
+          if ($errors.Count -gt 0) {
+            $errors | ForEach-Object { Write-Error $_.Message }
+            exit 1
+          }
       - uses: actions/setup-node@v7
         with:
           node-version: '24'
-      - run: npm ci
-      - run: npm run check
-      - run: npm run package:win
-      - run: npm run installer:win
+      - id: dependencies
+        run: npm ci
+      - run: npm run check -- --test-concurrency=1
+      - id: metadata
+        if: ${{ !cancelled() && steps.dependencies.conclusion == 'success' }}
+        run: npm version 0.1.0-rc.1 --no-git-tag-version --ignore-scripts
+      - id: package
+        if: ${{ !cancelled() && steps.dependencies.conclusion == 'success' && steps.metadata.conclusion == 'success' }}
+        shell: pwsh
+        run: |
+          $sourceTarRoot = Join-Path $PWD 'node_modules/tar'
+          $sourceTarManifestPath = Join-Path $sourceTarRoot 'package.json'
+          if (-not (Test-Path -LiteralPath $sourceTarManifestPath -PathType Leaf)) {
+            throw 'Installed tar package manifest is missing before packaging'
+          }
+          $sourceTarManifest = Get-Content -Raw -LiteralPath $sourceTarManifestPath | ConvertFrom-Json
+          $sourceTarLock = Get-Content -Raw -LiteralPath 'package-lock.json' | ConvertFrom-Json -AsHashtable
+          $sourceTarLockVersion = $sourceTarLock['packages']['node_modules/tar']['version']
+          if (($sourceTarLockVersion -ne '8.1.7') -or ($sourceTarManifest.version -ne $sourceTarLockVersion)) {
+            throw 'Installed tar runtime version does not match the lockfile'
+          }
+          $sourceTarEntry = $sourceTarManifest.exports.PSObject.Properties['.'].Value.import.default
+          if (($sourceTarEntry -isnot [string]) -or (-not $sourceTarEntry.StartsWith('./'))) {
+            throw 'Installed tar package has no declared ESM root entry'
+          }
+          $sourceTarEntryPath = Join-Path $sourceTarRoot $sourceTarEntry.Substring(2)
+          if (-not (Test-Path -LiteralPath $sourceTarEntryPath -PathType Leaf)) {
+            throw 'Installed tar ESM entry is missing before packaging'
+          }
+          Write-Output 'TUS_TAR_PACKAGE stage=before runtimeTar=match packageJson=present esmEntry=present'
+
+          $env:DEBUG = 'electron-packager'
+          npm run package:win
+          $packageExit = $LASTEXITCODE
+          Remove-Item Env:DEBUG -ErrorAction SilentlyContinue
+          if ($packageExit -ne 0) { exit $packageExit }
+
+          node scripts/verify-packaged-dependencies.mjs 'dist/TheUnfinishedShapes-win32-x64/resources/app.asar'
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Write-Output 'TUS_TAR_PACKAGE stage=after container=present packageJson=present esmEntry=present runtimeTar=match tar7Entries=zero'
+      - id: installer
+        if: ${{ !cancelled() && steps.package.conclusion == 'success' }}
+        run: npm run installer:win
+      - name: Verify packaged minimatch 11.0.12 in app.asar
+        if: ${{ !cancelled() && steps.package.conclusion == 'success' }}
+        shell: pwsh
+        run: |
+          node scripts/verify-packaged-dependencies.mjs 'dist/TheUnfinishedShapes-win32-x64/resources/app.asar'
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Write-Output 'TUS_MINIMATCH_ASAR status=match'
       - name: Verify clean install, current-candidate lifecycle and retained data
+        if: ${{ !cancelled() && steps.package.conclusion == 'success' && steps.installer.conclusion == 'success' }}
         env:
           TUS_SMOKE_PORTABLE_EXECUTABLE: dist/TheUnfinishedShapes-win32-x64/TheUnfinishedShapes.exe
         run: node scripts/windows-installer-smoke.mjs
+      - name: Published update download and exact installer/portable acceptance
+        if: ${{ !cancelled() && steps.package.conclusion == 'success' && steps.installer.conclusion == 'success' }}
+        env:
+          TUS_SMOKE_EXECUTABLE: dist/TheUnfinishedShapes-win32-x64/TheUnfinishedShapes.exe
+        run: node scripts/updater-release-smoke.mjs

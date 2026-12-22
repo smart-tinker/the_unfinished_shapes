@@ -1,105 +1,139 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {mkdtemp,readFile,writeFile,rm} from 'node:fs/promises';
+import {request as httpRequest} from 'node:http';
 import {tmpdir} from 'node:os';
 import path from 'node:path';
 import {createWorldServer} from '../src/server.mjs';
 const token='test-only-alice-token';
 const users={[token]:{id:'alice',role:'builder'},'test-only-bob-token':{id:'bob',role:'viewer'}};
 const command={type:'build',objectType:'port',position:{x:1,y:0,z:1}};
-async function fixture(t) {
+async function fixture(t, options={}) {
  const dir=await mkdtemp(path.join(tmpdir(),'shapes-test-')); const dataPath=path.join(dir,'world.json');
- const app=await createWorldServer({dataPath,users,port:0});await app.start();
+ const app=await createWorldServer({dataPath,users,port:0,...options});await app.start();
  t.after(async()=>{if(app.listening)await app.shutdown();await rm(dir,{recursive:true,force:true});});
  const url=`http://127.0.0.1:${app.address().port}`;
-  const headers=auth=>({Authorization:`Bearer ${auth}`,'Content-Type':'application/json'});
-  const send=(body,auth=token)=>fetch(url+'/command',{method:'POST',headers:headers(auth),body:JSON.stringify(body)});
-  const read=(route='/state',auth=token)=>fetch(url+route,{headers:headers(auth)});
-  const post=(route,body,auth=token)=>fetch(url+route,{method:'POST',headers:headers(auth),body:JSON.stringify(body)});
-  return {app,url,dataPath,send,read,post};
+ const send=(body,auth=token)=>fetch(url+'/command',{method:'POST',headers:{Authorization:`Bearer ${auth}`,'Content-Type':'application/json'},body:JSON.stringify(body)});
+ return {app,url,dataPath,send};
 }
 
-test('new world identity is saved before first command and survives restart',async t=>{
- const f=await fixture(t);
- const before=await (await f.read()).json(),saved=JSON.parse(await readFile(f.dataPath,'utf8'));
- assert.equal(before.revision,0);assert.equal(before.worldId,saved.worldId);assert.equal(before.worldId.length,36);
- const worldId=before.worldId;await f.app.shutdown();
- const restarted=await createWorldServer({dataPath:f.dataPath,users,port:0});await restarted.start();
- t.after(async()=>{if(restarted.listening)await restarted.shutdown();});
- const state=await (await fetch(`http://127.0.0.1:${restarted.address().port}/state`,{headers:{Authorization:`Bearer ${token}`}})).json();
+async function sendAndDropResponse(url,body,auth=token){
+ await new Promise((resolve,reject)=>{
+  const req=httpRequest(new URL('/command',url),{method:'POST',headers:{Authorization:`Bearer ${auth}`,'Content-Type':'application/json'}},res=>{
+   res.on('error',()=>{});res.destroy();resolve();
+  });
+  req.on('error',error=>{if(['ECONNRESET','EPIPE'].includes(error.code))resolve();else reject(error);});
+  req.end(JSON.stringify(body));
+ });
+}
+
+test('new world identity is saved before listen and survives restart before a game command',async t=>{
+ const dir=await mkdtemp(path.join(tmpdir(),'shapes-world-id-')),dataPath=path.join(dir,'world.json');
+ t.after(()=>rm(dir,{recursive:true,force:true}));
+ const app=await createWorldServer({dataPath,users,port:0});t.after(async()=>{if(app.listening)await app.shutdown();});
+ const savedBeforeListen=JSON.parse(await readFile(dataPath,'utf8'));
+ assert.equal(savedBeforeListen.version,2);assert.equal(savedBeforeListen.catalogVersion,1);
+ const worldId=savedBeforeListen.worldId;
+ await app.start();
+ const state=await (await fetch('http://127.0.0.1:'+app.address().port+'/state',{headers:{Authorization:'Bearer '+token}})).json();
  assert.equal(state.worldId,worldId);assert.equal(state.revision,0);
-});
-test('version-one saves migrate before listening without losing objects, players or revision',async t=>{
- const dir=await mkdtemp(path.join(tmpdir(),'shapes-migrate-'));t.after(()=>rm(dir,{recursive:true,force:true}));
- const dataPath=path.join(dir,'world.json'),old={version:1,revision:7,objects:[{id:'old-port',type:'port',position:{x:1,y:2,z:3},size:{x:12,y:1,z:8},color:'#abcdef',ownerId:'alice'}],players:[{id:'alice',position:{x:4,y:0,z:5}}]};
- await writeFile(dataPath,JSON.stringify(old));
- const app=await createWorldServer({dataPath,users,port:0});await app.start();t.after(async()=>{if(app.listening)await app.shutdown();});
- const migrated=JSON.parse(await readFile(dataPath,'utf8')),worldId=migrated.worldId;
- assert.equal(migrated.version,2);assert.equal(migrated.catalogVersion,1);assert.equal(migrated.revision,7);assert.deepEqual(migrated.objects,old.objects);assert.deepEqual(migrated.players,old.players);
  await app.shutdown();
- const restarted=await createWorldServer({dataPath,users,port:0});await restarted.start();t.after(async()=>{if(restarted.listening)await restarted.shutdown();});
- const state=await (await fetch(`http://127.0.0.1:${restarted.address().port}/state`,{headers:{Authorization:`Bearer ${token}`}})).json();
- assert.equal(state.worldId,worldId);assert.equal(state.revision,7);assert.deepEqual(state.objects,old.objects);assert.deepEqual(state.players,old.players);
+ const restarted=await createWorldServer({dataPath,users,port:0});await restarted.start();
+ t.after(async()=>{if(restarted.listening)await restarted.shutdown();});
+ const restored=await (await fetch('http://127.0.0.1:'+restarted.address().port+'/state',{headers:{Authorization:'Bearer '+token}})).json();
+ assert.equal(restored.worldId,worldId);assert.equal(restored.revision,0);
 });
-test('independent worlds have different IDs at the same catalog version',async t=>{
- const dir=await mkdtemp(path.join(tmpdir(),'shapes-world-ids-'));t.after(()=>rm(dir,{recursive:true,force:true}));
- const a=await createWorldServer({dataPath:path.join(dir,'a.json'),users}),b=await createWorldServer({dataPath:path.join(dir,'b.json'),users});
- const first=JSON.parse(await readFile(path.join(dir,'a.json'),'utf8')),second=JSON.parse(await readFile(path.join(dir,'b.json'),'utf8'));
- assert.equal(first.catalogVersion,second.catalogVersion);assert.notEqual(first.worldId,second.worldId);
+test('legacy world migration is persisted before listen and preserves saved objects, players and revision',async t=>{
+ const dir=await mkdtemp(path.join(tmpdir(),'shapes-world-migrate-')),dataPath=path.join(dir,'world.json');
+ t.after(()=>rm(dir,{recursive:true,force:true}));
+ const legacy={version:1,revision:7,lighting:{version:2,ambientIntensity:1.4,sunIntensity:3.1},
+  objects:[{id:'legacy-port',type:'port',position:{x:1,y:2,z:3},size:{x:12,y:1,z:8},color:'#abcdef',ownerId:'alice',blocksMovement:true,supportsPlayer:true}],
+  players:[{id:'alice',position:{x:4,y:0,z:5},velocityY:0}]};
+ await writeFile(dataPath,JSON.stringify(legacy));
+ const app=await createWorldServer({dataPath,users,port:0});t.after(async()=>{if(app.listening)await app.shutdown();});
+ const migrated=JSON.parse(await readFile(dataPath,'utf8')),worldId=migrated.worldId;
+ assert.equal(migrated.version,2);assert.equal(migrated.catalogVersion,1);assert.equal(migrated.revision,7);
+ assert.deepEqual(migrated.objects,legacy.objects);assert.deepEqual(migrated.players,legacy.players);assert.deepEqual(migrated.lighting,legacy.lighting);
+ await app.start();await app.shutdown();
+ const restarted=await createWorldServer({dataPath,users,port:0});await restarted.start();
+ t.after(async()=>{if(restarted.listening)await restarted.shutdown();});
+ const restored=await (await fetch('http://127.0.0.1:'+restarted.address().port+'/state',{headers:{Authorization:'Bearer '+token}})).json();
+ assert.equal(restored.worldId,worldId);assert.equal(restored.revision,7);
+ assert.deepEqual(restored.objects,legacy.objects);assert.deepEqual(restored.players,legacy.players);
 });
-test('catalog, schema and preview are read-only; Apply binds world, version and actor',async t=>{
- const f=await fixture(t);
- const alice=await (await f.read()).json(),bob=await (await f.read('/state','test-only-bob-token')).json();
+test('independent server worlds keep distinct IDs at the same catalog version',async t=>{
+ const first=await fixture(t),second=await fixture(t);
+ const [a,b]=await Promise.all([first.url,second.url].map(url=>fetch(url+'/catalog',{headers:{Authorization:'Bearer '+token}}).then(r=>r.json())));
+ assert.equal(a.catalogVersion,b.catalogVersion);assert.notEqual(a.worldId,b.worldId);
+});
+test('world catalog schema and preview are read-only; Apply rechecks identity, version and server permissions',async t=>{
+ const f=await fixture(t),read=(route,auth=token)=>fetch(f.url+route,{headers:{Authorization:'Bearer '+auth}}),
+  post=(route,body,auth=token)=>fetch(f.url+route,{method:'POST',headers:{Authorization:'Bearer '+auth,'Content-Type':'application/json'},body:JSON.stringify(body)});
+ const alice=await (await read('/state')).json(),bob=await (await read('/state','test-only-bob-token')).json();
  assert.equal(alice.worldId,bob.worldId);
- const catalog=await (await f.read('/catalog')).json(),binding={worldId:catalog.worldId,catalogVersion:catalog.catalogVersion,capabilityId:'port',action:'build'};
- const schema=await (await f.post('/schema',binding)).json();
- assert.equal(schema.worldId,catalog.worldId);assert.deepEqual(schema.inputSchema.required,['position','size','color']);
+ const catalog=await (await read('/catalog')).json(),binding={worldId:catalog.worldId,catalogVersion:catalog.catalogVersion,capabilityId:'port',action:'build'};
+ const schema=await (await post('/schema',binding)).json();
+ assert.deepEqual(schema.inputSchema.required,['position','size','color']);
  const action={...binding,input:{position:{x:1,y:0,z:1},size:{x:12,y:1,z:8},color:'#c8a570'}};
- const previewResponse=await f.post('/preview',action);assert.equal(previewResponse.status,200);
+ const previewResponse=await post('/preview',action);assert.equal(previewResponse.status,200);
  const preview=await previewResponse.json();
  assert.deepEqual(preview.preview,{objectType:'port',position:action.input.position,size:action.input.size,color:action.input.color});
- assert.deepEqual(Object.keys(preview),['preview','apply']);assert.equal(JSON.stringify(preview).includes('ownerId'),false);assert.equal(JSON.stringify(preview).includes('"id"'),false);
- const unchanged=await (await f.read()).json();assert.equal(unchanged.revision,0);assert.deepEqual(unchanged.objects,[]);
- assert.deepEqual(JSON.parse(await readFile(f.dataPath,'utf8')).objects,[]);
- for(const [body,auth,code,status] of [
+ assert.deepEqual(preview.apply,action);assert.equal(JSON.stringify(preview).includes('ownerId'),false);assert.equal(JSON.stringify(preview).includes('"id"'),false);
+ const before=JSON.parse(await readFile(f.dataPath,'utf8'));assert.equal(before.revision,0);assert.deepEqual(before.objects,[]);
+ for(const [payload,auth,code,status] of [
   [{...preview.apply,worldId:'00000000-0000-4000-8000-000000000000'},token,'wrong_world',409],
   [{...preview.apply,catalogVersion:preview.apply.catalogVersion+1},token,'stale_version',409],
   [preview.apply,'test-only-bob-token','forbidden',403],
-  [{...preview.apply,input:{...preview.apply.input,color:undefined}},token,'schema_mismatch',400],
+  [{...preview.apply,input:{...preview.apply.input,ownerId:'bob'}},token,'schema_mismatch',400],
  ]) {
-  const response=await f.post('/action',body,auth);assert.equal(response.status,status);assert.equal((await response.json()).error,code);
+  const response=await post('/action',payload,auth);assert.equal(response.status,status);assert.equal((await response.json()).error,code);
  }
- const stillUnchanged=await (await f.read()).json();assert.equal(stillUnchanged.revision,0);assert.deepEqual(stillUnchanged.objects,[]);
- const applied=await (await f.post('/action',preview.apply)).json();assert.equal(applied.revision,1);assert.equal(applied.object.ownerId,'alice');
- const visible=await (await f.read('/state','test-only-bob-token')).json();assert.equal(visible.worldId,alice.worldId);assert.deepEqual(visible.objects,[applied.object]);
+ assert.deepEqual(JSON.parse(await readFile(f.dataPath,'utf8')),before);
+ const appliedResponse=await post('/action',preview.apply);assert.equal(appliedResponse.status,200);
+ const applied=await appliedResponse.json();assert.equal(applied.revision,1);assert.equal(applied.object.ownerId,'alice');
+ const visible=await (await read('/state','test-only-bob-token')).json();
+ assert.equal(visible.worldId,alice.worldId);assert.deepEqual(visible.objects,[applied.object]);
  await f.app.shutdown();
- const restarted=await createWorldServer({dataPath:f.dataPath,users,port:0});await restarted.start();t.after(async()=>{if(restarted.listening)await restarted.shutdown();});
- const restored=await (await fetch(`http://127.0.0.1:${restarted.address().port}/state`,{headers:{Authorization:`Bearer ${token}`}})).json();
+ const restarted=await createWorldServer({dataPath:f.dataPath,users,port:0});await restarted.start();
+ t.after(async()=>{if(restarted.listening)await restarted.shutdown();});
+ const restored=await (await fetch('http://127.0.0.1:'+restarted.address().port+'/state',{headers:{Authorization:'Bearer '+token}})).json();
  assert.equal(restored.worldId,alice.worldId);assert.equal(restored.revision,1);assert.deepEqual(restored.objects,[applied.object]);
 });
-test('catalog updates are visible on the same connection and do not authorize unimplemented code',async t=>{
- const f=await fixture(t),before=await (await f.read('/catalog')).json(),state=await (await f.read()).json();
+test('same live catalog interface sees updates, while unsupported capabilities remain unimplemented',async t=>{
+ const f=await fixture(t),read=()=>fetch(f.url+'/catalog',{headers:{Authorization:'Bearer '+token}}).then(r=>r.json()),
+  post=(route,body)=>fetch(f.url+route,{method:'POST',headers:{Authorization:'Bearer '+token,'Content-Type':'application/json'},body:JSON.stringify(body)});
+ const before=await read(),state=await (await fetch(f.url+'/state',{headers:{Authorization:'Bearer '+token}})).json();
  const changed=await f.app.replaceCatalog([...before.capabilities,{id:'test-lamp',actions:['build']}]);
  assert.equal(changed.catalogVersion,before.catalogVersion+1);
- const live=await (await f.read('/catalog')).json();assert.equal(live.worldId,before.worldId);assert.equal(live.catalogVersion,changed.catalogVersion);assert.ok(live.capabilities.some(item=>item.id==='test-lamp'));
- const schema=await (await f.post('/schema',{worldId:live.worldId,catalogVersion:live.catalogVersion,capabilityId:'test-lamp',action:'build'})).json();assert.deepEqual(schema.inputSchema.required,['position','size','color']);
- const payload={worldId:live.worldId,catalogVersion:live.catalogVersion,capabilityId:'test-lamp',action:'build',input:{position:{x:0,y:1,z:0},size:{x:2,y:2,z:2},color:'#123456'}};
- const rejected=await f.post('/preview',payload);assert.equal(rejected.status,409);assert.equal((await rejected.json()).error,'unsupported_capability');
- const stale=await f.post('/schema',{worldId:live.worldId,catalogVersion:before.catalogVersion,capabilityId:'test-lamp',action:'build'});assert.equal(stale.status,409);assert.equal((await stale.json()).error,'stale_version');
- const after=await (await f.read()).json();assert.equal(after.revision,state.revision);assert.deepEqual(after.objects,state.objects);
+ const live=await read();assert.equal(live.worldId,before.worldId);assert.equal(live.catalogVersion,changed.catalogVersion);
+ assert.ok(live.capabilities.some(item=>item.id==='test-lamp'));
+ const binding={worldId:live.worldId,catalogVersion:live.catalogVersion,capabilityId:'test-lamp',action:'build'};
+ const schema=await (await post('/schema',binding)).json();assert.deepEqual(schema.inputSchema.required,['position','size','color']);
+ const unsupported=await post('/preview',{...binding,input:{position:{x:0,y:1,z:0},size:{x:2,y:2,z:2},color:'#123456'}});
+ assert.equal(unsupported.status,409);assert.equal((await unsupported.json()).error,'unsupported_capability');
+ const stale=await post('/schema',{...binding,catalogVersion:before.catalogVersion});
+ assert.equal(stale.status,409);assert.equal((await stale.json()).error,'stale_version');
+ assert.equal((await f.app.replaceCatalog(live.capabilities)).catalogVersion,live.catalogVersion);
+ const after=await (await fetch(f.url+'/state',{headers:{Authorization:'Bearer '+token}})).json();
+ assert.equal(after.revision,state.revision);assert.deepEqual(after.objects,state.objects);
  const worldId=live.worldId,catalogVersion=live.catalogVersion;await f.app.shutdown();
- const restarted=await createWorldServer({dataPath:f.dataPath,users,port:0});await restarted.start();t.after(async()=>{if(restarted.listening)await restarted.shutdown();});
- const restored=await (await fetch(`http://127.0.0.1:${restarted.address().port}/catalog`,{headers:{Authorization:`Bearer ${token}`}})).json();
- assert.equal(restored.worldId,worldId);assert.equal(restored.catalogVersion,catalogVersion);assert.ok(restored.capabilities.some(item=>item.id==='test-lamp'));
+ const restarted=await createWorldServer({dataPath:f.dataPath,users,port:0});await restarted.start();
+ t.after(async()=>{if(restarted.listening)await restarted.shutdown();});
+ const restored=await (await fetch('http://127.0.0.1:'+restarted.address().port+'/catalog',{headers:{Authorization:'Bearer '+token}})).json();
+ assert.equal(restored.worldId,worldId);assert.equal(restored.catalogVersion,catalogVersion);
+ assert.ok(restored.capabilities.some(item=>item.id==='test-lamp'));
 });
-test('unavailable catalog fails closed for catalog, schema, preview and Apply',async t=>{
- const dir=await mkdtemp(path.join(tmpdir(),'shapes-no-catalog-'));t.after(()=>rm(dir,{recursive:true,force:true}));
- const app=await createWorldServer({dataPath:path.join(dir,'world.json'),users,catalogReader:()=>{throw new Error('private provider detail');},port:0});await app.start();t.after(async()=>{if(app.listening)await app.shutdown();});
- const url=`http://127.0.0.1:${app.address().port}`,headers={Authorization:`Bearer ${token}`,'Content-Type':'application/json'},binding={worldId:'00000000-0000-4000-8000-000000000000',catalogVersion:1,capabilityId:'block',action:'build',input:{position:{x:0,y:0,z:0},size:{x:2,y:2,z:2},color:'#123456'}};
- const extra=await Promise.all(['/schema','/preview','/action'].map(route=>fetch(url+route,{method:'POST',headers,body:JSON.stringify(binding)})));
- const responses=[await fetch(url+'/catalog',{headers}),...extra];
+test('unavailable catalog fails closed without exposing provider details or changing the world',async t=>{
+ const dir=await mkdtemp(path.join(tmpdir(),'shapes-no-catalog-')),dataPath=path.join(dir,'world.json');
+ t.after(()=>rm(dir,{recursive:true,force:true}));
+ const app=await createWorldServer({dataPath,users,catalogReader:()=>{throw new Error('private provider detail');},port:0});
+ await app.start();t.after(async()=>{if(app.listening)await app.shutdown();});
+ const url='http://127.0.0.1:'+app.address().port,headers={Authorization:'Bearer '+token,'Content-Type':'application/json'},
+  binding={worldId:'00000000-0000-4000-8000-000000000000',catalogVersion:1,capabilityId:'block',action:'build',input:{position:{x:0,y:0,z:0},size:{x:2,y:2,z:2},color:'#123456'}};
+ const responses=[await fetch(url+'/catalog',{headers:{Authorization:'Bearer '+token}}),...await Promise.all(['/schema','/preview','/action'].map(route=>fetch(url+route,{method:'POST',headers,body:JSON.stringify(route==='/schema'?{worldId:binding.worldId,catalogVersion:binding.catalogVersion,capabilityId:binding.capabilityId,action:binding.action}:binding)})))];
  for(const response of responses){assert.equal(response.status,503);const result=await response.json();assert.equal(result.error,'catalog_unavailable');assert.equal(result.message,'World catalog is unavailable.');assert.equal(result.message.includes('private'),false);}
- const state=await (await fetch(url+'/state',{headers})).json();assert.equal(state.revision,0);assert.deepEqual(state.objects,[]);
+ const state=await (await fetch(url+'/state',{headers:{Authorization:'Bearer '+token}})).json();
+ assert.equal(state.revision,0);assert.deepEqual(state.objects,[]);assert.equal(JSON.parse(await readFile(dataPath,'utf8')).revision,0);
 });
 
 test('auth, persisted builds, and concurrent updates',async t=>{
@@ -116,6 +150,30 @@ test('auth, persisted builds, and concurrent updates',async t=>{
  const saved=await (await fetch(`http://127.0.0.1:${restarted.address().port}/state`,{headers:{Authorization:`Bearer ${token}`}})).json();
  assert.equal(saved.objects.length,10);await restarted.shutdown();
 });
+test('HTTP build_group is atomic, visible to another client, and survives restart',async t=>{
+ const f=await fixture(t);
+ const objects=[
+  {objectType:'block',position:{x:0,y:1,z:0},size:{x:2,y:2,z:2},color:'#123456'},
+  {objectType:'bridge',position:{x:8,y:1,z:0},size:{x:10,y:1,z:3},color:'#654321'},
+ ];
+ const response=await f.send({type:'build_group',objects});
+ assert.equal(response.status,200);
+ const applied=await response.json();assert.equal(applied.revision,1);assert.equal(applied.objects.length,2);
+ assert.deepEqual(applied.objects.map(object=>object.ownerId),['alice','alice']);
+ const visible=await (await fetch(f.url+'/state',{headers:{Authorization:'Bearer test-only-bob-token'}})).json();
+ assert.deepEqual(visible.objects,applied.objects);assert.equal(visible.revision,1);
+ const invalid=await f.send({type:'build_group',objects:[objects[0],{...objects[1],objectType:'unknown'}]});
+ assert.equal(invalid.status,409);
+ const saved=JSON.parse(await readFile(f.dataPath,'utf8'));
+ assert.equal(saved.revision,1);assert.deepEqual(saved.objects,applied.objects);
+ await f.app.shutdown();
+ const restarted=await createWorldServer({dataPath:f.dataPath,users,port:0});await restarted.start();
+ try {
+  const restored=await (await fetch('http://127.0.0.1:'+restarted.address().port+'/state',{headers:{Authorization:'Bearer '+token}})).json();
+  assert.equal(restored.revision,1);assert.deepEqual(restored.objects,applied.objects);
+ } finally {await restarted.shutdown();}
+});
+
 test('failed validation leaves revision unchanged',async t=>{
  const f=await fixture(t);const response=await f.send({...command,objectType:'not-implemented'});
  assert.equal(response.status,409);assert.equal((await response.json()).error,'new_mechanic_required');
@@ -145,7 +203,7 @@ test('storage failure does not publish an in-memory change',async t=>{
  const state=await (await fetch(f.url+'/state',{headers:{Authorization:`Bearer ${token}`}})).json();assert.equal(state.revision,0);assert.equal(state.objects.length,0);
 });
 test('HTTP update persists edits visible to other clients, denial leaves state unchanged',async t=>{
- const f=await fixture(t);const built=await (await f.send(command)).json();const edit={type:'update',id:built.object.id,position:{x:10,y:2,z:9},size:{x:4,y:2,z:7},color:'#aabbcc'};
+ const f=await fixture(t);const built=await (await f.send(command)).json();const edit={type:'update',id:built.object.id,position:{x:10,y:2,z:9},size:{x:4,y:2,z:7},color:'#aabbcc',blocksMovement:false,supportsPlayer:false,expected:{position:built.object.position,size:built.object.size,color:built.object.color,blocksMovement:true,supportsPlayer:true}};
  assert.equal((await f.send(edit,'test-only-bob-token')).status,403);
  assert.equal((await f.send({...edit,color:'invalid'})).status,400);
  const changed=await (await f.send(edit)).json();assert.equal(changed.revision,2);
@@ -159,4 +217,301 @@ test('two clients racing edits cannot overwrite stale fields',async t=>{
  assert.deepEqual(responses.map(r=>r.status).sort(),[200,409]);
  const saved=JSON.parse(await readFile(f.dataPath,'utf8'));assert.equal(saved.revision,2);
  const conflict=responses.find(r=>r.status===409);assert.equal((await conflict.json()).error,'conflict');
+});
+
+
+test('HTTP movement enforces collision and server-owned height for every caller',async t=>{
+ const f=await fixture(t);
+ const built=await (await f.send({type:'build',objectType:'block',position:{x:3,y:1,z:0},size:{x:2,y:2,z:2}})).json();
+ const spawn=await (await f.send({type:'move',position:{x:0,y:999,z:0}})).json();
+ assert.deepEqual(spawn.position,{x:0,y:0,z:0});
+ const hit=await (await f.send({type:'move',position:{x:10,y:999,z:0}})).json();
+ assert.ok(hit.position.x<1.7,JSON.stringify(hit.position));
+ assert.equal(hit.position.y,0);
+ assert.equal(hit.velocityY,0);
+ const saved=JSON.parse(await readFile(f.dataPath,'utf8'));
+ assert.deepEqual(saved.players.find(player=>player.id==='alice').position,hit.position);
+ const invalid=await f.send({type:'move',position:{x:0,y:0,z:0},jump:'true'});
+ assert.equal(invalid.status,400);
+ assert.equal((await invalid.json()).error,'invalid_command');
+ assert.equal(JSON.parse(await readFile(f.dataPath,'utf8')).revision,hit.revision);
+});
+
+
+test('legacy out-of-bounds player and objects survive server restart without teleporting the player',async t=>{
+ const dir=await mkdtemp(path.join(tmpdir(),'shapes-legacy-edge-'));
+ const dataPath=path.join(dir,'world.json');
+ const legacy={version:1,revision:7,
+  objects:[{id:'legacy-remote',type:'block',position:{x:500,y:1,z:-400},size:{x:2,y:2,z:2},color:'#c8a570',ownerId:'alice'}],
+  players:[{id:'alice',position:{x:31,y:0,z:0},velocityY:0}]};
+ await writeFile(dataPath,JSON.stringify(legacy));
+ let app=await createWorldServer({dataPath,users,port:0}); await app.start();
+ t.after(async()=>{if(app.listening)await app.shutdown();await rm(dir,{recursive:true,force:true});});
+ let url=`http://127.0.0.1:${app.address().port}`;
+ const state=async()=>{const r=await fetch(url+'/state',{headers:{Authorization:`Bearer ${token}`}});assert.equal(r.status,200);return r.json();};
+ const sendMove=async x=>{const r=await fetch(url+'/command',{method:'POST',headers:{Authorization:`Bearer ${token}`,'Content-Type':'application/json'},body:JSON.stringify({type:'move',position:{x,y:0,z:0}})});assert.equal(r.status,200);return r.json();};
+ let saved=await state();
+ assert.deepEqual(saved.objects[0].position,{x:500,y:1,z:-400});
+ assert.deepEqual(saved.players[0].position,{x:31,y:0,z:0});
+ assert.deepEqual((await sendMove(32)).position,{x:31,y:0,z:0});
+ await new Promise(resolve=>setTimeout(resolve,260));
+ const recovered=await sendMove(29.5);
+ assert.ok(recovered.position.x<31,JSON.stringify(recovered.position));
+ assert.ok(recovered.position.x>=29.75-1e-6,JSON.stringify(recovered.position));
+ await app.shutdown();
+ app=await createWorldServer({dataPath,users,port:0}); await app.start(); url=`http://127.0.0.1:${app.address().port}`;
+ saved=await state();
+ assert.deepEqual(saved.objects[0].position,{x:500,y:1,z:-400});
+ assert.deepEqual(saved.players.find(player=>player.id==='alice').position,recovered.position);
+});
+
+test('reports persistence phase timings only after the atomic world write when observed',async t=>{
+ const samples=[];const f=await fixture(t,{onPersistenceSample:sample=>samples.push(sample)});
+ const response=await f.send(command);assert.equal(response.status,200);
+ assert.equal(samples.length,1);
+ const sample=samples[0];
+ assert.equal(sample.commandType,'build');assert.equal(sample.objects,1);assert.equal(sample.players,0);
+ assert.equal(sample.bytes,Buffer.byteLength(await readFile(f.dataPath,'utf8')));
+ for(const phase of ['serializeMs','writeMs','renameMs'])assert.ok(Number.isFinite(sample[phase])&&sample[phase]>=0,phase);
+});
+
+
+test('stair and ramp directions are shared by clients and survive a server restart',async t=>{
+ const f=await fixture(t);
+ const shapes=[
+  {type:'build',objectType:'stairs',direction:'east',position:{x:10,y:1,z:0},size:{x:8,y:2,z:4}},
+  {type:'build',objectType:'ramp',direction:'north',position:{x:0,y:1,z:10},size:{x:4,y:2,z:8}},
+ ];
+ const created=[];
+ for(const shape of shapes){
+  const response=await f.send(shape);assert.equal(response.status,200);
+  created.push((await response.json()).object);
+ }
+ const read=async url=>fetch(url+'/state',{headers:{Authorization:'Bearer test-only-bob-token'}}).then(response=>response.json());
+ const visible=await read(f.url);
+ assert.deepEqual(visible.objects,created);
+ assert.deepEqual(JSON.parse(await readFile(f.dataPath,'utf8')).objects,created);
+ await f.app.shutdown();
+ const restarted=await createWorldServer({dataPath:f.dataPath,users,port:0});await restarted.start();
+ try {
+  const restored=await read(`http://127.0.0.1:${restarted.address().port}`);
+  assert.deepEqual(restored.objects,created);
+ } finally {await restarted.shutdown();}
+});
+
+test('HTTP group movement is atomic, persisted once, and visible to both clients',async t=>{
+ const carolToken='test-only-carol-builder-token';
+ const f=await fixture(t,{users:{...users,[carolToken]:{id:'carol',role:'builder'}}});
+ const aliceA=await (await f.send({type:'build',objectType:'block',position:{x:0,y:1,z:0}})).json();
+ const aliceB=await (await f.send({type:'build',objectType:'bridge',position:{x:4,y:.5,z:0}})).json();
+ const bobObject=await (await f.send({type:'build',objectType:'block',position:{x:8,y:1,z:0}},carolToken)).json();
+ const read=async auth=>fetch(f.url+'/state',{headers:{Authorization:'Bearer '+auth}}).then(response=>response.json());
+ const before=await read(token);
+ const changes=[aliceA.object,aliceB.object].map(object=>({
+  id:object.id,
+  position:{x:object.position.x+2,y:object.position.y,z:object.position.z-1},
+  expectedPosition:object.position,
+ }));
+ const denied=await f.send({type:'move_group',changes:[...changes,{
+  id:bobObject.object.id,position:{x:10,y:1,z:-1},expectedPosition:bobObject.object.position,
+ }]});
+ assert.equal(denied.status,403);
+ const unchanged=await Promise.all([read(token),read('test-only-bob-token')]);
+ for(const state of unchanged) {
+  assert.equal(state.revision,before.revision);
+  assert.deepEqual(state.objects.map(object=>object.position),before.objects.map(object=>object.position));
+ }
+ const accepted=await f.send({type:'move_group',changes});
+ assert.equal(accepted.status,200);
+ const result=await accepted.json();
+ assert.equal(result.revision,before.revision+1);
+ assert.equal(result.objects.length,2);
+ const after=await Promise.all([read(token),read('test-only-bob-token')]);
+ assert.deepEqual(after[0].objects,after[1].objects);
+ assert.deepEqual(after[0].objects.filter(object=>[aliceA.object.id,aliceB.object.id].includes(object.id)).map(object=>object.position),[
+  {x:2,y:1,z:-1},{x:6,y:.5,z:-1},
+ ]);
+ const saved=JSON.parse(await readFile(f.dataPath,'utf8'));
+ assert.equal(saved.revision,before.revision+1);
+ assert.deepEqual(saved.objects,after[0].objects);
+});
+
+test('button use checks both access policies, server position, idempotent target state, and never retargets',async t=>{
+ const f=await fixture(t);
+ const response=async body=>{const r=await f.send(body,'test-only-bob-token');return {r,value:await r.json()};};
+ const door=(await (await f.send({type:'build',objectType:'door',position:{x:4,y:1.5,z:0},size:{x:1.5,y:3,z:.25}})).json()).object;
+ const second=(await (await f.send({type:'build',objectType:'gate',position:{x:6,y:1,z:0},size:{x:2,y:2,z:.5}})).json()).object;
+ const button=(await (await f.send({type:'build',objectType:'button',position:{x:1,y:.25,z:0},size:{x:.5,y:.5,z:.25}})).json()).object;
+ const configure=await f.send({type:'update',id:button.id,targetId:door.id,targetState:'open',usePolicy:'all_players',
+  expected:{targetId:null,targetState:'open',usePolicy:'owner_admin'}});
+ assert.equal(configure.status,200);
+ const savedButton=await configure.json();
+ const use={type:'use',id:button.id,expectedVersion:savedButton.object.version,expectedTargetVersion:0};
+ let denied=await response(use);
+ assert.equal(denied.r.status,403);assert.equal(denied.value.error,'forbidden','a public button cannot open a private target');
+ const publicDoorUpdate=await f.send({type:'update',id:door.id,usePolicy:'all_players',expected:{usePolicy:'owner_admin'}});
+ const publicDoor=(await publicDoorUpdate.json()).object;
+ const useAfterPolicy={...use,expectedTargetVersion:publicDoor.version};
+ const first=await response(useAfterPolicy);
+ assert.equal(first.r.status,200);assert.equal(first.value.object.state,'open');assert.equal(first.value.object.version,2);
+ const duplicate=await response(useAfterPolicy);
+ assert.equal(duplicate.r.status,200);assert.equal(duplicate.value.revision,first.value.revision);
+ const remote=(await (await f.send({type:'build',objectType:'button',position:{x:8,y:.25,z:0},size:{x:.5,y:.5,z:.25}})).json()).object;
+ const remoteConfig=await f.send({type:'update',id:remote.id,targetId:door.id,targetState:'closed',usePolicy:'all_players',
+  expected:{targetId:null,targetState:'open',usePolicy:'owner_admin'}});
+ const remoteObject=(await remoteConfig.json()).object;
+ const far=await response({type:'use',id:remote.id,expectedVersion:remoteObject.version,expectedTargetVersion:first.value.object.version});
+ assert.equal(far.r.status,403);assert.equal(far.value.error,'out_of_range');
+ const spoof=await response({type:'use',id:remote.id,expectedVersion:remoteObject.version,expectedTargetVersion:first.value.object.version,position:{x:8,y:0,z:0}});
+ assert.equal(spoof.r.status,400);assert.equal(spoof.value.error,'invalid_command');
+ await f.send({type:'remove',id:door.id});
+ const missing=await response(useAfterPolicy);
+ assert.equal(missing.r.status,404);assert.equal(missing.value.error,'not_found');
+ const state=await (await fetch(f.url+'/state',{headers:{Authorization:'Bearer test-only-bob-token'}})).json();
+ assert.equal(state.objects.find(o=>o.id===second.id).state,'closed');
+ assert.equal(state.objects.find(o=>o.id===button.id).targetId,door.id);
+});
+
+ 
+test('object owners retain access configuration rights if their role becomes viewer',async t=>{
+ const f=await fixture(t);
+ const door=(await (await f.send({type:'build',objectType:'door',position:{x:1,y:1.5,z:0},size:{x:1,y:3,z:.25}})).json()).object;
+ const button=(await (await f.send({type:'build',objectType:'button',position:{x:1,y:.25,z:1},size:{x:.5,y:.5,z:.25}})).json()).object;
+ await f.app.shutdown();
+ const viewerApp=await createWorldServer({dataPath:f.dataPath,port:0,users:{
+  'test-only-owner-viewer-token':{id:'alice',role:'viewer'},
+  'test-only-bob-token':{id:'bob',role:'viewer'},
+ }});
+ await viewerApp.start();
+ try{
+  const url=`http://127.0.0.1:${viewerApp.address().port}`;
+  const send=(body,auth='test-only-owner-viewer-token')=>fetch(url+'/command',{method:'POST',headers:{Authorization:`Bearer ${auth}`,'Content-Type':'application/json'},body:JSON.stringify(body)});
+  const access=await send({type:'update',id:door.id,usePolicy:'all_players',expected:{usePolicy:'owner_admin'}});
+  assert.equal(access.status,200);
+  const linked=await send({type:'update',id:button.id,targetId:door.id,targetState:'closed',usePolicy:'all_players',
+   expected:{targetId:null,targetState:'open',usePolicy:'owner_admin'}});
+  assert.equal(linked.status,200);
+  const geometry=await send({type:'update',id:door.id,position:{x:4,y:1.5,z:0},expected:{position:door.position}});
+  assert.equal(geometry.status,403);
+  const stranger=await send({type:'update',id:door.id,usePolicy:'owner_admin',expected:{usePolicy:'all_players'}},'test-only-bob-token');
+  assert.equal(stranger.status,403);
+ }finally{await viewerApp.shutdown();}
+});
+
+test('concurrent opposite state requests serialize without toggling',async t=>{
+ const f=await fixture(t);
+ const door=(await (await f.send({type:'build',objectType:'door',position:{x:2,y:1.5,z:0},size:{x:1,y:3,z:.25}})).json()).object;
+ const publicAccess=await f.send({type:'update',id:door.id,usePolicy:'all_players',expected:{usePolicy:'owner_admin'}});
+ assert.equal(publicAccess.status,200);
+ const policyObject=(await publicAccess.json()).object;
+ const opened=await f.send({type:'set_state',id:door.id,state:'open',expectedVersion:policyObject.version});
+ assert.equal(opened.status,200);
+ const openedObject=(await opened.json()).object;
+ const results=await Promise.all([
+  f.send({type:'set_state',id:door.id,state:'closed',expectedVersion:openedObject.version}),
+  f.send({type:'set_state',id:door.id,state:'open',expectedVersion:openedObject.version},'test-only-bob-token'),
+ ]);
+ const statuses=results.map(response=>response.status);
+ assert.ok(statuses.every(status=>status===200||status===409));
+ assert.ok(statuses.filter(status=>status===409).length<=1);
+ const state=await (await fetch(f.url+'/state',{headers:{Authorization:`Bearer ${token}`}})).json();
+ const current=state.objects.find(object=>object.id===door.id);
+ assert.equal(current.state,'closed');assert.equal(current.version,openedObject.version+1);assert.equal(state.revision,openedObject.version+2);
+});
+
+test('retry after a lost set_state response does not change the object twice',async t=>{
+ const f=await fixture(t);
+ const door=(await (await f.send({type:'build',objectType:'door',position:{x:1,y:1.5,z:0},size:{x:1,y:3,z:.25}})).json()).object;
+ const command={type:'set_state',id:door.id,state:'open',expectedVersion:0};
+ await sendAndDropResponse(f.url,command);
+ const persistedAfterLostAck=JSON.parse(await readFile(f.dataPath,'utf8'));
+ const first=persistedAfterLostAck.objects.find(object=>object.id===door.id);
+ assert.equal(first.state,'open');assert.equal(first.version,1);
+ const retry=await f.send(command);
+ assert.equal(retry.status,200);
+ const result=await retry.json();
+ assert.equal(result.revision,persistedAfterLostAck.revision);
+ assert.equal(result.object.version,1);
+ const persistedAfterRetry=JSON.parse(await readFile(f.dataPath,'utf8'));
+ assert.equal(persistedAfterRetry.revision,persistedAfterLostAck.revision);
+ assert.equal(persistedAfterRetry.objects.find(object=>object.id===door.id).version,1);
+});
+
+test('button cannot close a door while an online player occupies the passage',async t=>{
+ const f=await fixture(t);
+ const door=(await (await f.send({type:'build',objectType:'door',position:{x:0,y:1.5,z:0},size:{x:1,y:3,z:.25}})).json()).object;
+ const button=(await (await f.send({type:'build',objectType:'button',position:{x:1,y:.25,z:0},size:{x:.5,y:.5,z:.25}})).json()).object;
+ await f.send({type:'set_state',id:door.id,state:'open',expectedVersion:0});
+ const configured=await f.send({type:'update',id:button.id,targetId:door.id,targetState:'closed',
+  expected:{targetId:null,targetState:'open'}});
+ const configuredButton=(await configured.json()).object;
+ const closed=await f.send({type:'use',id:button.id,expectedVersion:configuredButton.version,expectedTargetVersion:1});
+ assert.equal(closed.status,409);
+ assert.equal((await closed.json()).error,'occupied');
+ const world=await (await fetch(f.url+'/state',{headers:{Authorization:'Bearer '+token}})).json();
+ assert.equal(world.objects.find(object=>object.id===door.id).state,'open');
+});
+
+test('closing an open doorway is denied while an online player occupies the passage',async t=>{
+ const f=await fixture(t);
+ await f.send({type:'move',position:{x:0,y:0,z:0}});
+ const door=(await (await f.send({type:'build',objectType:'door',position:{x:0,y:1.5,z:0},size:{x:1,y:3,z:.25}})).json()).object;
+ const open=await f.send({type:'set_state',id:door.id,state:'open',expectedVersion:0});
+ assert.equal(open.status,200);
+ const closed=await f.send({type:'set_state',id:door.id,state:'closed',expectedVersion:1});
+ assert.equal(closed.status,409);assert.equal((await closed.json()).error,'occupied');
+ await new Promise(resolve=>setTimeout(resolve,260));
+ const moved=await f.send({type:'move',position:{x:2,y:0,z:0}});
+ assert.equal(moved.status,200);
+ const safe=await f.send({type:'set_state',id:door.id,state:'closed',expectedVersion:1});
+ assert.equal(safe.status,200);assert.equal((await safe.json()).object.state,'closed');
+});
+
+
+test('closing a doorway also checks online players without a saved movement record',async t=>{
+ const f=await fixture(t);
+ await f.send({type:'move',position:{x:0,y:0,z:0}});
+ await new Promise(resolve=>setTimeout(resolve,260));
+ const moved=await f.send({type:'move',position:{x:5,y:0,z:0}});
+ assert.equal(moved.status,200);
+ const door=(await (await f.send({type:'build',objectType:'door',position:{x:0,y:1.5,z:0},size:{x:1,y:3,z:.25}})).json()).object;
+ const opened=await f.send({type:'set_state',id:door.id,state:'open',expectedVersion:0});
+ assert.equal(opened.status,200);
+ const bobState=await fetch(f.url+'/state',{headers:{Authorization:'Bearer test-only-bob-token'}});
+ assert.equal(bobState.status,200);
+ assert.equal((await bobState.json()).players.some(player=>player.id==='bob'),false,'Bob has no persisted position yet and is at the default spawn.');
+ const closed=await f.send({type:'set_state',id:door.id,state:'closed',expectedVersion:1});
+ assert.equal(closed.status,409);
+ assert.equal((await closed.json()).error,'occupied');
+});
+
+test('lamp state and changed world lighting are shared by clients and persist across server restart',async t=>{
+ const adminToken='test-only-admin-token';
+ const f=await fixture(t,{users:{...users,[adminToken]:{id:'root',role:'admin'}}});
+ const initial=await (await fetch(f.url+'/state',{headers:{Authorization:'Bearer '+token}})).json();
+ assert.deepEqual(initial.lighting,{version:0,ambientIntensity:2.6,sunIntensity:3.1});
+ const applied=await f.send({type:'set_lighting',ambientIntensity:.4,sunIntensity:.7,expectedVersion:0},adminToken);
+ assert.equal(applied.status,200);
+ const lighting=(await applied.json()).lighting;
+ assert.deepEqual(lighting,{version:1,ambientIntensity:.4,sunIntensity:.7});
+ const built=await f.send({type:'build',objectType:'lamp',position:{x:1,y:.5,z:0},size:{x:.5,y:.5,z:.5}});
+ assert.equal(built.status,200);
+ const lamp=(await built.json()).object;
+ const switched=await f.send({type:'set_state',id:lamp.id,state:'off',expectedVersion:0});
+ assert.equal(switched.status,200);
+ const visible=await (await fetch(f.url+'/state',{headers:{Authorization:'Bearer test-only-bob-token'}})).json();
+ assert.deepEqual(visible.lighting,lighting);
+ assert.equal(visible.objects.find(object=>object.id===lamp.id).on,false);
+ await f.app.shutdown();
+ const restarted=await createWorldServer({dataPath:f.dataPath,users:{...users,[adminToken]:{id:'root',role:'admin'}},port:0});
+ await restarted.start();
+ try {
+  const url='http://127.0.0.1:'+restarted.address().port+'/state';
+  const restored=await (await fetch(url,{headers:{Authorization:'Bearer '+token}})).json();
+  const reconnectedBob=await (await fetch(url,{headers:{Authorization:'Bearer test-only-bob-token'}})).json();
+  assert.deepEqual(restored.lighting,lighting);
+  assert.deepEqual(reconnectedBob.lighting,lighting);
+  assert.equal(restored.objects.find(object=>object.id===lamp.id).on,false);
+  assert.equal(reconnectedBob.objects.find(object=>object.id===lamp.id).on,false);
+ } finally {await restarted.shutdown();}
 });

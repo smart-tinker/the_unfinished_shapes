@@ -1,13 +1,44 @@
 import * as THREE from 'three';
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+import { movePlayer, WALK_SPEED, WORLD_SIZE, PLAYER_BOUNDARY, SHAPE_DEFAULT_SIZES, SHAPE_TYPES, SHAPE_DIRECTIONS } from './movement.mjs';
+import { placementPosition, positionUpdateCommand } from './placement.mjs';
 
 const $ = id => document.getElementById(id);
 const bridge = window.tus;
+let nativeQuitDialogOpen = false, lastNativeQuitRenderAt = -Infinity;
+try {
+  bridge?.onQuitDialogVisibility?.(visible => {
+    nativeQuitDialogOpen = visible === true;
+    lastNativeQuitRenderAt = -Infinity;
+  });
+} catch {}
+function renderSceneIfDue() {
+  if (nativeQuitDialogOpen) {
+    const now = performance.now();
+    if (now - lastNativeQuitRenderAt < 200) return;
+    lastNativeQuitRenderAt = now;
+  }
+  renderer.render(scene, camera);
+}
+let isFullscreen = false;
 let settings = { serverUrl: 'http://127.0.0.1:4317', token: '' };
-let selectedKind = 'block', selectedId = null, worldRevision = -1, connected = false, busy = false;
-let settingsGeneration = 0;
-let pollRunning = false, moveRunning = false, playerPosition = { x: 0, y: 1, z: 0 }, meId = null, localMovementVersion = 0, latestStateRevision = -1;
-let scene, renderer, camera, controls, player, companion, selectionBox;
+let selectedKind = 'block', selectedPreset = 'block', buildPreview = null, agentBuildPreview = null, selectedId = null, worldRevision = -1, connected = false, busy = false;
+let settingsGeneration = 0, ordinaryTurn = false;
+let worldConnectionGeneration=0, worldStateRequestSequence=0;
+const pendingRemovals=new Map();
+let activeWorldPoll=null;
+let agentControlState = null, agentControlRead = 0, agentControlLoading = false, agentControlBusy = false, goalMessageContextId = null;
+let moveRunning = false, playerPosition = { x: 0, y: 0, z: 0 }, playerVelocityY = 0, jumpRequested = false, meId = null, localMovementVersion = 0, latestStateRevision = -1;
+const MAX_SMOKE_RAF_FRAMES = 512;
+let movementFrameEpoch = 0, lastMovementSyncFrameEpoch = -1, lastMovementSyncAt = null;
+let smokeMovementFrameSequence = 0, smokeMoveRequestSequence = 0, latestSmokeMovementFrame = null;
+let worldState = { lighting:{version:0,ambientIntensity:2.6,sunIntensity:3.1}, objects: [] };
+let scene, renderer, camera, controls, player, companion, ambientLight, sunLight, worldLightingPreview=null, lightingInputVersion=-1;
+const lampLights = new Map();
+const previewLampLights = new Map();
+let dragCandidate = null, movePreview = null, boxCandidate = null, boxSelectMode = false;
+const selectedIds = new Set(), selectionBoxes = new Map(), beaconLabels = new Map(), MAX_GROUP_SELECTION = 32;
+const BEACON_LABEL_RANGE = 40, MAX_VISIBLE_BEACON_LABELS = 8;
 let objectSnapshot = '';
 let inspectorBase = null, inspectorDirty = false, editing = false, role = 'viewer';
 const objectData = new Map();
@@ -15,13 +46,143 @@ const meshes = new Map(), otherPlayers = new Map(), keys = new Set();
 const sceneRoot = new THREE.Group();
 const clock = new THREE.Clock();
 const feedback = (text, error = false) => { $('world-message').textContent = text; $('world-message').classList.toggle('error', error); };
+async function showBuildIdentity() {
+  const label = $('build-version');
+  try {
+    const info = await bridge?.getBuildInfo();
+    if (!info || typeof info.version !== 'string') throw new Error('Build metadata is unavailable.');
+    const sourceSha = /^[a-f0-9]{40}$/.test(info.sourceSha || '') ? info.sourceSha : null;
+    label.textContent = `v${info.version} · ${sourceSha ? sourceSha.slice(0, 7) : 'build unknown'}`;
+    label.title = sourceSha
+      ? `Version ${info.version}; source SHA ${sourceSha}`
+      : `Version ${info.version}; source SHA unavailable. This build is not release-identified.`;
+  } catch {
+    label.textContent = 'Build unknown';
+    label.title = 'Build metadata unavailable. This build is not release-identified.';
+  }
+}
+void showBuildIdentity();
 function addMessage(text, kind = 'system') {
   const article = document.createElement('article'); article.className = `chat-message ${kind}`;
-  article.textContent = text; $('chat').append(article); $('chat').scrollTop = $('chat').scrollHeight; return article;
+  if (kind === 'goal') { const label = document.createElement('small'); label.className = 'goal-message-label'; label.textContent = 'Goal update'; const body = document.createElement('span'); body.className = 'chat-message-body'; body.textContent = text; article.append(label, body); }
+  else article.textContent = text;
+  $('chat').append(article); $('chat').scrollTop = $('chat').scrollHeight; return article;
 }
 function updateChatControls() {
   $('send').disabled = !connected || busy; $('prompt').disabled = !connected;
   $('interrupt').disabled = !connected || !busy;
+}
+function refreshAgentStatus() {
+  const goalActive = agentControlState?.goal?.status === 'active' || Boolean(goalMessageContextId);
+  const status = !connected ? 'Codex disconnected'
+    : busy ? (goalActive ? 'Codex turn in progress' : 'Working on your request…')
+    : agentControlState?.pendingApprovals ? 'Waiting for an approval decision'
+    : agentControlState?.goal?.status === 'active' ? 'Native Goal active'
+    : agentControlState?.goal?.status === 'paused' ? 'Native Goal paused'
+    : agentControlState?.threadStatus === 'idle' ? 'Connected · idle'
+    : agentControlState?.threadStatus === 'systemError' ? 'Codex reported an error'
+    : 'Connected · activity unknown';
+  const runtime = connected && agentControlState?.connected === true && settings?.threadId &&
+    agentControlState.threadId === settings.threadId ? agentControlState.runtime : null;
+  setAgentStatus(status, runtime);
+}
+function setAgentStatus(status, runtime = null) {
+  $('agent-status').textContent = status;
+  $('settings-codex-status').textContent = status;
+  const hasRuntime = typeof runtime?.name === 'string' && /^[A-Za-z0-9][A-Za-z0-9 ._-]{0,63}$/.test(runtime.name) &&
+    typeof runtime?.version === 'string' && /^[A-Za-z0-9][A-Za-z0-9.+_-]{0,63}$/.test(runtime.version);
+  const runtimeLabel = $('settings-codex-runtime');
+  runtimeLabel.textContent = hasRuntime ? 'Runtime: ' + runtime.name + ' ' + runtime.version : '';
+  runtimeLabel.hidden = !hasRuntime;
+  const recovery = $('settings-codex-recovery');
+  const activityUnknown = connected && status === 'Connected · activity unknown';
+  const reportedError = connected && status === 'Codex reported an error';
+  recovery.hidden = connected && !activityUnknown && !reportedError;
+  recovery.textContent = activityUnknown
+    ? 'Current Codex activity is unknown. TUS will not restart Codex or change its workspace until the conversation is confirmed idle; wait for it to finish, then retry Connect. Your conversation is preserved.'
+    : reportedError
+      ? 'Codex reported an error. Close Settings and open Agent Controls to review the conversation status. The saved conversation stays intact.'
+      : 'Check the Codex executable path, then select Connect. The saved conversation stays intact.';
+}
+function updateAgentControlButtons() {
+  const state = agentControlState, live = connected && state?.connected === true && state.threadId === settings.threadId;
+  const goal = state?.goal, canChangeGoal = live && state.goalSupported === true && !agentControlBusy && !agentControlLoading;
+  $('goal-create').disabled = !canChangeGoal || Boolean(goal) || !$('goal-objective-input').value.trim() || !$('goal-criteria-input').value.trim() || !$('goal-confirm-start').checked;
+  $('goal-pause').disabled = !canChangeGoal || goal?.status !== 'active';
+  $('goal-resume').disabled = !canChangeGoal || goal?.status !== 'paused';
+  $('goal-clear').disabled = !canChangeGoal || !goal;
+  $('goal-stop-turn').disabled = !live || !state.turnId;
+  const hasModels = live && state.models.length > 0;
+  $('agent-model').disabled = !hasModels || agentControlBusy || agentControlLoading;
+  $('agent-effort').disabled = !hasModels || !$('agent-model').value || agentControlBusy || agentControlLoading;
+  $('agent-model-save').disabled = !hasModels || agentControlBusy || agentControlLoading;
+}
+function populateAgentEfforts(modelId, selected = '') {
+  const model = agentControlState?.models.find(item => item.id === modelId);
+  const select = $('agent-effort'); select.replaceChildren();
+  const defaultOption = document.createElement('option'); defaultOption.value = ''; defaultOption.textContent = 'Codex default'; select.append(defaultOption);
+  for (const effort of model?.efforts ?? []) { const option = document.createElement('option'); option.value = effort; option.textContent = effort; select.append(option); }
+  select.value = (model?.efforts ?? []).includes(selected) ? selected : '';
+}
+function renderAgentControls(state) {
+  agentControlState = state;
+  const goal = state.goal;
+  $('agent-controls-context').textContent = `World: ${$('connection').textContent.trim()} · ${$('role').textContent} · Codex conversation ${state.threadId}`;
+  $('agent-controls-status').textContent = state.pendingApprovals ? 'Waiting for an approval decision.' : state.turnId || state.threadStatus === 'active' ? 'Codex is working in this conversation.' : state.threadStatus === 'idle' ? 'Codex is idle.' : state.threadStatus === 'systemError' ? 'Codex reported a conversation error.' : 'Codex status is unknown.';
+  $('agent-controls-runtime').textContent = state.runtime ? `${state.runtime.name || 'Codex'} ${state.runtime.version || 'version unknown'}` : 'Runtime version unknown';
+  $('agent-controls-thread').textContent = state.threadId;
+  $('agent-controls-turn').textContent = state.pendingApprovals ? 'Approval pending' : state.turnId ? 'Running' : state.threadStatus === 'idle' ? 'Idle' : state.threadStatus === 'active' ? 'Active; turn not identified' : 'Unknown';
+  $('agent-controls-current-model').textContent = state.currentModel ? `${state.currentModel}${state.currentEffort ? ' · ' + state.currentEffort : ''}` : 'Codex did not report it';
+  $('goal-support-status').textContent = state.goalSupported === true ? 'Native Goals are supported by this Codex conversation.' : state.goalSupported === false ? state.goalReason : 'Native Goal support could not be confirmed; actions are disabled.';
+  $('active-goal').hidden = !goal; $('goal-status').textContent = goal ? `Native Goal · ${goal.status}` : ''; $('goal-objective').textContent = goal?.objective ?? '';
+  $('agent-goal-summary').hidden = !goal || goal.status !== 'active'; $('agent-goal-summary-status').textContent = goal ? `Native Goal · ${goal.status}` : ''; $('agent-goal-summary-text').textContent = goal?.objective ?? '';
+  if (goal?.status === 'active') goalMessageContextId = goal.id || state.threadId;
+  else if (!busy) goalMessageContextId = null;
+  const models = state.models;
+  $('agent-model').replaceChildren();
+  const defaultModel = document.createElement('option'); defaultModel.value = ''; defaultModel.textContent = 'Use Codex default'; $('agent-model').append(defaultModel);
+  for (const model of models) { const option = document.createElement('option'); option.value = model.id; option.textContent = model.name; $('agent-model').append(option); }
+  const savedModel = settings.agentControlThreadId === state.threadId ? settings.agentModelId : '';
+  $('agent-model').value = models.some(model => model.id === savedModel) ? savedModel : '';
+  populateAgentEfforts($('agent-model').value, settings.agentControlThreadId === state.threadId ? settings.agentEffort : '');
+  updateAgentControlButtons();
+  refreshAgentStatus();
+}
+async function refreshAgentControls() {
+  const requestId = ++agentControlRead, threadId = settings.threadId;
+  if (!connected || !threadId) {
+    agentControlState = null; refreshAgentStatus(); $('agent-controls-status').textContent = 'Codex is disconnected.';
+    $('agent-controls-context').textContent = `World: ${$('connection').textContent.trim()} · ${$('role').textContent} · No Codex conversation`;
+    $('agent-controls-runtime').textContent = 'Unknown'; $('agent-controls-thread').textContent = 'Unknown'; $('agent-controls-turn').textContent = 'Unknown'; $('agent-controls-current-model').textContent = 'Unknown';
+    $('goal-support-status').textContent = 'Connect Codex to check native Goal support.';
+    $('active-goal').hidden = true; $('agent-goal-summary').hidden = true; $('agent-goal-summary-text').textContent = ''; $('agent-model').replaceChildren(); const option = document.createElement('option'); option.value = ''; option.textContent = 'Connect Codex to load models'; $('agent-model').append(option); populateAgentEfforts('', '');
+    updateAgentControlButtons(); return;
+  }
+  agentControlLoading = true; $('agent-controls-status').textContent = 'Reading current Codex state…'; updateAgentControlButtons();
+  try {
+    const state = await bridge.readAgentControls(threadId);
+    if (requestId !== agentControlRead || !connected || settings.threadId !== threadId) return;
+    if (!state?.connected || state.threadId !== threadId) throw new Error('Codex conversation changed; refresh agent controls.');
+    renderAgentControls(state);
+  } catch (error) {
+    if (requestId !== agentControlRead || !connected || settings.threadId !== threadId) return;
+    agentControlState = null; refreshAgentStatus(); $('agent-controls-status').textContent = 'Codex is connected, but its current state is unknown.';
+    $('goal-support-status').textContent = error.message; updateAgentControlButtons();
+  } finally {
+    if (requestId === agentControlRead) { agentControlLoading = false; updateAgentControlButtons(); }
+  }
+}
+async function runGoalAction(action, acceptedMessage) {
+  const threadId = settings.threadId;
+  if (!connected || !threadId || agentControlBusy) return;
+  agentControlBusy = true; $('agent-controls-message').textContent = ''; updateAgentControlButtons();
+  try {
+    const result = await action(threadId);
+    if (!connected || settings.threadId !== threadId) throw new Error('Codex conversation changed; refresh agent controls.');
+    $('agent-controls-message').textContent = result ? acceptedMessage : 'Codex accepted the command without returning Goal state; checking the conversation.';
+    await refreshAgentControls();
+  } catch (error) { $('agent-controls-message').textContent = error.message; }
+  finally { agentControlBusy = false; updateAgentControlButtons(); }
 }
 function request(path, method = 'GET', body) {
   return bridge.request({ serverUrl: settings.serverUrl, token: settings.token, path, method, body });
@@ -33,131 +194,1090 @@ function avatar(color) {
   const head = new THREE.Mesh(new THREE.SphereGeometry(.26, 12, 10), material); head.position.y = 1.35; head.castShadow = true;
   group.add(body, head); return group;
 }
+function resizeRenderer() {
+  const pixelRatio = Math.min(devicePixelRatio, 2);
+  if (renderer.getPixelRatio() !== pixelRatio) renderer.setPixelRatio(pixelRatio);
+  camera.aspect = innerWidth / innerHeight;
+  camera.updateProjectionMatrix();
+  renderer.setSize(innerWidth, innerHeight);
+}
+function watchPixelRatio() {
+  window.matchMedia(`(resolution: ${devicePixelRatio}dppx)`).addEventListener('change', () => {
+    resizeRenderer();
+    watchPixelRatio();
+  }, { once: true });
+}
 function initScene() {
   scene = new THREE.Scene(); scene.background = new THREE.Color('#93b1b2'); scene.fog = new THREE.Fog('#93b1b2', 70, 150);
   camera = new THREE.PerspectiveCamera(42, innerWidth / innerHeight, .1, 220); camera.position.set(33, 28, 38);
-  renderer = new THREE.WebGLRenderer({ antialias: true }); renderer.setPixelRatio(Math.min(devicePixelRatio, 2)); renderer.setSize(innerWidth, innerHeight);
+  renderer = new THREE.WebGLRenderer({ antialias: true }); resizeRenderer();
   renderer.shadowMap.enabled = true; renderer.shadowMap.type = THREE.PCFSoftShadowMap; renderer.outputColorSpace = THREE.SRGBColorSpace;
-  $('viewport').append(renderer.domElement); controls = new OrbitControls(camera, renderer.domElement); controls.target.set(0, 0, 0); controls.maxPolarAngle = Math.PI / 2.1; controls.minDistance = 8; controls.maxDistance = 100; controls.enableDamping = true;
-  scene.add(new THREE.HemisphereLight('#fff9df', '#4e7472', 2.6));
-  const sun = new THREE.DirectionalLight('#ffe0a5', 3.1); sun.position.set(-20, 38, 18); sun.castShadow = true; sun.shadow.mapSize.set(2048, 2048); sun.shadow.camera.left = -45; sun.shadow.camera.right = 45; sun.shadow.camera.top = 45; sun.shadow.camera.bottom = -45; sun.shadow.normalBias = .04; scene.add(sun);
+  $('viewport').append(renderer.domElement); controls = new OrbitControls(camera, renderer.domElement); controls.target.set(0, 0, 0); controls.maxPolarAngle = Math.PI / 2.1; controls.minDistance = 8; controls.maxDistance = 100; controls.enableDamping = true; controls.addEventListener('end',()=>updateWorldLighting(worldState));
+  ambientLight = new THREE.HemisphereLight('#fff9df', '#4e7472', 2.6); scene.add(ambientLight);
+  sunLight = new THREE.DirectionalLight('#ffe0a5', 3.1); sunLight.position.set(-20, 38, 18); sunLight.castShadow = true; sunLight.shadow.mapSize.set(2048, 2048); sunLight.shadow.camera.left = -45; sunLight.shadow.camera.right = 45; sunLight.shadow.camera.top = 45; sunLight.shadow.camera.bottom = -45; sunLight.shadow.normalBias = .04; scene.add(sunLight);
   const water = new THREE.Mesh(new THREE.PlaneGeometry(500, 500), new THREE.MeshStandardMaterial({ color: '#628d97', roughness: .3, metalness: .16 })); water.rotation.x = -Math.PI / 2; water.position.y = -1.1; water.receiveShadow = true; scene.add(water);
-  const island = new THREE.Mesh(new THREE.BoxGeometry(48, 1.5, 48), new THREE.MeshStandardMaterial({ color: '#a9bca6', roughness: 1 })); island.position.y = -.85; island.receiveShadow = true; scene.add(island);
-  const grid = new THREE.GridHelper(48, 24, '#738f7f', '#91aa95'); grid.position.y = -.08; grid.material.opacity = .45; grid.material.transparent = true; scene.add(grid);
+  const island = new THREE.Mesh(new THREE.BoxGeometry(WORLD_SIZE, 1.5, WORLD_SIZE), new THREE.MeshStandardMaterial({ color: '#a9bca6', roughness: 1 })); island.position.y = -.85; island.receiveShadow = true; scene.add(island);
+  const grid = new THREE.GridHelper(WORLD_SIZE, WORLD_SIZE / 2, '#738f7f', '#91aa95'); grid.position.y = -.08; grid.material.opacity = .45; grid.material.transparent = true; scene.add(grid);
   // The island is decoration. Authoritative object positions come only from the server.
   scene.add(sceneRoot); player = avatar('#f2e7cf'); scene.add(player);
   companion = new THREE.Mesh(new THREE.OctahedronGeometry(.46), new THREE.MeshStandardMaterial({ color: '#efbd61', roughness: .35, metalness: .3 })); companion.castShadow = true; scene.add(companion);
-  renderer.domElement.addEventListener('pointerdown', event => { renderer.domElement.dataset.startX = event.clientX; renderer.domElement.dataset.startY = event.clientY; });
-  renderer.domElement.addEventListener('pointerup', event => {
-    if (Math.hypot(event.clientX - Number(renderer.domElement.dataset.startX), event.clientY - Number(renderer.domElement.dataset.startY)) > 5) return;
-    const ray = new THREE.Raycaster(); ray.setFromCamera(new THREE.Vector2(event.clientX / innerWidth * 2 - 1, -(event.clientY / innerHeight) * 2 + 1), camera);
-    const hit = ray.intersectObjects([...meshes.values()], true)[0]; let object = hit?.object;
-    while (object && !object.userData.worldId) object = object.parent;
-    selectObject(object?.userData.worldId ?? null);
+  renderer.domElement.addEventListener('pointerdown', beginObjectDrag);
+  renderer.domElement.addEventListener('pointermove', updateObjectDrag);
+  renderer.domElement.addEventListener('pointerup', finishObjectDrag);
+  renderer.domElement.addEventListener('pointercancel', event => {
+    if (boxCandidate?.pointerId === event.pointerId) { cancelBoxSelection(); return; }
+    if (dragCandidate?.pointerId !== event.pointerId) return;
+    const draft = dragCandidate; dragCandidate = null; controls.enabled = !boxSelectMode;
+    if (draft.started && draft.previewPosition) movePreview = draft;
+    else { clearMovePreview(); }
   });
-  window.addEventListener('resize', () => { camera.aspect = innerWidth / innerHeight; camera.updateProjectionMatrix(); renderer.setSize(innerWidth, innerHeight); });
+  window.addEventListener('resize', resizeRenderer); watchPixelRatio();
   renderer.setAnimationLoop(() => {
-    const dt = Math.min(clock.getDelta(), .05), typing = ['INPUT', 'TEXTAREA'].includes(document.activeElement?.tagName) || $('settings').open;
-    if (!typing) {
-      let x = Number(keys.has('d')) - Number(keys.has('a')), z = Number(keys.has('s')) - Number(keys.has('w'));
-      const length = Math.hypot(x, z); if (length) { x /= length; z /= length; const nextX = Math.max(-99, Math.min(99, playerPosition.x + x * dt * 5)), nextZ = Math.max(-99, Math.min(99, playerPosition.z + z * dt * 5)); if (nextX !== playerPosition.x || nextZ !== playerPosition.z) { playerPosition.x = nextX; playerPosition.z = nextZ; localMovementVersion++; } }
+    movementFrameEpoch++;
+    const dt = Math.min(clock.getDelta(), .25), typing = ['INPUT', 'TEXTAREA', 'SELECT'].includes(document.activeElement?.tagName) || Boolean(document.querySelector('dialog[open]'));
+    let x = typing ? 0 : Number(keys.has('d')) - Number(keys.has('a'));
+    let z = typing ? 0 : Number(keys.has('s')) - Number(keys.has('w'));
+    const length = Math.hypot(x, z);
+    if (length) { x /= length; z /= length; }
+    const before = { x: playerPosition.x, y: playerPosition.y, z: playerPosition.z }, velocityYBefore = playerVelocityY;
+    const target = {
+      x: before.x + x * dt * WALK_SPEED,
+      y: before.y,
+      z: before.z + z * dt * WALK_SPEED,
+    };
+    const moved = movePlayer(worldState,{position:playerPosition,velocityY:playerVelocityY},{position:target,jump:jumpRequested},dt);
+    if (moved.position.x !== playerPosition.x || moved.position.y !== playerPosition.y || moved.position.z !== playerPosition.z || moved.velocityY !== playerVelocityY) {
+      playerPosition = moved.position; playerVelocityY = moved.velocityY; localMovementVersion++;
     }
-    player.position.set(playerPosition.x, 0, playerPosition.z);
-    companion.position.lerp(new THREE.Vector3(playerPosition.x + 1.5, 1.7 + Math.sin(performance.now() / 700) * .12, playerPosition.z + 1.2), .05); companion.rotation.y += dt * .4;
-    $('coordinates').textContent = `X ${playerPosition.x.toFixed(1)} · Z ${playerPosition.z.toFixed(1)}`;
-    controls.update(); renderer.render(scene, camera);
+    const traceState = window.__TUS_SMOKE_JUMP_TRACE_STATE;
+    if (traceState?.captureRafFrames === true) {
+      latestSmokeMovementFrame = {
+        frameId: ++smokeMovementFrameSequence, at: Date.now(), dt,
+        focused: document.hasFocus(), dHeld: keys.has('d'), typing, inputX: x, jumpRequested,
+        before, desired: target, resolved: moved.position, velocityYBefore, velocityYAfter: moved.velocityY,
+        movementVersion: localMovementVersion,
+      };
+      if (traceState.rafFrames.length < MAX_SMOKE_RAF_FRAMES) traceState.rafFrames.push(latestSmokeMovementFrame);
+      else traceState.droppedRafFrames++;
+    }
+    updatePlayerPresentation();
+    companion.position.lerp(new THREE.Vector3(playerPosition.x + 1.5, playerPosition.y + 1.7 + Math.sin(performance.now() / 700) * .12, playerPosition.z + 1.2), .05); companion.rotation.y += dt * .4;
+    controls.update(); updateBeaconLabels(); renderSceneIfDue();
   });
+}
+function updateWorldLighting(state=worldState) {
+  if(!ambientLight||!sunLight||!renderer)return;
+  const lighting=worldLightingPreview??state.lighting??{ambientIntensity:2.6,sunIntensity:3.1};
+  ambientLight.intensity=lighting.ambientIntensity;
+  sunLight.intensity=lighting.sunIntensity;
+  const limit=settings.lightingQuality==='reduced'?4:8,target=controls?.target??{x:0,y:0,z:0};
+  const lamps=[...lampLights.values(),...previewLampLights.values()];
+  const active=lamps.filter(item=>item.object.on).sort((a,b)=>{
+    const distance=item=>{const p=item.object.position;return (p.x-target.x)**2+(p.y-target.y)**2+(p.z-target.z)**2;};
+    return distance(a)-distance(b)||a.object.id.localeCompare(b.object.id);
+  }).slice(0,limit);
+  const visible=new Set(active);
+  for(const item of lamps){item.light.visible=visible.has(item);item.light.intensity=item.object.on?item.object.intensity:0;item.light.distance=item.object.range;if(item.light.color?.set)item.light.color.set(item.object.color);}
+  const shadows=settings.lightingQuality!=='reduced';
+  sunLight.castShadow=shadows;renderer.shadowMap.enabled=shadows;
+}
+function updateLightingControls(reset=false) {
+  const panel=$('world-lighting-panel');
+  if(!panel)return;
+  panel.hidden=role!=='admin';
+  const lighting=worldState.lighting??{version:0,ambientIntensity:2.6,sunIntensity:3.1};
+  if(role==='admin'&&(worldLightingPreview||reset||lightingInputVersion!==lighting.version)){
+    $('world-light-ambient').value=worldLightingPreview?.ambientIntensity??lighting.ambientIntensity;
+    $('world-light-sun').value=worldLightingPreview?.sunIntensity??lighting.sunIntensity;
+    if(!worldLightingPreview)lightingInputVersion=lighting.version;
+  }
+  const frozen=editing||Boolean(worldLightingPreview?.attempted);
+  $('world-light-ambient').disabled=role!=='admin'||frozen;
+  $('world-light-sun').disabled=role!=='admin'||frozen;
+  $('world-light-preview').disabled=role!=='admin'||editing||Boolean(worldLightingPreview?.attempted);
+  $('world-light-apply').disabled=role!=='admin'||editing||!worldLightingPreview||Boolean(worldLightingPreview.attempted);
+  $('world-light-cancel').disabled=role!=='admin'||!worldLightingPreview||Boolean(worldLightingPreview.attempted);
+}
+function previewWorldLighting() {
+  if(role!=='admin'||editing||worldLightingPreview?.attempted)return;
+  const ambientIntensity=Number($('world-light-ambient').value),sunIntensity=Number($('world-light-sun').value);
+  if($('world-light-ambient').value===''||$('world-light-sun').value===''||!Number.isFinite(ambientIntensity)||ambientIntensity<0||ambientIntensity>4||!Number.isFinite(sunIntensity)||sunIntensity<0||sunIntensity>5){
+    $('world-light-message').textContent='Ambient must be 0–4 and sun must be 0–5.';return;
+  }
+  const current=worldState.lighting??{version:0,ambientIntensity:2.6,sunIntensity:3.1};
+  const baseline=worldLightingPreview?.baseline??{version:current.version,ambientIntensity:current.ambientIntensity,sunIntensity:current.sunIntensity};
+  worldLightingPreview={version:baseline.version,baseline,ambientIntensity,sunIntensity,attempted:false};
+  updateWorldLighting(worldState);updateLightingControls();
+  $('world-light-message').textContent='Local preview only. Apply to change the shared world.';
+}
+function cancelWorldLightingPreview() {
+  if(!worldLightingPreview||worldLightingPreview.attempted)return;
+  worldLightingPreview=null;updateWorldLighting(worldState);updateLightingControls(true);
+  $('world-light-message').textContent='Local preview canceled; shared lighting was not changed.';
+}
+async function applyWorldLightingPreview() {
+  const preview=worldLightingPreview;
+  if(!preview||preview.attempted||role!=='admin'||editing)return;
+  const generation=settingsGeneration;
+  preview.attempted=true;updateLightingControls();
+  const command={type:'set_lighting',ambientIntensity:preview.ambientIntensity,sunIntensity:preview.sunIntensity,expectedVersion:preview.version};
+  try{
+    const result=await request('/command','POST',command);
+    if(generation!==settingsGeneration)return;
+    if(result?.error)throw new Error(result.message||result.error);
+    const baseline=preview.baseline??worldState.lighting??{ambientIntensity:2.6,sunIntensity:3.1};
+    const expectedVersion=preview.version+(preview.ambientIntensity===baseline.ambientIntensity&&preview.sunIntensity===baseline.sunIntensity?0:1);
+    if(!Number.isSafeInteger(result?.revision)||!result.lighting||result.lighting.version!==expectedVersion||
+       result.lighting.ambientIntensity!==preview.ambientIntensity||result.lighting.sunIntensity!==preview.sunIntensity)throw new Error('The server response did not confirm the requested lighting.');
+    if(result.revision<latestStateRevision)throw new Error('A newer world revision arrived while Apply was pending.');
+    worldState={...worldState,revision:result.revision,lighting:result.lighting};worldRevision=result.revision;latestStateRevision=Math.max(latestStateRevision,result.revision);
+    worldLightingPreview=null;updateWorldLighting(worldState);updateLightingControls(true);
+    $('world-light-message').textContent='Shared world lighting saved.';
+  }catch(error){
+    if(generation!==settingsGeneration)return;
+    $('world-light-message').textContent='Apply outcome is unknown or conflicted. No retry was sent; refreshing the server state before another attempt. '+error.message;
+    try{
+      const state=await request('/state');
+      if(generation!==settingsGeneration)return;
+      if(state?.error||!Number.isSafeInteger(state?.revision)||state.revision<latestStateRevision||!state.lighting)throw new Error(state?.message||'The server state could not be confirmed.');
+      renderWorld(state);
+      if(worldLightingPreview===preview){
+        worldLightingPreview=null;updateWorldLighting(worldState);updateLightingControls(true);
+        $('world-light-message').textContent='World state refreshed after Apply. Review current lighting before making another preview.';
+      }
+    }catch(refreshError){
+      if(generation!==settingsGeneration)return;
+      if(worldLightingPreview===preview)preview.needsReconcile=true;
+      $('world-light-message').textContent='Apply outcome remains unknown. No retry was sent; reconnect or reload to refresh before trying again. '+error.message;
+      updateLightingControls();
+    }
+  }
+}
+$('world-light-preview').addEventListener('click',previewWorldLighting);
+$('world-light-apply').addEventListener('click',applyWorldLightingPreview);
+$('world-light-cancel').addEventListener('click',cancelWorldLightingPreview);
+function labelTexture(value, background) {
+  const canvas=document.createElement('canvas');canvas.width=512;canvas.height=320;
+  const context=canvas.getContext('2d');context.fillStyle=background;context.fillRect(0,0,canvas.width,canvas.height);
+  const rows=[''];
+  for(const character of Array.from(value)){
+    if(character==='\n'||Array.from(rows.at(-1)).length>=30)rows.push(character==='\n'?'':character);
+    else rows[rows.length-1]+=character;
+  }
+  // shortcut: six face lines; select the sign to read the full inscription in the inspector.
+  if(rows.length>6){rows[5]=Array.from(rows[5]).slice(0,29).join('')+'…';rows.length=6;}
+  const lineHeight=(canvas.height-28)/rows.length, fontSize=Math.max(10,Math.min(24,lineHeight*.68));
+  context.font=fontSize+'px system-ui';context.fillStyle='#26312e';context.textAlign='center';context.textBaseline='middle';
+  rows.forEach((line,index)=>context.fillText(line,canvas.width/2,14+lineHeight*(index+.5),canvas.width-28));
+  const texture=new THREE.CanvasTexture(canvas);texture.colorSpace=THREE.SRGBColorSpace;return texture;
 }
 function objectMesh(object) {
   const group = new THREE.Group(); group.userData.worldId = object.id;
   const { x, y, z } = object.size;
   const material = new THREE.MeshStandardMaterial({ color: object.color, roughness: .85 });
-  const addBox = (w, h, d, px, py, pz, mat = material) => { const mesh = new THREE.Mesh(new THREE.BoxGeometry(w, h, d), mat); mesh.position.set(px, py, pz); mesh.castShadow = true; mesh.receiveShadow = true; group.add(mesh); };
-  addBox(x, y, z, 0, 0, 0);
-  if (object.type === 'bridge') {
-    const rail = new THREE.MeshStandardMaterial({ color: '#615950', roughness: .8 });
-    addBox(x, .18, .15, 0, y / 2 + .65, z / 2 - .15, rail); addBox(x, .18, .15, 0, y / 2 + .65, -z / 2 + .15, rail);
+  const addBox = (w, h, d, px, py, pz, mat = material, placementSurface = false) => { const mesh = new THREE.Mesh(new THREE.BoxGeometry(w, h, d), mat); mesh.position.set(px, py, pz); mesh.castShadow = true; mesh.receiveShadow = true; mesh.userData.placementSurface = placementSurface; group.add(mesh); };
+  if (object.type === 'ramp' || object.type === 'stairs') {
+    const eastWest = object.direction === 'east' || object.direction === 'west', run = eastWest ? x : z, width = eastWest ? z : x;
+    const profile = new THREE.Shape();
+    profile.moveTo(-run / 2, -y / 2);
+    if (object.type === 'ramp') {
+      profile.lineTo(run / 2, -y / 2); profile.lineTo(run / 2, y / 2);
+    } else {
+      profile.lineTo(run / 2, -y / 2); profile.lineTo(run / 2, y / 2);
+      for (let level = 3; level >= 0; level--) {
+        const edge = -run / 2 + run * level / 4;
+        profile.lineTo(edge, -y / 2 + y * (level + 1) / 4); profile.lineTo(edge, -y / 2 + y * level / 4);
+      }
+    }
+    profile.closePath();
+    const geometry = new THREE.ExtrudeGeometry(profile, { depth: width, bevelEnabled: false }); geometry.translate(0, 0, -width / 2);
+    const mesh = new THREE.Mesh(geometry, material); mesh.castShadow = true; mesh.receiveShadow = true; mesh.userData.placementSurface = true; group.add(mesh);
+    group.rotation.y = ({ east: 0, south: -Math.PI / 2, west: Math.PI, north: Math.PI / 2 })[object.direction];
+  } else {
+    // The full-size body would cover the sign's text face.
+    if (object.type !== 'sign') addBox(x, y, z, 0, 0, 0, material, true);
+    if (object.type === 'bridge') {
+      const rail = new THREE.MeshStandardMaterial({ color: '#615950', roughness: .8 });
+      addBox(x, .18, .15, 0, y / 2 + .65, z / 2 - .15, rail); addBox(x, .18, .15, 0, y / 2 + .65, -z / 2 + .15, rail);
+    }
+    if (object.type === 'port') {
+      const pole = new THREE.MeshStandardMaterial({ color: '#5b6259' });
+      addBox(.18, 3, .18, -x / 2 + .6, y / 2 + 1.5, -z / 2 + .6, pole);
+      addBox(1.2, .7, .06, -x / 2 + 1.2, y / 2 + 2.5, -z / 2 + .6, new THREE.MeshStandardMaterial({ color: '#eac16c' }));
+    }
+    if (object.type === 'sign') {
+      const post=new THREE.MeshStandardMaterial({color:'#554533'}), board=new THREE.MeshStandardMaterial({color:object.color,roughness:.8});
+      addBox(.16,y*.82,.16,0,-y*.08,0,post);addBox(x*.94,y*.58,.18,0,y*.1,0,board);
+      const face=new THREE.Sprite(new THREE.SpriteMaterial({map:labelTexture(object.text,'#ead9ad'),depthTest:true}));
+      face.position.set(0,y*.1,.096);face.scale.set(x*.84,y*.48,1);group.add(face);
+    }
+    if (object.type === 'lamp') {
+      const emitterMaterial=new THREE.MeshStandardMaterial({color:object.color,emissive:object.on?object.color:'#000000',emissiveIntensity:object.on ? .9 : 0,roughness:.35});
+      const radius=Math.max(.12,Math.min(x,z)*.34),emitterY=y/2+radius;
+      const emitter=new THREE.Mesh(new THREE.SphereGeometry(radius,12,8),emitterMaterial);emitter.position.set(0,emitterY,0);group.add(emitter);
+      const light=new THREE.PointLight(object.color,object.on?object.intensity:0,object.range,2);light.position.set(0,emitterY,0);light.castShadow=false;group.add(light);
+      group.userData.lampEmitter=emitter;group.userData.lampLight=light;
+    }
+    if (object.type === 'beacon') {
+      const dark=new THREE.MeshStandardMaterial({color:'#394449',roughness:.55}), signal=new THREE.MeshStandardMaterial({color:object.color,emissive:object.color,emissiveIntensity:.65,roughness:.35});
+      addBox(x*.8,.22,z*.8,0,-y*.39,0,dark);addBox(x*.18,y*.68,z*.18,0,0,0,dark);
+      addBox(x*.58,.18,z*.58,0,y*.28,0,signal);addBox(x*.42,.16,z*.42,0,y*.42,0,signal);
+      const label=new THREE.Sprite(new THREE.SpriteMaterial({map:labelTexture(object.name,'#ead9ad'),transparent:false,depthTest:true}));
+      label.position.set(0,y*.62,0);label.scale.set(4,1.1,1);label.visible=true;group.add(label);group.userData.beaconLabel=label;
+    }
   }
-  if (object.type === 'port') {
-    const pole = new THREE.MeshStandardMaterial({ color: '#5b6259' });
-    addBox(.18, 3, .18, -x / 2 + .6, y / 2 + 1.5, -z / 2 + .6, pole);
-    addBox(1.2, .7, .06, -x / 2 + 1.2, y / 2 + 2.5, -z / 2 + .6, new THREE.MeshStandardMaterial({ color: '#eac16c' }));
-  }
+  if (['door','gate'].includes(object.type) && object.state === 'open') group.rotation.y = Math.PI / 2;
   group.position.set(object.position.x, object.position.y, object.position.z); return group;
 }
-function disposeGroup(group) { group.traverse(child => { child.geometry?.dispose(); if (child.material) child.material.dispose(); }); }
+function updateBeaconLabels() {
+  if(!camera)return;
+  // shortcut: show eight nearby names; revisit if dense scenes still feel cluttered.
+  for(const item of beaconLabels.values())item.label.visible=false;
+  const nearby=[...beaconLabels.values()].map(({mesh,label})=>({label,distance:camera.position.distanceTo(mesh.position)})).filter(item=>item.distance<=BEACON_LABEL_RANGE).sort((a,b)=>a.distance-b.distance);
+  for(const [index,item] of nearby.entries())if(index<MAX_VISIBLE_BEACON_LABELS)item.label.visible=true;
+}
+function clearBuildPreview() {
+  if (buildPreview?.mesh) { scene?.remove(buildPreview.mesh); disposeGroup(buildPreview.mesh); }
+  if(buildPreview?.lampId){previewLampLights.delete(buildPreview.lampId);updateWorldLighting();}
+  buildPreview = null;
+  $('build-preview-actions').hidden = true; $('build-preview-status').hidden = true;
+  $('build-preview-status').textContent = ''; $('build-apply').disabled = false; $('build-cancel').disabled = false;
+}
+function clearAgentBuildPreview(message = 'Preview cleared. The shared world was not changed.') {
+  const preview=agentBuildPreview;if(!preview)return;
+  for(const mesh of preview.meshes){scene?.remove(mesh);disposeGroup(mesh);}
+  clearPreviewLampLights(preview.lampIds);
+  preview.applyButton.disabled=true;preview.cancelButton.disabled=true;
+  preview.status.textContent=message;agentBuildPreview=null;
+}
+function clearPreviewLampLights(ids=[]) {
+  if(!ids.length)return;
+  for(const id of ids)previewLampLights.delete(id);
+  updateWorldLighting();
+}
+function registerPreviewLampLight(id,object,mesh) {
+  if(!mesh.userData.lampLight)return false;
+  const lamp={...object,id,type:'lamp',on:true,intensity:object.intensity??2,range:object.range??8};
+  previewLampLights.set(id,{object:lamp,light:mesh.userData.lampLight,emitter:mesh.userData.lampEmitter});
+  return true;
+}
+function updateAgentBuildPreviewControls() {
+  if(!agentBuildPreview)return;
+  const current=agentBuildPreview,valid=connected&&settings.threadId===current.threadId&&!current.attempted;
+  current.applyButton.disabled=!valid||busy;current.cancelButton.disabled=!valid||busy;
+}
+function catalogActionMatchesPreview(design,apply) {
+  const exact=(value,keys)=>value&&typeof value==='object'&&!Array.isArray(value)&&Object.keys(value).length===keys.length&&keys.every(key=>Object.hasOwn(value,key));
+  const vectorMatches=(a,b,size=false)=>exact(a,['x','y','z'])&&exact(b,['x','y','z'])&&['x','y','z'].every(axis=>Number.isFinite(a[axis])&&a[axis]===b[axis]&&(size?a[axis]>=.25&&a[axis]<=50:Math.abs(a[axis])<=1000));
+  const type=design?.objectType;
+  if(!['block','bridge','port','stairs','ramp','sign','beacon','door','gate','button','lamp'].includes(type))return false;
+  const shape=SHAPE_TYPES.includes(type);
+  const fields=['position','size','color',...(shape?['direction']:[]),...(type==='sign'?['text']:[]),...(type==='beacon'?['name']:[])];
+  const previewKeys=['objectType',...fields];
+  const worldId=/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+  return exact(design,previewKeys)&&exact(apply,['worldId','catalogVersion','capabilityId','action','input'])&&
+    worldId.test(apply.worldId)&&Number.isSafeInteger(apply.catalogVersion)&&apply.catalogVersion>0&&apply.capabilityId===type&&apply.action==='build'&&
+    exact(apply.input,fields)&&vectorMatches(design.position,apply.input.position)&&vectorMatches(design.size,apply.input.size,true)&&
+    typeof design.color==='string'&&/^#[a-f0-9]{6}$/i.test(design.color)&&apply.input.color===design.color&&
+    (!shape||(SHAPE_DIRECTIONS.includes(design.direction)&&apply.input.direction===design.direction))&&
+    (type!=='sign'||(typeof design.text==='string'&&[...design.text].length<=240&&apply.input.text===design.text))&&
+    (type!=='beacon'||(typeof design.name==='string'&&[...design.name].length<=48&&apply.input.name===design.name));
+}
+function showAgentBuildPreview(value, threadId = settings.threadId) {
+  const applyPayload=value?.applyPayload,objects=value?.objects;
+  if(!value||typeof value.previewId!=='string'||!Array.isArray(objects)||objects.length<1||objects.length>32||(applyPayload&&(objects.length!==1||!catalogActionMatchesPreview(objects[0],applyPayload)))||typeof threadId!=='string'||!scene) { addMessage('The agent preview could not be displayed, so it cannot be approved.','error');return false; }
+  clearAgentBuildPreview('Replaced by a newer proposal. No shared-world changes were made.');
+  const meshes=[],lampIds=[];
+  try {
+    for(const [index,design] of objects.entries()){
+      if(!design||!['block','bridge','port','stairs','ramp','sign','beacon','door','gate','button','lamp'].includes(design.objectType)||!design.position||!design.size)throw new Error('Invalid preview object.');
+      const object={id:'agent-preview:'+value.previewId+':'+index,type:design.objectType,direction:design.direction,position:design.position,size:design.size,color:design.color,text:design.text,name:design.name,...(design.objectType==='lamp'?{on:true,intensity:2,range:8}:{})};
+      const mesh=objectMesh(object);
+      mesh.traverse(child=>{if(!child.material)return;child.material=child.material.clone();child.material.color.set('#efbd61');child.material.transparent=true;child.material.opacity=.48;child.material.depthWrite=false;});
+      meshes.push(mesh);scene.add(mesh);
+      if(object.type==='lamp'){if(!registerPreviewLampLight(object.id,object,mesh))throw new Error('Lamp preview light is unavailable.');lampIds.push(object.id);}
+    }
+  } catch(error){clearPreviewLampLights(lampIds);for(const mesh of meshes){scene.remove(mesh);disposeGroup(mesh);}addMessage('The agent preview could not be displayed: '+error.message,'error');return false;}
+  const card=addMessage('The agent proposes '+objects.length+' shapes. Does the complete set look right?','system');
+  const status=document.createElement('p');status.textContent='Amber shapes are local previews only; nothing has changed on the server.';
+  const applyButton=document.createElement('button');applyButton.type='button';applyButton.textContent='Approve and Apply';
+  const cancelButton=document.createElement('button');cancelButton.type='button';cancelButton.textContent='Cancel';
+  card.append(status);card.append(applyButton);card.append(cancelButton);
+  const preview={previewId:value.previewId,threadId,meshes,lampIds,card,status,applyButton,cancelButton,applyPayload,attempted:false};agentBuildPreview=preview;
+  updateWorldLighting();
+  cancelButton.addEventListener('click',async()=>{
+    if(agentBuildPreview!==preview||preview.attempted)return;
+    cancelButton.disabled=true;applyButton.disabled=true;
+    if(preview.applyPayload){clearAgentBuildPreview('Canceled. No shared-world changes were made.');return;}
+    try { await bridge.decideBuildPreview(preview.previewId,'cancel',preview.threadId);clearAgentBuildPreview('Canceled. No shared-world changes were made.'); }
+    catch(error){status.textContent='Could not confirm cancellation: '+error.message;}
+  });
+  applyButton.addEventListener('click',async()=>{
+    if(agentBuildPreview!==preview||preview.attempted||busy||!connected||settings.threadId!==preview.threadId)return;
+    preview.attempted=true;updateAgentBuildPreviewControls();
+    if(preview.applyPayload){
+      const generation=settingsGeneration;
+      status.textContent='Applying the exact server preview once…';
+      try {
+        const result=await request('/action','POST',preview.applyPayload);
+        if(generation!==settingsGeneration||agentBuildPreview!==preview)return;
+        if(!Number.isSafeInteger(result?.revision)||result.revision<latestStateRevision||typeof result.object?.id!=='string'||!result.object.id||result.object.type!==preview.applyPayload.capabilityId)throw new Error('The server did not confirm this exact action.');
+        clearAgentBuildPreview('Server confirmed 1 object · revision '+result.revision+'.');void poll();
+      } catch(error) {
+        if(generation!==settingsGeneration||agentBuildPreview!==preview)return;
+        status.textContent='Apply outcome is unknown or conflicted. No retry was sent; inspect the shared world before another proposal.';
+        addMessage(error.message,'error');
+      }
+      return;
+    }
+    ordinaryTurn=true;busy=true;startActivity();updateChatControls();
+    addMessage('You approved the complete agent preview. Asking the agent to apply this exact set.','user');
+    try { await bridge.decideBuildPreview(preview.previewId,'apply',preview.threadId);status.textContent='Approval sent. Waiting for the agent and server to confirm the result.'; }
+    catch(error){status.textContent='Apply outcome is unknown. Check the Codex chat and shared world before taking further action.';addMessage(error.message,'error');ordinaryTurn=false;busy=false;updateChatControls();updateAgentBuildPreviewControls();}
+  });
+  updateAgentBuildPreviewControls();
+  return true;
+}
+function buildDesign() {
+  const presets = {
+    block: { type: 'block', size: { x: 2, y: 2, z: 2 } },
+    wall: { type: 'block', size: { x: 8, y: 4, z: 1 } },
+    floor: { type: 'block', size: { x: 8, y: .5, z: 8 } },
+    column: { type: 'block', size: { x: 1, y: 4, z: 1 } },
+    bridge: { type: 'bridge', size: { x: 10, y: 1, z: 3 } },
+    port: { type: 'port', size: { x: 12, y: 1, z: 8 } },
+    door: { type: 'door', size: { x: 1, y: 3, z: .25 } },
+    gate: { type: 'gate', size: { x: 4, y: 2, z: .5 } },
+    button: { type: 'button', size: { x: .5, y: .5, z: .25 } },
+    lamp: { type: 'lamp', size: { x: .5, y: 2, z: .5 } },
+    stairs: { type: 'stairs', size: SHAPE_DEFAULT_SIZES.stairs },
+    ramp: { type: 'ramp', size: SHAPE_DEFAULT_SIZES.ramp },
+    sign: { type: 'sign', size: { x: 3, y: 2, z: .5 } },
+    beacon: { type: 'beacon', size: { x: 1, y: 4, z: 1 } },
+  };
+  const preset = presets[selectedPreset] ?? presets.block;
+  const directional = preset.type === 'stairs' || preset.type === 'ramp';
+  return {
+    type: 'build', objectType: preset.type, ...(directional ? { direction: $('build-direction').value } : {}),
+    position: { x: Number($('build-x').value), y: preset.size.y / 2, z: Number($('build-z').value) },
+    size: { ...preset.size }, color: '#c8a570',
+    ...(preset.type==='sign'?{text:$('build-sign-text').value}:{}),...(preset.type==='beacon'?{name:$('build-beacon-name').value}:{}),
+  };
+}
+function previewSelectedBuild() {
+  if (editing) return;
+  clearBuildPreview();
+  if (!scene) { feedback('The 3D scene is not ready; the shared world was not changed.', true); return; }
+  const design = buildDesign(), object = { id: 'build-preview', type: design.objectType, position: design.position, size: design.size, color: design.color, direction: design.direction, text: design.text, name: design.name, ...(design.objectType==='lamp'?{on:true,intensity:2,range:8}:{}) };
+  const mesh = objectMesh(object);
+  mesh.traverse(child => {
+    if (!child.material) return;
+    child.material = child.material.clone(); child.material.color.set('#f3c969'); child.material.transparent = true; child.material.opacity = .42; child.material.depthWrite = false;
+  });
+  scene.add(mesh);
+  const lampId=object.type==='lamp'&&registerPreviewLampLight(object.id,object,mesh)?object.id:null;
+  buildPreview = { command: design, mesh, lampId, attempted: false };
+  updateWorldLighting();
+  $('build-preview-actions').hidden = false; $('build-preview-status').hidden = false;
+  $('build-preview-status').textContent = 'Local preview only. Apply to add this shape to the shared world.';
+  $('build-apply').disabled = false; feedback('Preview only — the shared world has not changed.');
+}
+async function applyBuildPreview() {
+  const draft = buildPreview;
+  if (!draft || draft.attempted || editing) return;
+  draft.attempted = true; editing = true; $('build-apply').disabled = true; $('build-cancel').disabled = true;
+  const generation = settingsGeneration;
+  try {
+    const result = await command(draft.command);
+    if (generation !== settingsGeneration) return;
+    if (!result.object) throw new Error('The server did not confirm the new shape.');
+    clearBuildPreview(); feedback('Shape added to the shared world.');
+  } catch (error) {
+    if (generation !== settingsGeneration) return;
+    $('build-preview-status').textContent = error.message + ' No automatic retry was sent; check the shared world before submitting again.';
+    feedback(error.message, true);
+  } finally {
+    editing = false;
+    if (buildPreview) { $('build-apply').disabled = buildPreview.attempted; $('build-cancel').disabled = false; }
+  }
+}
+function pointerRay(event) {
+  const rect = renderer.domElement.getBoundingClientRect();
+  if (!rect.width || !rect.height) return null;
+  const pointer = new THREE.Vector2((event.clientX - rect.left) / rect.width * 2 - 1, -((event.clientY - rect.top) / rect.height) * 2 + 1);
+  const ray = new THREE.Raycaster(); ray.setFromCamera(pointer, camera); return ray;
+}
+function objectIdForHit(object) {
+  while (object && !object.userData.worldId) object = object.parent;
+  return object?.userData.worldId ?? null;
+}
+function canEditObject(object) {
+  return Boolean(object && (role === 'admin' || (role === 'builder' && object.ownerId === meId)));
+}
+function placementHit(event, draft) {
+  const ray = pointerRay(event); if (!ray) return null;
+  const origin = draft.object.position;
+  if (['x', 'y', 'z'].includes(draft.plane)) {
+    const axis = draft.plane === 'x' ? new THREE.Vector3(1, 0, 0) : draft.plane === 'y' ? new THREE.Vector3(0, 1, 0) : new THREE.Vector3(0, 0, 1);
+    const offset = ray.ray.origin.clone().sub(new THREE.Vector3(origin.x, origin.y, origin.z));
+    const dot = axis.dot(ray.ray.direction), denominator = 1 - dot * dot;
+    if (denominator < 1e-6) return null;
+    const distance = (axis.dot(offset) - dot * ray.ray.direction.dot(offset)) / denominator;
+    if (dot * distance - ray.ray.direction.dot(offset) < 0) return null;
+    const point = new THREE.Vector3(origin.x, origin.y, origin.z).addScaledVector(axis, distance);
+    return { point, surface: null };
+  }
+  const plane = draft.plane === 'xy'
+    ? new THREE.Plane(new THREE.Vector3(0, 0, 1), -origin.z)
+    : draft.plane === 'yz'
+      ? new THREE.Plane(new THREE.Vector3(1, 0, 0), -origin.x)
+      : new THREE.Plane(new THREE.Vector3(0, 1, 0), 0);
+  const point = ray.ray.intersectPlane(plane, new THREE.Vector3());
+  const target = point ? { point, surface: null } : null;
+  if (!target || draft.plane !== 'xz') return target;
+  const moving = new Set((draft.objects ?? []).map(object => object.id));
+  const surfaces = [...meshes.entries()].filter(([id]) => id !== draft.objectId && !moving.has(id)).map(([, mesh]) => mesh);
+  for (const hit of ray.intersectObjects(surfaces, true)) {
+    const id = objectIdForHit(hit.object), surface = objectData.get(id);
+    if (!surface?.supportsPlayer || !hit.object.userData.placementSurface) continue;
+    const normal = hit.face?.normal?.clone().transformDirection(hit.object.matrixWorld);
+    if (normal?.y > .5) return { point: hit.point, surface };
+  }
+  return target;
+}
+function clearMovePreview() {
+  for (const draft of [dragCandidate, movePreview]) {
+    const ghosts = draft?.ghosts ? [...draft.ghosts.values()] : draft?.ghost ? [draft.ghost] : [];
+    for (const ghost of ghosts) { scene?.remove(ghost); disposeGroup(ghost); }
+  }
+  dragCandidate = null; movePreview = null;
+  if (controls) controls.enabled = !boxSelectMode;
+  $('move-preview-status').hidden = true; $('move-preview-status').textContent = '';
+  $('move-cancel').hidden = true; $('group-move-apply').disabled = true;
+  $('move-plane').disabled = false;
+}
+function cancelMovePreview() {
+  const draft = movePreview ?? dragCandidate, id = draft?.objectId;
+  clearMovePreview();
+  if (id && selectedIds.size === 1 && id === selectedId) fillInspector(objectData.get(id));
+  $('group-move-status').textContent = 'Move preview cancelled; the shared world was not changed.';
+}
+function setMovePreviewPosition(draft, target) {
+  const step = $('move-snap-enabled').checked ? Number($('move-grid-step').value) : 0;
+  if ($('move-snap-enabled').checked && (!Number.isFinite(step) || step < .25 || step > 10)) {
+    $('move-preview-status').textContent = 'Grid step must be between 0.25 and 10.';
+    return;
+  }
+  const anchor = placementPosition(target.point, draft.object, target.surface, step, draft.plane);
+  const delta = { x:anchor.x-draft.object.position.x, y:anchor.y-draft.object.position.y, z:anchor.z-draft.object.position.z };
+  const objects = draft.objects?.length ? draft.objects : [draft.object];
+  draft.target = { point: { x: target.point.x, y: target.point.y, z: target.point.z }, surfaceId: target.surface?.id ?? null };
+  draft.previewPosition = anchor; draft.manualPosition = false;
+  draft.changes = objects.map(object => ({
+    id:object.id,
+    expectedPosition:structuredClone(object.position),
+    position:{x:object.position.x+delta.x,y:object.position.y+delta.y,z:object.position.z+delta.z},
+  }));
+  for (const change of draft.changes) {
+    const ghost = draft.ghosts?.get(change.id) ?? draft.ghost;
+    ghost.position.set(change.position.x,change.position.y,change.position.z);
+  }
+  if (objects.length === 1) {
+    for (const axis of ['x', 'y', 'z']) $('edit-position-' + axis).value = String(anchor[axis]);
+    inspectorDirty = true;
+    $('move-preview-status').hidden = false;
+    $('move-preview-status').textContent = 'Local preview only. Apply changes to move the shared object; Cancel or Escape discards it.';
+    $('edit-message').textContent = 'Preview only — nothing has been sent to the world server.';
+  } else {
+    $('group-move-status').textContent = 'Local preview for ' + objects.length + ' objects. Apply once to move the group; Cancel or Escape discards it.';
+    $('group-move-apply').disabled = false;
+  }
+  $('move-cancel').hidden = false;
+  $('move-preview-status').hidden = false;
+  if (objects.length > 1) $('move-preview-status').textContent = 'Preview only — nothing has been sent to the world server.';
+}
+function refreshMovePreview() {
+  const draft = movePreview ?? (dragCandidate?.started ? dragCandidate : null);
+  if (!draft?.target || draft.manualPosition) return;
+  try {
+    const surface = draft.target.surfaceId ? objectData.get(draft.target.surfaceId) : null;
+    setMovePreviewPosition(draft, { point: draft.target.point, surface });
+  } catch (error) { $('move-preview-status').textContent = error.message; }
+}
+function setBoxSelectionMode(enabled) {
+  boxSelectMode = enabled;
+  const button = $('box-select-toggle');
+  button.setAttribute('aria-pressed', String(enabled));
+  button.textContent = enabled ? 'Exit box selection' : 'Box select';
+  if (controls) controls.enabled = !enabled && !dragCandidate && !movePreview;
+}
+function updateSelectionRectangle(start, end) {
+  const rectangle = $('selection-rectangle');
+  rectangle.hidden = false;
+  rectangle.style.left = Math.min(start.x,end.x) + 'px'; rectangle.style.top = Math.min(start.y,end.y) + 'px';
+  rectangle.style.width = Math.abs(end.x-start.x) + 'px'; rectangle.style.height = Math.abs(end.y-start.y) + 'px';
+}
+function cancelBoxSelection() {
+  boxCandidate = null; $('selection-rectangle').hidden = true;
+  if (controls) controls.enabled = !boxSelectMode && !dragCandidate && !movePreview;
+}
+function beginObjectDrag(event) {
+  renderer.domElement.dataset.startX = event.clientX; renderer.domElement.dataset.startY = event.clientY;
+  if (event.button !== 0 || movePreview || editing || inspectorDirty) return;
+  if (boxSelectMode) {
+    boxCandidate = { pointerId:event.pointerId, start:{x:event.clientX,y:event.clientY}, end:{x:event.clientX,y:event.clientY} };
+    controls.enabled = false; renderer.domElement.setPointerCapture(event.pointerId);
+    updateSelectionRectangle(boxCandidate.start,boxCandidate.end); return;
+  }
+  const ray = pointerRay(event), hit = ray?.intersectObjects([...meshes.values()], true)[0];
+  const objectId = hit ? objectIdForHit(hit.object) : null;
+  if (!canEditObject(objectData.get(objectId))) return;
+  controls.enabled = false;
+  dragCandidate = { pointerId:event.pointerId, startX:event.clientX, startY:event.clientY, objectId, plane:$('move-plane').value, started:false, ghost:null, ghosts:null, objects:null };
+  renderer.domElement.setPointerCapture(event.pointerId); $('move-plane').disabled = true;
+}
+function updateObjectDrag(event) {
+  if (boxCandidate?.pointerId === event.pointerId) {
+    boxCandidate.end = {x:event.clientX,y:event.clientY}; updateSelectionRectangle(boxCandidate.start,boxCandidate.end); return;
+  }
+  const draft = dragCandidate;
+  if (!draft || draft.pointerId !== event.pointerId || (!draft.started && Math.hypot(event.clientX-draft.startX,event.clientY-draft.startY) <= 5)) return;
+  const object = objectData.get(draft.objectId);
+  if (!canEditObject(object) || editing || (!draft.started && selectedId === draft.objectId && inspectorDirty)) {
+    const permissionLost = !canEditObject(object); clearMovePreview();
+    if (permissionLost) $('group-move-status').textContent = 'Your permission to edit this shape changed; the local move preview was discarded.';
+    return;
+  }
+  if (!draft.started) {
+    if (!selectedIds.has(draft.objectId) && !selectObject(draft.objectId)) { clearMovePreview(); return; }
+    const ids = selectedIds.has(draft.objectId) ? [...selectedIds] : [draft.objectId];
+    const members = ids.map(id => objectData.get(id));
+    if (members.some(member => !canEditObject(member))) {
+      $('group-move-status').textContent = 'This group contains read-only shapes. Remove them from the selection before moving the group.';
+      clearMovePreview(); return;
+    }
+    if (ids.length > 1 && ids.length > MAX_GROUP_SELECTION) { $('group-move-status').textContent = 'A group can contain at most ' + MAX_GROUP_SELECTION + ' shapes.'; clearMovePreview(); return; }
+    draft.objects = members.map(member => structuredClone(member)); draft.object = draft.objects.find(member => member.id === draft.objectId);
+    draft.ghosts = new Map();
+    for (const member of draft.objects) {
+      const ghost = objectMesh(member);
+      ghost.traverse(child => {
+        if (!child.material) return;
+        child.material = child.material.clone(); child.material.color.set('#f3c969'); child.material.transparent = true; child.material.opacity = .42; child.material.depthWrite = false;
+      });
+      draft.ghosts.set(member.id,ghost); scene.add(ghost);
+    }
+    draft.ghost = draft.ghosts.get(draft.objectId); draft.started = true;
+    $('move-preview-status').hidden = false; $('move-preview-status').textContent = 'Drag preview — the shared world has not changed.';
+    $('move-cancel').hidden = false;
+  }
+  const target = placementHit(event,draft);
+  if (target) setMovePreviewPosition(draft,target);
+}
+function finishObjectDrag(event) {
+  if (boxCandidate?.pointerId === event.pointerId) {
+    const box = boxCandidate; cancelBoxSelection();
+    selectObjectsInBox(box.start,box.end,event.ctrlKey||event.metaKey); return;
+  }
+  const draft = dragCandidate;
+  if (draft && draft.pointerId === event.pointerId) {
+    dragCandidate = null; controls.enabled = !boxSelectMode;
+    if (draft.started && draft.previewPosition) {
+      movePreview = draft;
+      if (draft.objects.length > 1) $('group-move-apply').disabled = false;
+    } else clearMovePreview();
+  }
+  if (Math.hypot(event.clientX-Number(renderer.domElement.dataset.startX),event.clientY-Number(renderer.domElement.dataset.startY)) > 5) return;
+  const ray = pointerRay(event), hit = ray?.intersectObjects([...meshes.values()],true)[0], id = hit ? objectIdForHit(hit.object) : null;
+  if (event.ctrlKey||event.metaKey) selectObject(id,false,true);
+  else selectObject(id);
+}
+function disposeGroup(group) { group.traverse(child => { child.geometry?.dispose(); if (child.material?.map) child.material.map.dispose(); if (child.material) child.material.dispose(); }); }
 function fillInspector(object) {
   inspectorBase = object ? structuredClone(object) : null; inspectorDirty = false;
   $('edit-form').hidden = !object;
   if (!object) return;
   for (const field of ['position', 'size']) for (const axis of ['x', 'y', 'z']) $(`edit-${field}-${axis}`).value = object[field][axis];
   $('edit-color').value = object.color;
-  const canEdit = role === 'admin' || (role === 'builder' && object.ownerId === meId);
+  $('edit-sign-row').hidden=object.type!=='sign';$('edit-sign-text').disabled=object.type!=='sign';$('edit-sign-text').required=object.type==='sign';$('edit-sign-text').value=object.type==='sign'?object.text:'';
+  $('edit-beacon-row').hidden=object.type!=='beacon';$('edit-beacon-name').disabled=object.type!=='beacon';$('edit-beacon-name').required=object.type==='beacon';$('edit-beacon-name').value=object.type==='beacon'?object.name:'';
+  const lamp=object.type==='lamp';
+  $('edit-lamp-row').hidden=!lamp;$('edit-lamp-intensity').disabled=!lamp;$('edit-lamp-range').disabled=!lamp;$('edit-lamp-intensity').value=lamp?object.intensity:'';$('edit-lamp-range').value=lamp?object.range:'';
+  const interactive=['door','gate','button','lamp'].includes(object.type), doorway=['door','gate'].includes(object.type), button=object.type==='button';
+  const canEdit=role==='admin'||(role==='builder'&&object.ownerId===meId),canManageInteraction=interactive&&(role==='admin'||object.ownerId===meId),canUse=item=>role==='admin'||item.ownerId===meId||item.usePolicy==='all_players';
+  $('edit-use-policy').value=interactive?object.usePolicy:'owner_admin';
+  $('edit-interaction-row').hidden=!interactive;$('edit-button-row').hidden=!button;$('edit-target-state-row').hidden=!button;
+  $('edit-physics-options').hidden=interactive;
+  $('edit-interaction-fields').hidden=!interactive;$('edit-interaction-fields').disabled=editing||!canManageInteraction;
+  $('edit-interaction-apply').hidden=!interactive;$('edit-apply').hidden=interactive;
+  $('edit-reset').disabled=editing||(!canEdit&&!canManageInteraction);
+  const targetSelect=$('edit-target-id'),targets=(typeof worldState==='undefined'?[]:worldState.objects||[]).filter(item=>['door','gate'].includes(item.type));
+  targetSelect.replaceChildren();
+  const none=document.createElement('option');none.value='';none.textContent='No target';targetSelect.append(none);
+  for(const target of targets){const option=document.createElement('option');option.value=target.id;option.textContent=target.type+' '+target.id;targetSelect.append(option);}
+  if(button&&object.targetId&&!targets.some(target=>target.id===object.targetId)){const option=document.createElement('option');option.value=object.targetId;option.textContent='Missing target · '+object.targetId;targetSelect.append(option);}
+  targetSelect.value=button?(object.targetId??''):'';
+  $('edit-target-state').value=button?object.targetState:'open';
+  $('edit-blocks-movement').checked = object.blocksMovement;
+  $('edit-supports-player').checked = object.supportsPlayer;
   $('edit-fields').disabled = editing || !canEdit;
-  $('edit-message').textContent = !canEdit ? 'Read-only: you do not have permission to edit this shape.' : 'Changes are checked by the world server.';
+  $('interactive-actions').hidden=!interactive;
+  $('edit-open').hidden=!doorway;$('edit-close').hidden=!doorway;$('edit-use-button').hidden=!button;$('edit-lamp-on').hidden=!lamp;$('edit-lamp-off').hidden=!lamp;
+  $('edit-open').disabled=editing||!canUse(object);$('edit-close').disabled=editing||!canUse(object);$('edit-lamp-on').disabled=editing||!canUse(object)||object.on;$('edit-lamp-off').disabled=editing||!canUse(object)||!object.on;
+  const target=button?targets.find(item=>item.id===object.targetId):null;
+  $('edit-use-button').disabled=editing||!canUse(object)||!target||!canUse(target);
+  $('edit-message').textContent = !canEdit ? (canManageInteraction ? 'Geometry is read-only; you can manage interaction access.' : 'Read-only: you do not have permission to edit this object.') : 'Changes are checked by the world server.';
 }
-function selectObject(id, fromPoll = false) {
-  if (!fromPoll && id !== selectedId && inspectorDirty && !window.confirm('Discard unapplied changes to this shape?')) return;
-  const changed = id !== selectedId; selectedId = id;
-  if (selectionBox) { scene.remove(selectionBox); selectionBox.geometry.dispose(); selectionBox.material.dispose(); selectionBox = null; }
-  if (id && meshes.has(id)) { selectionBox = new THREE.BoxHelper(meshes.get(id), '#ffe5a1'); scene.add(selectionBox); }
-  const object = objectData.get(id);
-  $('selection-label').textContent = object ? `${object.type} · ${id.slice(0, 12)}` : 'No shape selected';
-  $('remove').disabled = !object || !(role === 'admin' || (role === 'builder' && object.ownerId === meId));
-  if (changed || !inspectorDirty || !object) fillInspector(object);
-  else if (JSON.stringify(object) !== JSON.stringify(inspectorBase)) $('edit-message').textContent = 'This shape changed on the server. Your unapplied values are preserved; Reset reloads the current shape.';
+function updateMovePreviewFromInspector() {
+  const draft = movePreview;
+  if (!draft?.ghost) return;
+  const values = ['x', 'y', 'z'].map(axis => $('edit-position-' + axis).value);
+  if (values.some(value => value === '' || !Number.isFinite(Number(value)))) {
+    $('move-preview-status').textContent = 'Enter a finite position for each axis.';
+    return;
+  }
+  const position = Object.fromEntries(['x', 'y', 'z'].map((axis, index) => [axis, Number(values[index])]));
+  draft.previewPosition = position; draft.manualPosition = true;
+  draft.ghost.position.set(position.x, position.y, position.z);
+  $('move-preview-status').textContent = 'Manual position preview. Apply changes to update the shared world.';
+}
+function pendingRemovalKey(id,generation=worldConnectionGeneration){return String(generation)+'\u0000'+String(id);}
+function updateRemoveButton(){
+  const selected=[...selectedIds].map(id=>objectData.get(id)).filter(Boolean);
+  $('remove').disabled=selected.length!==1||!canEditObject(selected[0])||pendingRemovals.has(pendingRemovalKey(selected[0].id));
+}
+function confirmPendingRemovals(state,generation,sequence){
+  if(generation!==worldConnectionGeneration||!Number.isSafeInteger(sequence)||!Number.isSafeInteger(state?.revision)||!Array.isArray(state.objects))return;
+  for(const [key,pending] of pendingRemovals){
+    if(pending.generation!==generation||sequence<=pending.afterReadSequence||state.revision<pending.beforeRevision||pending.status==='posting')continue;
+    pending.movementVersion=null;
+    const absent=!state.objects.some(object=>object.id===pending.id);
+    if(pending.status==='refused')pendingRemovals.delete(key);
+    else if(absent&&pending.status==='accepted'&&state.revision>=pending.revision){
+      pendingRemovals.delete(key);
+      feedback('Shape removed.');
+    }else if(absent&&pending.status==='unknown'&&state.revision>pending.beforeRevision)pendingRemovals.delete(key);
+  }
+  updateRemoveButton();
+}
+function selectObject(id, fromPoll = false, additive = false) {
+  if (fromPoll) return applySelection([...selectedIds],null,true);
+  if (additive && !id) return true;
+  const next = new Set(selectedIds); let primary = id;
+  if (additive) {
+    if (next.has(id)) { next.delete(id); primary = selectedId === id ? [...next].at(-1) ?? null : selectedId; }
+    else if (next.size < MAX_GROUP_SELECTION) next.add(id);
+    else { $('group-move-status').textContent = 'Selection is limited to ' + MAX_GROUP_SELECTION + ' shapes.'; return false; }
+  } else if (id && next.has(id)) {
+    if (next.size === 1) return true;
+    next.clear(); next.add(id);
+  } else { next.clear(); if (id) next.add(id); }
+  return applySelection(next,primary);
+}
+function selectObjectsInBox(start,end,additive=false) {
+  const rect = renderer.domElement.getBoundingClientRect(), left = Math.min(start.x,end.x), right = Math.max(start.x,end.x);
+  const top = Math.min(start.y,end.y), bottom = Math.max(start.y,end.y), ids = [];
+  camera.updateMatrixWorld?.();
+  for (const object of objectData.values()) {
+    const point = new THREE.Vector3(object.position.x,object.position.y,object.position.z).project(camera);
+    if (point.z < -1 || point.z > 1) continue;
+    const x = rect.left + (point.x+1)*rect.width/2, y = rect.top + (1-point.y)*rect.height/2;
+    if (x >= left && x <= right && y >= top && y <= bottom) ids.push(object.id);
+  }
+  const next = new Set(additive ? selectedIds : []); let skipped = false;
+  for (const id of ids) {
+    if (next.has(id)) continue;
+    if (next.size === MAX_GROUP_SELECTION) { skipped = true; break; }
+    next.add(id);
+  }
+  applySelection(next,[...next].at(-1));
+  if (skipped) $('group-move-status').textContent = 'Selection is limited to ' + MAX_GROUP_SELECTION + ' shapes; extra shapes were skipped.';
+}
+function refreshSelectionVisuals() {
+  for (const box of selectionBoxes.values()) { scene.remove(box); box.geometry.dispose(); box.material.dispose(); }
+  selectionBoxes.clear();
+  for (const id of selectedIds) {
+    const mesh = meshes.get(id), object = objectData.get(id); if (!mesh) continue;
+    const editable = role === 'admin' || (role === 'builder' && object?.ownerId === meId);
+    const box = new THREE.BoxHelper(mesh,editable?'#ffe5a1':'#aab7bd');
+    selectionBoxes.set(id,box); scene.add(box);
+  }
+}
+function previewObjectIds(draft) { return draft?.objects?.map(object => object.id) ?? (draft?.objectId ? [draft.objectId] : []); }
+function applySelection(ids, primary = null, fromPoll = false) {
+  const next = new Set([...ids].filter(id => objectData.has(id)).slice(0,MAX_GROUP_SELECTION));
+  const old = [...selectedIds], changed = old.length !== next.size || old.some(id => !next.has(id));
+  if (!changed && !fromPoll) return true;
+  if (!fromPoll && inspectorDirty && !window.confirm('Discard unapplied changes to this shape?')) return false;
+  const draft = movePreview ?? dragCandidate;
+  if ((fromPoll && previewObjectIds(draft).some(id => !next.has(id))) || (!fromPoll && changed && (movePreview || dragCandidate?.started))) clearMovePreview();
+  selectedIds.clear(); for (const id of next) selectedIds.add(id);
+  const previousPrimary = selectedId;
+  selectedId = next.has(primary) ? primary : next.has(previousPrimary) ? previousPrimary : [...next].at(-1) ?? null;
+  refreshSelectionVisuals();
+  const selected = [...selectedIds].map(id => objectData.get(id)), readOnly = selected.filter(object => !canEditObject(object)).length;
+  $('selection-label').textContent = selected.length === 0 ? 'No shape selected'
+    : selected.length === 1 ? selected[0].type + ' · ' + selected[0].id.slice(0,12) + (readOnly ? ' · Read only' : '')
+    : selected.length + ' shapes selected · ' + readOnly + ' read-only';
+  $('move-options').hidden = !selected.length;
+  $('group-controls').hidden = selected.length < 2;
+  $('edit-form').hidden = selected.length !== 1;
+  updateRemoveButton();
+  if (selected.length === 1) {
+    const object = selected[0];
+    if (previousPrimary !== selectedId || !inspectorDirty || !object) fillInspector(object);
+    else if (JSON.stringify(object) !== JSON.stringify(inspectorBase)) $('edit-message').textContent = 'This shape changed on the server. Your unapplied values are preserved; Reset reloads the current shape.';
+  } else {
+    inspectorBase = null; inspectorDirty = false; $('edit-fields').disabled = true; $('edit-interaction-fields').disabled = true;
+    if (selected.length > 1) $('group-move-status').textContent = readOnly
+      ? readOnly + ' read-only shape(s) selected. Remove them before moving this group.'
+      : 'Drag any selected shape to preview one shared group move.';
+  }
+  $('group-move-apply').disabled = true;
+  return true;
 }
 function renderWorld(state, movementVersion = localMovementVersion) {
   if (state.revision < latestStateRevision) return;
-  latestStateRevision = state.revision;
+  latestStateRevision = state.revision; worldState = state; worldRevision = state.revision;
   const firstState = meId !== state.me.id, savedPlayer = state.players.find(p => p.id === state.me.id);
-  if (savedPlayer && movementVersion === localMovementVersion && !moveRunning && (firstState || positionKey(playerPosition) === lastPosition)) { playerPosition = { ...savedPlayer.position }; lastPosition = positionKey(savedPlayer.position); }
+  if (savedPlayer && movementVersion === localMovementVersion && !moveRunning && (firstState || positionKey(playerPosition) === lastPosition)) { playerPosition = { ...savedPlayer.position }; playerVelocityY = savedPlayer.velocityY ?? 0; lastPosition = positionKey(savedPlayer.position); }
+  const accessChanged = meId !== state.me.id || role !== state.me.role;
   meId = state.me.id; role = state.me.role; $('role').textContent = `Role: ${state.me.role}`; $('revision').textContent = `REV ${state.revision}`;
+  const draft = movePreview ?? dragCandidate;
+  if (accessChanged && previewObjectIds(draft).some(id => !objectData.has(id) || !canEditObject(objectData.get(id)))) {
+    clearMovePreview(); $('group-move-status').textContent = 'Your permission to edit a selected shape changed; the local move preview was discarded.';
+  }
   const nextSnapshot = JSON.stringify(state.objects);
   if (objectSnapshot !== nextSnapshot) {
-    for (const mesh of meshes.values()) { sceneRoot.remove(mesh); disposeGroup(mesh); } meshes.clear();
+    for (const mesh of meshes.values()) { sceneRoot.remove(mesh); disposeGroup(mesh); } meshes.clear();beaconLabels.clear();lampLights.clear();
     objectData.clear();
-    for (const object of state.objects) { objectData.set(object.id, object); const mesh = objectMesh(object); meshes.set(object.id, mesh); sceneRoot.add(mesh); }
-    selectObject(meshes.has(selectedId) ? selectedId : null, true); worldRevision = state.revision; objectSnapshot = nextSnapshot;
-  }
+    for (const object of state.objects) { objectData.set(object.id, object); const mesh = objectMesh(object); meshes.set(object.id, mesh); sceneRoot.add(mesh);if(mesh.userData.beaconLabel)beaconLabels.set(object.id,{mesh,label:mesh.userData.beaconLabel});if(mesh.userData.lampLight)lampLights.set(object.id,{object,light:mesh.userData.lampLight,emitter:mesh.userData.lampEmitter}); }
+    objectSnapshot = nextSnapshot; selectObject(null,true);
+  } else if (accessChanged) selectObject(null,true);
+  if(accessChanged&&role!=='admin'&&worldLightingPreview){worldLightingPreview=null;$('world-light-message').textContent='Lighting preview discarded because admin access changed.';}
+  updateWorldLighting(state);updateLightingControls(accessChanged);
+  const online = Array.isArray(state.onlinePlayerIds) ? new Set(state.onlinePlayerIds) : null;
   const live = new Set();
   for (const remote of state.players) {
-    if (remote.id === meId) continue; live.add(remote.id);
+    if (remote.id === meId || (online && !online.has(remote.id))) continue; live.add(remote.id);
     if (!otherPlayers.has(remote.id)) { const mesh = avatar('#8ba5c0'); otherPlayers.set(remote.id, mesh); scene.add(mesh); }
-    otherPlayers.get(remote.id).position.set(remote.position.x, 0, remote.position.z);
+    otherPlayers.get(remote.id).position.set(remote.position.x, remote.position.y, remote.position.z);
   }
   for (const [id, mesh] of otherPlayers) if (!live.has(id)) { scene.remove(mesh); disposeGroup(mesh); otherPlayers.delete(id); }
 }
 async function poll() {
-  if (pollRunning || !bridge) return; pollRunning = true;
-  const generation = settingsGeneration, movementVersion = localMovementVersion;
-  try { const state = await request('/state'); if (generation !== settingsGeneration) return; if (state.error) throw new Error(state.message || state.error); if (scene) renderWorld(state, movementVersion); $('connection').textContent = '● World connected'; $('connection').classList.remove('offline'); }
-  catch (error) { if (generation !== settingsGeneration) return; $('connection').textContent = '○ World offline'; $('connection').classList.add('offline'); feedback(error.message, true); }
-  finally { pollRunning = false; }
+  if(!bridge)return null;
+  const generation=settingsGeneration,connectionGeneration=worldConnectionGeneration;
+  if(activeWorldPoll){
+    const active=activeWorldPoll;
+    const state=await active.promise;
+    if(generation!==settingsGeneration||connectionGeneration!==worldConnectionGeneration)return null;
+    return active.generation===generation&&active.connectionGeneration===connectionGeneration?state:poll();
+  }
+  const reconciliationPreview=worldLightingPreview?.needsReconcile?worldLightingPreview:null;
+  let movementVersion=localMovementVersion;
+  for(const pending of pendingRemovals.values()){
+    if(pending.generation===connectionGeneration&&Number.isSafeInteger(pending.movementVersion))movementVersion=Math.min(movementVersion,pending.movementVersion);
+  }
+  const active={generation,connectionGeneration,movementVersion,sequence:++worldStateRequestSequence,promise:null};
+  let resolveActive;
+  active.promise=new Promise(resolve=>{resolveActive=resolve;});
+  activeWorldPoll=active;
+  const finish=async()=>{
+    let result=null;
+    try{
+      const state=await request('/state');
+      if(generation!==settingsGeneration||connectionGeneration!==worldConnectionGeneration)return;
+      if(state?.error)throw new Error(state.message||state.error);
+      if(scene&&state.revision>=latestStateRevision){
+        renderWorld(state,active.movementVersion);
+        confirmPendingRemovals(state,connectionGeneration,active.sequence);
+      }
+      if(reconciliationPreview&&worldLightingPreview===reconciliationPreview&&worldState===state){
+        worldLightingPreview=null;
+        $('world-light-message').textContent='World state confirmed after the Apply outcome became unknown. Review current lighting before changing connections.';
+        updateLightingControls(true);
+      }
+      $('connection').textContent='● World connected';$('connection').classList.remove('offline');
+      result=state;
+    }catch(error){
+      if(generation===settingsGeneration&&connectionGeneration===worldConnectionGeneration){
+        $('connection').textContent='○ World offline';$('connection').classList.add('offline');feedback(error.message,true);
+      }
+    }finally{
+      if(activeWorldPoll===active)activeWorldPoll=null;
+      resolveActive(result);
+    }
+  };
+  void finish();
+  return await active.promise;
 }
-function positionKey(position) { return `${position.x.toFixed(2)},${position.z.toFixed(2)}`; }
+async function pollAfterRemoval(afterSequence,generation) {
+  while(generation===worldConnectionGeneration){
+    const active=activeWorldPoll;
+    if(active){
+      const state=await active.promise;
+      if(generation!==worldConnectionGeneration)return null;
+      if(active.sequence>afterSequence&&active.generation===settingsGeneration&&active.connectionGeneration===generation)return state;
+      continue;
+    }
+    const before=worldStateRequestSequence;
+    const state=await poll();
+    if(generation!==worldConnectionGeneration)return null;
+    if(worldStateRequestSequence>afterSequence||worldStateRequestSequence===before)return state;
+  }
+  return null;
+}
+const positionKeyCoordinate = value => value === PLAYER_BOUNDARY ? 'edge+' : value === -PLAYER_BOUNDARY ? 'edge-' : value.toFixed(2);
+function positionKey(position) { return `${positionKeyCoordinate(position.x)},${position.y.toFixed(8)},${positionKeyCoordinate(position.z)}`; }
 let lastPosition = '';
+// A failed smoke callback must never alter input or movement behavior.
+function traceSmokeJump(event, value, details) {
+  try { window.__TUS_SMOKE_JUMP_TRACE?.(event, value, details); } catch {}
+}
+function currentSmokeMovementFrame() {
+  const trace = window.__TUS_SMOKE_JUMP_TRACE_STATE;
+  if (trace?.active !== true || trace.captureRafFrames !== true) return null;
+  const frame = latestSmokeMovementFrame;
+  return frame && frame.at >= trace.startedAt ? frame : null;
+}
+function updatePlayerPresentation() {
+  player.position.set(playerPosition.x, playerPosition.y, playerPosition.z);
+  $('coordinates').textContent = `X ${playerPosition.x.toFixed(1)} · Y ${playerPosition.y.toFixed(1)} · Z ${playerPosition.z.toFixed(1)}`;
+}
 async function syncPosition() {
-  const position = { ...playerPosition }, key = positionKey(position), generation = settingsGeneration, movementVersion = localMovementVersion;
-  if (moveRunning || key === lastPosition || !meId || !bridge) return; moveRunning = true;
+  const position = { ...playerPosition }, key = positionKey(playerPosition), generation = settingsGeneration, movementVersion = localMovementVersion, jump = jumpRequested;
+  const requestAt = performance.now(), rafEpoch = movementFrameEpoch;
+  const fallbackSync = lastMovementSyncFrameEpoch === rafEpoch && playerVelocityY !== 0;
+  let fallbackStepApplied = false;
+  if (fallbackSync) {
+    const typing = ['INPUT', 'TEXTAREA', 'SELECT'].includes(document.activeElement?.tagName) || Boolean(document.querySelector('dialog[open]'));
+    let x = !typing && document.hasFocus() ? Number(keys.has('d')) - Number(keys.has('a')) : 0;
+    let z = !typing && document.hasFocus() ? Number(keys.has('s')) - Number(keys.has('w')) : 0;
+    const length = Math.hypot(x, z);
+    if (length && lastMovementSyncAt !== null) {
+      x /= length; z /= length;
+      const dt = Math.min(.25, Math.max(0, (requestAt - lastMovementSyncAt) / 1000));
+      if (dt > 0) {
+        position.x += x * dt * WALK_SPEED;
+        position.z += z * dt * WALK_SPEED;
+        fallbackStepApplied = true;
+      }
+    }
+  }
+  const traceActive = window.__TUS_SMOKE_JUMP_TRACE_STATE?.active === true;
+  if (moveRunning) { traceSmokeJump('move.skip', 'move-running', { movementFrame: currentSmokeMovementFrame() }); return; }
+  if (key === lastPosition && !jump && playerVelocityY === 0) { traceSmokeJump('move.skip', 'stationary', { movementFrame: currentSmokeMovementFrame() }); return; }
+  if (!meId) { traceSmokeJump('move.skip', 'no-player', { movementFrame: currentSmokeMovementFrame() }); return; }
+  if (!bridge) { traceSmokeJump('move.skip', 'no-bridge', { movementFrame: currentSmokeMovementFrame() }); return; }
+  const requestId = traceActive ? ++smokeMoveRequestSequence : null;
+  const requestFrame = traceActive ? currentSmokeMovementFrame() : null;
+  moveRunning = true;
+  lastMovementSyncFrameEpoch = rafEpoch; lastMovementSyncAt = requestAt;
+  let responseFrame = null;
   try {
-    const result = await request('/command', 'POST', { type: 'move', position });
+    traceSmokeJump('move.jump', jump, {
+      requestId, movementFrame: requestFrame,
+      position: {
+        x: Number.isFinite(position.x) ? position.x : null,
+        y: Number.isFinite(position.y) ? position.y : null,
+        z: Number.isFinite(position.z) ? position.z : null,
+      },
+    });
+    const result = await request('/command', 'POST', { type: 'move', position, jump });
+    responseFrame = currentSmokeMovementFrame();
+    let responseOutcome, clientApplied = false;
     if (generation === settingsGeneration && !result.error && Number.isSafeInteger(result.revision) && result.revision >= latestStateRevision) {
       latestStateRevision = result.revision;
-      if (movementVersion === localMovementVersion) playerPosition = position;
-      lastPosition = key;
+      if (movementVersion === localMovementVersion && result.position) {
+        playerPosition = result.position;
+        playerVelocityY = result.velocityY ?? 0;
+        clientApplied = true;
+        // This server fallback already advanced the idle RAF interval.
+        if (fallbackStepApplied) {
+          clock.getDelta();
+          updatePlayerPresentation();
+        }
+      }
+      if (jump) jumpRequested = false;
+      lastPosition = positionKey(result.position ?? position);
+      responseOutcome = 'accepted';
     } else if (generation === settingsGeneration && !result.error && Number.isSafeInteger(result.revision) && movementVersion === localMovementVersion) {
       lastPosition = positionKey(playerPosition);
+      responseOutcome = 'stale';
+    } else {
+      responseOutcome = result.error ? 'rejected' : 'stale';
     }
-  } catch { /* The status poll reports connectivity failures. */ } finally { moveRunning = false; }
+    traceSmokeJump('move.result', responseOutcome, {
+      requestId, requestFrameId: requestFrame?.frameId ?? null, responseFrameId: responseFrame?.frameId ?? null,
+      requestMovementVersion: movementVersion, responseMovementVersion: localMovementVersion,
+      revision: Number.isSafeInteger(result.revision) ? result.revision : null,
+      position: {
+        x: Number.isFinite(result.position?.x) ? result.position.x : null,
+        y: Number.isFinite(result.position?.y) ? result.position.y : null,
+        z: Number.isFinite(result.position?.z) ? result.position.z : null,
+      },
+      clientApplied,
+    });
+    if (jump) traceSmokeJump('move.jump-response', {
+      requestId, requestFrameId: requestFrame?.frameId ?? null, responseFrameId: responseFrame?.frameId ?? null,
+      postAttempted: true, responseReceived: true, outcome: responseOutcome, serverPosition: result.position,
+      serverVelocityY: result.velocityY, serverRevision: result.revision, clientApplied,
+    });
+  } catch {
+    responseFrame = currentSmokeMovementFrame();
+    if (jump) traceSmokeJump('move.jump-response', {
+      requestId, requestFrameId: requestFrame?.frameId ?? null, responseFrameId: responseFrame?.frameId ?? null,
+      postAttempted: true, responseReceived: false, outcome: 'request-failed', clientApplied: false,
+    });
+    traceSmokeJump('move.result', 'request-failed', {
+      requestId, requestFrameId: requestFrame?.frameId ?? null, responseFrameId: responseFrame?.frameId ?? null,
+      requestMovementVersion: movementVersion, responseMovementVersion: localMovementVersion,
+    });
+    /* The status poll reports connectivity failures. */
+  } finally { moveRunning = false; }
 }
 async function command(body) { const result = await request('/command', 'POST', body); if (result.error) throw new Error(result.message || result.error); await poll(); return result; }
 
-for (const button of document.querySelectorAll('[data-kind]')) button.addEventListener('click', () => { selectedKind = button.dataset.kind; document.querySelectorAll('[data-kind]').forEach(el => el.classList.toggle('selected', el === button)); });
-$('build-form').addEventListener('submit', async event => { event.preventDefault(); const button = event.submitter; button.disabled = true; try { await command({ type: 'build', objectType: selectedKind, position: { x: Number($('build-x').value), y: selectedKind === 'block' ? 1 : .5, z: Number($('build-z').value) } }); feedback(`${selectedKind[0].toUpperCase() + selectedKind.slice(1)} placed in the shared world.`); } catch (error) { feedback(error.message, true); } finally { button.disabled = false; } });
-$('remove').addEventListener('click', async () => { if (!selectedId) return; const id = selectedId; $('remove').disabled = true; try { await command({ type: 'remove', id }); feedback('Shape removed.'); } catch (error) { feedback(error.message, true); } finally { $('remove').disabled = !selectedId; } });
-$('edit-form').addEventListener('input', () => { inspectorDirty = true; });
-$('edit-reset').addEventListener('click', () => fillInspector(objectData.get(selectedId)));
+async function applyInteractiveAction(object, body) {
+  if (editing) return;
+  editing = true;
+  for (const id of ['edit-open','edit-close','edit-use-button','edit-lamp-on','edit-lamp-off']) $(id).disabled = true;
+  const generation = settingsGeneration;
+  try {
+    const result = await command(body);
+    if (generation !== settingsGeneration) return;
+    if (result.object) objectData.set(result.object.id, result.object);
+    if (result.button) objectData.set(result.button.id, result.button);
+    feedback('Interactive action applied.');
+  } catch (error) {
+    if (generation === settingsGeneration) feedback(error.message + ' Refresh world state before retrying.', true);
+  } finally {
+    editing = false;
+    if (inspectorBase?.id === object.id && generation === settingsGeneration) fillInspector(objectData.get(object.id) ?? object);
+  }
+}
+$('edit-open').addEventListener('click', () => {
+  const object=inspectorBase&&(objectData.get(inspectorBase.id)??inspectorBase);
+  if(object&&['door','gate'].includes(object.type))return applyInteractiveAction(object,{type:'set_state',id:object.id,state:'open',expectedVersion:object.version});
+});
+$('edit-close').addEventListener('click', () => {
+  const object=inspectorBase&&(objectData.get(inspectorBase.id)??inspectorBase);
+  if(object&&['door','gate'].includes(object.type))return applyInteractiveAction(object,{type:'set_state',id:object.id,state:'closed',expectedVersion:object.version});
+});
+$('edit-use-button').addEventListener('click', () => {
+  const button=inspectorBase&&(objectData.get(inspectorBase.id)??inspectorBase);
+  if(!button||button.type!=='button')return;
+  const target=(worldState.objects||[]).find(item=>item.id===button.targetId&&['door','gate'].includes(item.type));
+  if(!target){feedback('The button target is missing. Refresh the world before retrying.',true);return;}
+  return applyInteractiveAction(button,{type:'use',id:button.id,expectedVersion:button.version,expectedTargetVersion:target.version});
+});
+$('edit-lamp-on').addEventListener('click',()=>{const lamp=inspectorBase&&(objectData.get(inspectorBase.id)??inspectorBase);if(lamp?.type==='lamp')return applyInteractiveAction(lamp,{type:'set_state',id:lamp.id,state:'on',expectedVersion:lamp.version});});
+$('edit-lamp-off').addEventListener('click',()=>{const lamp=inspectorBase&&(objectData.get(inspectorBase.id)??inspectorBase);if(lamp?.type==='lamp')return applyInteractiveAction(lamp,{type:'set_state',id:lamp.id,state:'off',expectedVersion:lamp.version});});
+
+for (const button of document.querySelectorAll('[data-kind]')) button.addEventListener('click', () => {
+  if (editing) return;
+  selectedKind = button.dataset.kind; selectedPreset = button.dataset.preset || selectedKind;
+  document.querySelectorAll('[data-kind]').forEach(el => el.classList.toggle('selected', el === button));
+  const directional = selectedKind === 'stairs' || selectedKind === 'ramp';
+  $('build-direction-row').hidden = !directional; $('build-direction').disabled = !directional;
+  const sign=selectedKind==='sign',beacon=selectedKind==='beacon';
+  $('build-sign-row').hidden=!sign;$('build-sign-text').disabled=!sign;$('build-sign-text').required=sign;
+  $('build-beacon-row').hidden=!beacon;$('build-beacon-name').disabled=!beacon;$('build-beacon-name').required=beacon;
+  clearBuildPreview();
+});
+$('build-form').addEventListener('submit', event => { event.preventDefault(); previewSelectedBuild(); });
+$('build-apply').addEventListener('click', applyBuildPreview);
+$('build-cancel').addEventListener('click', () => {
+  if (editing) return;
+  const attempted = buildPreview?.attempted === true;
+  clearBuildPreview();
+  feedback(attempted
+    ? 'Only the local preview was cleared. The build may have been saved. Check the shared world before trying again.'
+    : 'Build preview cancelled; the shared world was not changed.', attempted);
+});
+async function removeSelectedShape() {
+  if(!selectedId||selectedIds.size!==1)return;
+  const id=selectedId,generation=worldConnectionGeneration,key=pendingRemovalKey(id,generation),movementVersion=localMovementVersion;
+  if(pendingRemovals.has(key))return;
+  const beforeRevision=Number.isSafeInteger(worldState?.revision)?worldState.revision:latestStateRevision;
+  const pending={id,generation,beforeRevision,afterReadSequence:worldStateRequestSequence,status:'posting',revision:null,movementVersion};
+  pendingRemovals.set(key,pending);updateRemoveButton();
+  try{
+    const result=await request('/command','POST',{type:'remove',id});
+    if(generation!==worldConnectionGeneration)return;
+    if(result?.commandRefused===true&&typeof result.error==='string'){
+      pending.status='refused';pending.afterReadSequence=worldStateRequestSequence;
+      feedback(typeof result.message==='string'&&result.message?result.message:result.error,true);
+      return;
+    }
+    if(result?.error)throw new Error('unconfirmed');
+    if(!Number.isSafeInteger(result?.revision)||result.revision<0){
+      pending.status='unknown';pending.afterReadSequence=worldStateRequestSequence;
+      feedback('The remove outcome is unknown. No retry was sent; wait for a fresh world state before trying again.',true);
+      return;
+    }
+    pending.status='accepted';pending.revision=result.revision;pending.afterReadSequence=worldStateRequestSequence;
+    await pollAfterRemoval(pending.afterReadSequence,generation);
+    if(generation!==worldConnectionGeneration)return;
+    if(pendingRemovals.has(key))feedback('The server accepted removal, but the displayed world has not confirmed it. No retry was sent.');
+  }catch{
+    if(generation!==worldConnectionGeneration)return;
+    if(pending.status==='posting'){pending.status='unknown';pending.afterReadSequence=worldStateRequestSequence;}
+    feedback(pending.status==='accepted'
+      ?'The server accepted removal, but the displayed world has not confirmed it. No retry was sent.'
+      :'The remove outcome is unknown. No retry was sent; wait for a fresh world state before trying again.',pending.status!=='accepted');
+  }finally{
+    if(generation===worldConnectionGeneration)updateRemoveButton();
+  }
+}
+$('remove').addEventListener('click',removeSelectedShape);
+$('move-grid-step').disabled = !$('move-snap-enabled').checked;
+$('move-snap-enabled').addEventListener('change', () => { $('move-grid-step').disabled = !$('move-snap-enabled').checked; refreshMovePreview(); });
+$('move-grid-step').addEventListener('input', refreshMovePreview);
+$('move-cancel').addEventListener('click', cancelMovePreview);
+$('box-select-toggle').addEventListener('click', () => setBoxSelectionMode(!boxSelectMode));
+async function applyGroupMove() {
+  const draft = movePreview;
+  if (!draft || draft.objects?.length < 2 || !draft.changes?.length || editing) return;
+  const generation = settingsGeneration, button = $('group-move-apply');
+  button.disabled = true; editing = true;
+  const matches = objects => draft.changes.every(change => {
+    const object = objects.find(item => item.id === change.id);
+    return object && ['x','y','z'].every(axis => object.position[axis] === change.position[axis]);
+  });
+  try {
+    const result = await command({type:'move_group',changes:draft.changes});
+    if (generation !== settingsGeneration) return;
+    if (!Array.isArray(result.objects) || !matches(result.objects)) throw new Error('The server response did not confirm every moved shape.');
+    clearMovePreview(); $('group-move-status').textContent = 'The server confirmed all ' + draft.objects.length + ' shapes moved in one update.';
+    feedback('Group move saved on the server.');
+  } catch (error) {
+    if (generation !== settingsGeneration) return;
+    let confirmed = false, stateRead = false;
+    try {
+      const snapshot = await request('/state');
+      if (generation !== settingsGeneration) return;
+      if (snapshot.error) throw new Error(snapshot.message || snapshot.error);
+      renderWorld(snapshot); stateRead = true; confirmed = matches(snapshot.objects);
+    } catch { /* Do not retry an operation whose outcome is unknown. */ }
+    clearMovePreview();
+    $('group-move-status').textContent = confirmed
+      ? 'The refreshed server state confirms every shape moved; no retry was sent.'
+      : error.message + (stateRead ? ' The group was not confirmed at its target. Review the world and create a new preview; no retry was sent.' : ' The outcome is unknown. Refresh the world before trying again; no retry was sent.');
+    feedback($('group-move-status').textContent,!confirmed);
+  } finally {
+    editing = false; button.disabled = !movePreview;
+  }
+}
+$('group-move-apply').addEventListener('click', applyGroupMove);
+$('edit-form').addEventListener('input', event => {
+  const id = event?.target?.id;
+  if (!id?.startsWith('edit-position-') && !id?.startsWith('edit-size-') && !['edit-color', 'edit-blocks-movement', 'edit-supports-player','edit-sign-text','edit-beacon-name','edit-use-policy','edit-target-id','edit-target-state','edit-lamp-intensity','edit-lamp-range'].includes(id)) return;
+  inspectorDirty = true;
+  if (id.startsWith('edit-position-')) updateMovePreviewFromInspector();
+});
+$('edit-reset').addEventListener('click', () => { if (movePreview || dragCandidate) cancelMovePreview(); else fillInspector(objectData.get(selectedId)); });
 $('edit-form').addEventListener('submit', async event => {
   event.preventDefault(); if (!selectedId || !inspectorBase || editing) return;
   const id = selectedId, baseline = inspectorBase, current = objectData.get(id), body = { type: 'update', id };
@@ -166,56 +1286,398 @@ $('edit-form').addEventListener('submit', async event => {
     if (JSON.stringify(value) !== JSON.stringify(baseline[field])) body[field] = value;
   }
   if ($('edit-color').value !== baseline.color) body.color = $('edit-color').value;
+  if(baseline.type==='sign'&&$('edit-sign-text').value!==baseline.text)body.text=$('edit-sign-text').value;
+  if(baseline.type==='beacon'&&$('edit-beacon-name').value!==baseline.name)body.name=$('edit-beacon-name').value;
+  if(baseline.type==='lamp')for(const field of ['intensity','range']){const value=Number($('edit-lamp-'+field).value);if(value!==baseline[field])body[field]=value;}
+  if (!['door','gate','button','lamp'].includes(baseline.type)) for (const [field, input] of [['blocksMovement', 'edit-blocks-movement'], ['supportsPlayer', 'edit-supports-player']]) {
+    const checked = $(input).checked;
+    if (checked !== baseline[field]) body[field] = checked;
+  }
+  if(['door','gate','button','lamp'].includes(baseline.type)&&$('edit-use-policy').value!==baseline.usePolicy)body.usePolicy=$('edit-use-policy').value;
+  if(baseline.type==='button'){
+    const targetId=$('edit-target-id').value||null,targetState=$('edit-target-state').value;
+    if(targetId!==baseline.targetId)body.targetId=targetId;
+    if(targetState!==baseline.targetState)body.targetState=targetState;
+  }
   const fields = Object.keys(body).filter(key => !['type', 'id'].includes(key));
   if (!fields.length) { $('edit-message').textContent = 'No changes to apply.'; return; }
   if (!current || fields.some(field => JSON.stringify(current[field]) !== JSON.stringify(baseline[field]))) { $('edit-message').textContent = 'A field you edited also changed on the server. Reset to reload it before applying.'; return; }
-  body.expected = Object.fromEntries(fields.map(field => [field, structuredClone(baseline[field])]));
-  inspectorDirty = true; editing = true; $('edit-fields').disabled = true; const generation = settingsGeneration;
+  const movePrecondition = Object.hasOwn(body, 'position') ? positionUpdateCommand(current, body.position).expected : {};
+  body.expected = {
+    ...Object.fromEntries(fields.filter(field => field !== 'position').map(field => [field, structuredClone(baseline[field])])),
+    ...movePrecondition,
+  };
+  inspectorDirty = true; editing = true; $('edit-fields').disabled = true; $('edit-interaction-fields').disabled = true; $('edit-reset').disabled = true; const generation = settingsGeneration;
   try {
     const result = await command(body);
     if (generation !== settingsGeneration) return;
     if (result.object) objectData.set(id, result.object);
+    clearMovePreview();
     if (selectedId === id) { inspectorDirty = false; fillInspector(objectData.get(id)); $('edit-message').textContent = 'Changes saved on the server.'; }
     feedback('Shape updated on the server.');
-  } catch (error) { if (generation === settingsGeneration) { await poll(); if (generation !== settingsGeneration) return; if (selectedId === id) $('edit-message').textContent = error.message + ' Your unapplied values are preserved. Reset to reload the server values.'; feedback(error.message, true); } }
-  finally { editing = false; const object = objectData.get(selectedId); $('edit-fields').disabled = !object || !(role === 'admin' || (role === 'builder' && object.ownerId === meId)); }
+  } catch (error) {
+    if (generation !== settingsGeneration) return;
+    let confirmed = false;
+    try {
+      const snapshot = await request('/state');
+      if (generation !== settingsGeneration) return;
+      if (snapshot.error) throw new Error(snapshot.message || snapshot.error);
+      renderWorld(snapshot);
+      const latest = objectData.get(id);
+      confirmed = Boolean(latest && fields.every(field => JSON.stringify(latest[field]) === JSON.stringify(body[field])));
+    } catch { /* Preserve the draft when the server outcome cannot be confirmed. */ }
+    if (generation !== settingsGeneration) return;
+    if (confirmed) {
+      clearMovePreview();
+      if (selectedId === id) { inspectorDirty = false; fillInspector(objectData.get(id)); $('edit-message').textContent = 'Server state confirms the change; no retry was sent.'; }
+      feedback('Shape update confirmed from server state.');
+    } else {
+      if (selectedId === id) $('edit-message').textContent = error.message + ' The outcome may be unknown. Check the server state before retrying; your local proposal is preserved.';
+      $('move-preview-status').textContent = 'Server outcome not confirmed. Check the shared world before retrying.';
+      feedback(error.message, true);
+    }
+  }
+  finally { editing = false; const object = objectData.get(selectedId); $('edit-fields').disabled = !object || !(role === 'admin' || (role === 'builder' && object.ownerId === meId)); $('edit-interaction-fields').disabled = !object || !(role === 'admin' || object.ownerId === meId); $('edit-reset').disabled = !object || !(role === 'admin' || (role === 'builder' && object.ownerId === meId) || (['door','gate','button','lamp'].includes(object.type) && object.ownerId === meId)); }
 });
-window.addEventListener('keydown', event => { if (!['INPUT', 'TEXTAREA'].includes(document.activeElement?.tagName)) keys.add(event.key.toLowerCase()); });
+function setFullscreenState(value) {
+  isFullscreen = value === true;
+  const button = $('fullscreen-toggle');
+  button.textContent = isFullscreen ? 'Exit full screen' : 'Full screen';
+  button.setAttribute('aria-pressed', String(isFullscreen));
+  button.title = isFullscreen ? 'Exit full screen (F11 or Escape)' : 'Enter full screen (F11)';
+  $('fullscreen-status').textContent = '';
+}
+function requestFullscreenToggle() {
+  bridge.toggleFullscreen().catch(error => { $('fullscreen-status').textContent = `Fullscreen failed: ${error.message}`; });
+}
+bridge.onFullscreenChange(setFullscreenState);
+$('fullscreen-toggle').addEventListener('click', requestFullscreenToggle);
+setFullscreenState(false);
+window.addEventListener('keydown', event => {
+  if (['INPUT', 'TEXTAREA', 'SELECT'].includes(document.activeElement?.tagName) || document.querySelector('dialog[open]')) return;
+  if (event.code === 'Escape' && boxCandidate) { event.preventDefault(); cancelBoxSelection(); setBoxSelectionMode(false); return; }
+  if (event.code === 'Escape' && boxSelectMode) { event.preventDefault(); setBoxSelectionMode(false); return; }
+  if (event.code === 'Escape' && (dragCandidate || movePreview)) { event.preventDefault(); cancelMovePreview(); return; }
+  if (event.code === 'F11') { event.preventDefault(); if (!event.repeat) requestFullscreenToggle(); return; }
+  if (event.code === 'Escape' && isFullscreen) { event.preventDefault(); requestFullscreenToggle(); return; }
+  if (event.code === 'Space') { event.preventDefault(); if (!event.repeat) { jumpRequested = true; traceSmokeJump('jumpRequested', jumpRequested); } return; }
+  keys.add(event.key.toLowerCase());
+});
 window.addEventListener('keyup', event => keys.delete(event.key.toLowerCase())); window.addEventListener('blur', () => keys.clear());
+let pendingCodexSelection = null;
 $('find-codex').addEventListener('click', async () => {
-  const button=$('find-codex'),results=$('codex-results');button.disabled=true;results.textContent='Looking in known installation locations…';
+  const button=$('find-codex'),results=$('codex-results'),status=$('codex-search-status');button.disabled=true;results.replaceChildren();status.textContent='Searching known locations…';
   try {
-    const found=await bridge.findCodex();results.replaceChildren();
-    if(!found.candidates.length){const note=document.createElement('p');note.textContent='No native Codex executable found. You can choose its file manually.';results.append(note);}
-    for(const candidate of found.candidates){const choice=document.createElement('button');choice.type='button';choice.className='codex-candidate';const label=document.createElement('strong');label.textContent=candidate.label;const location=document.createElement('small');location.textContent=candidate.path;choice.append(label,location);choice.addEventListener('click',()=>{$('codex').value=candidate.path;$('settings-message').textContent='Selected '+candidate.label+'. Connect to use it.';});results.append(choice);}
+    const found=await bridge.findCodex(),candidates=found.candidates;results.replaceChildren();
+    status.textContent=found.incomplete
+      ? (candidates.length?'Some locations could not be checked; results may be incomplete. Select a candidate or choose a file manually.':'Search incomplete; no candidate was confirmed. Choose a file manually.')
+      : (candidates.length?candidates.length+' Codex candidate'+(candidates.length===1?'':'s')+' found. Select one or choose a file manually.':'No candidate was found in the searched locations. Choose a file manually.');
+    for(const candidate of candidates){
+      const choice=document.createElement('button');choice.type='button';choice.className='codex-candidate';const label=document.createElement('strong');label.textContent='Select '+candidate.label;choice.append(label);
+      choice.addEventListener('click',()=>{
+        const message=$('settings-message');
+        if(!pendingCodexSelection)pendingCodexSelection={previous:message.textContent};
+        pendingCodexSelection.message='Selected '+candidate.label+'. Connect to use it.';
+        $('codex').value=candidate.path;message.textContent=pendingCodexSelection.message;
+      });results.append(choice);
+      const disclosure=document.createElement('details'),summary=document.createElement('summary'),location=document.createElement('small');summary.textContent='Show full local path';location.className='codex-result-path';location.textContent=candidate.path;disclosure.append(summary,location);results.append(disclosure);
+    }
     for(const tip of found.hints||[]){const note=document.createElement('p');note.className='muted small';note.textContent=tip;results.append(note);}
-    if(found.incomplete){const note=document.createElement('p');note.textContent='Some locations could not be inspected. Manual selection is still available.';results.append(note);}
-  }catch(error){results.textContent=error.message;}finally{button.disabled=false;}
+  }catch{results.replaceChildren();status.textContent='Search could not finish. Choose a file manually or try again.';}finally{button.disabled=false;}
 });
 for(const [button,kind,input] of [['browse-codex','codex','codex'],['browse-workspace','workspace','workspace']])$(button).addEventListener('click',async()=>{try{const selected=await bridge.choosePath(kind);if(selected)$(input).value=selected;}catch(error){$('settings-message').textContent=error.message;}});
-$('settings-open').addEventListener('click', () => $('settings').showModal()); $('settings-close').addEventListener('click', () => $('settings').close());
-function readSettings() { return { ...settings, workspacePath: $('workspace').value.trim(), codexPath: $('codex').value.trim(), serverUrl: $('server-url').value.trim(), token: $('token').value }; }
-async function saveSettings() {
+function openSettings() {
+  if ($('settings-message').textContent === 'Connecting to your Codex app-server…') $('settings-message').textContent = '';
+  refreshAgentStatus();
+  $('settings').showModal();
+}
+function restoreSettingsForm() {
+  $('workspace').value = settings.workspacePath || '';
+  $('codex').value = settings.codexPath || '';
+  if (pendingCodexSelection) {
+    const message = $('settings-message');
+    if (message.textContent === pendingCodexSelection.message) message.textContent = pendingCodexSelection.previous;
+    pendingCodexSelection = null;
+  }
+  $('server-url').value = settings.serverUrl || 'http://127.0.0.1:4317';
+  $('token').value = settings.token || '';
+  $('lighting-quality').value = settings.lightingQuality || 'full';
+  $('update-distribution').value = 'installer';
+  $('new-game-thread').checked = false;
+}
+$('settings').addEventListener('close', restoreSettingsForm);
+$('updates-notice').addEventListener('click', openSettings); $('settings-open').addEventListener('click', openSettings); $('settings-close').addEventListener('click', () => $('settings').close());
+function readSettings() { return { ...settings, workspacePath: $('workspace').value.trim(), codexPath: $('codex').value.trim(), serverUrl: $('server-url').value.trim(), token: $('token').value, lightingQuality:$('lighting-quality').value }; }
+async function saveSettings({ reconnecting = false } = {}) {
+  if (editing) throw new Error('Finish the current world update before changing connection settings.');
   const next = readSettings();
   const changed = ['workspacePath', 'codexPath', 'serverUrl', 'token'].some(key => next[key] !== settings[key]);
+  const worldSettingsChanged = ['workspacePath', 'serverUrl', 'token'].some(key => next[key] !== settings[key]);
+  const worldConnectionChanged = ['serverUrl', 'token'].some(key => next[key] !== settings[key]);
+  if(changed&&worldLightingPreview?.attempted)throw new Error('A shared lighting Apply is unresolved; resolve it before changing connection settings.');
+  if (changed && !connected && settings.threadId && worldSettingsChanged) {
+    throw new Error('Reconnect Codex before changing world or workspace settings; the saved conversation is preserved.');
+  }
+  if ((changed || reconnecting) && connected) {
+    if (!settings.threadId) throw new Error('Cannot verify the current Codex conversation; reconnect before changing connection settings.');
+    const state = await bridge.readAgentControls(settings.threadId);
+    if (!state?.connected || state.threadId !== settings.threadId ||
+        !['idle', 'active', 'systemError', 'unknown'].includes(state.threadStatus) ||
+        (state.turnId !== null && typeof state.turnId !== 'string') ||
+        !Number.isInteger(state.pendingApprovals) || state.pendingApprovals < 0 ||
+        typeof state.goalSupported !== 'boolean' || !Object.hasOwn(state, 'goal')) {
+      throw new Error('Cannot verify the current Codex conversation, so reconnection is blocked. The saved conversation is unchanged.');
+    }
+    if (state.threadStatus === 'unknown') {
+      throw new Error('Codex activity could not be verified. Wait for it to finish before reconnecting or changing connection settings; the saved conversation is unchanged.');
+    }
+    if (busy || state.threadStatus !== 'idle' || state.turnId || state.pendingApprovals > 0 || state.goal) {
+      throw new Error('Wait for Codex to become idle: finish its current turn, resolve pending approvals, and clear any active Goal before reconnecting or changing connection settings.');
+    }
+  }
+  if (changed && (movePreview || dragCandidate || inspectorDirty) &&
+      !window.confirm('Discard unapplied world changes before changing connection settings?')) {
+    throw new Error('Connection settings were not changed; local world edits are preserved.');
+  }
+  if(!changed){settings=next;const {token,...persisted}=settings;await bridge.saveSettings(persisted);updateWorldLighting(worldState);return;}
   if (next.workspacePath !== settings.workspacePath) next.threadId = '';
   if (changed) {
+    clearAgentBuildPreview('Connection settings changed; this preview is no longer available.');
+    if (movePreview || dragCandidate) cancelMovePreview();
+    inspectorDirty = false;
     await bridge.disconnectCodex(); connected = false; busy = false; updateChatControls();
-    $('agent-status').textContent = 'Settings changed · reconnect Codex';
+    setAgentStatus('Settings changed · reconnect Codex');
   }
-  settings = next; settingsGeneration++;
+  settings = next; settingsGeneration++;if(worldConnectionChanged){worldConnectionGeneration++;pendingRemovals.clear();}$('lighting-quality').value=settings.lightingQuality||'full';updateWorldLighting(worldState);
   const { token, ...persisted } = settings; await bridge.saveSettings(persisted);
-  worldRevision = -1; objectSnapshot = ''; meId = null; lastPosition = ''; latestStateRevision = -1; localMovementVersion++; moveStarts.clear();
-  if (scene) { selectObject(null, true); objectData.clear(); for (const mesh of meshes.values()) { sceneRoot.remove(mesh); disposeGroup(mesh); } meshes.clear(); for (const mesh of otherPlayers.values()) { scene.remove(mesh); disposeGroup(mesh); } otherPlayers.clear(); }
+  worldRevision = -1; objectSnapshot = ''; worldState = { lighting:{version:0,ambientIntensity:2.6,sunIntensity:3.1}, objects: [] };worldLightingPreview=null;lightingInputVersion=-1;lampLights.clear(); meId = null; playerPosition = { x: 0, y: 0, z: 0 }; playerVelocityY = 0; jumpRequested = false; lastPosition = ''; latestStateRevision = -1; localMovementVersion++; moveStarts.clear();
+  if (scene) { selectObject(null); objectData.clear(); for (const mesh of meshes.values()) { sceneRoot.remove(mesh); disposeGroup(mesh); } meshes.clear(); beaconLabels.clear();lampLights.clear(); for (const mesh of otherPlayers.values()) { scene.remove(mesh); disposeGroup(mesh); } otherPlayers.clear(); }
   await poll();
 }
-$('save-world').addEventListener('click', async () => { try { await saveSettings(); $('settings-message').textContent = 'World settings saved. Access token is kept only for this session.'; } catch (error) { $('settings-message').textContent = error.message; } });
-$('settings-form').addEventListener('submit', async event => { event.preventDefault(); $('connect').disabled = true; $('settings-message').textContent = 'Connecting to your Codex app-server…'; try { await saveSettings(); const result = await bridge.connectCodex({ ...settings, newGameThread: $('new-game-thread').checked }); settings.threadId = result.threadId; $('new-game-thread').checked = false; const { token, ...persisted } = settings; await bridge.saveSettings(persisted); connected = true; $('agent-status').textContent = 'Ready · responds only when asked'; updateChatControls(); $('settings').close(); addMessage(result.resumed ? 'Resumed your saved Codex conversation. It retains the tools registered when it was created. To use updated game commands, open Settings and explicitly select “Create a new game conversation”, then Connect. Your old conversation and its history are preserved. No request has been sent.' : 'Connected to your Codex workspace. No request has been sent.'); } catch (error) { $('settings-message').textContent = error.message; } finally { $('connect').disabled = false; } });
+$('save-world').addEventListener('click', async () => { try { await saveSettings(); $('world-message').textContent = 'World settings saved. Access token is kept only for this session.'; } catch (error) { $('world-message').textContent = error.message; } });
+$('settings-form').addEventListener('submit', async event => {
+  event.preventDefault();
+  const connect = $('connect');
+  const restoreConnectFocus = document.activeElement === connect;
+  let restoreConnectFocusOnFailure = false;
+  connect.disabled = true;
+  $('settings-message').textContent = 'Connecting to your Codex app-server…';
+  try {
+    await saveSettings({ reconnecting: true });
+    const result = await bridge.connectCodex({ ...settings, newGameThread: $('new-game-thread').checked });
+    settings.threadId = result.threadId;
+    $('new-game-thread').checked = false;
+    const { token, ...persisted } = settings;
+    await bridge.saveSettings(persisted);
+    connected = true;
+    setAgentStatus('Ready · responds only when asked');
+    updateChatControls();
+    $('settings').close();
+    if ($('agent-controls').open) void refreshAgentControls();
+    addMessage(result.resumed ? 'Resumed your saved Codex conversation. It retains the tools registered when it was created. To use updated game commands, open Settings and explicitly select “Create a new game conversation”, then Connect. Your old conversation and its history are preserved. No request has been sent.' : 'Connected to your Codex workspace. No request has been sent.');
+  } catch (error) {
+    restoreConnectFocusOnFailure = true;
+    const missingSavedThread = !$('new-game-thread').checked && settings.threadId && /thread not loaded/i.test(error.message);
+    const connectionError = error.message.endsWith('Codex executable could not be accessed. Check the selected path and permissions.') ? 'Could not access Codex. Check the executable path and permissions, then select Connect again.' : error.message;
+    $('settings-message').textContent = missingSavedThread ? 'This Codex profile cannot load the saved conversation. Check that TUS is using the profile where it was created, then retry, or explicitly select “Create a new game conversation” to start a separate one. The original conversation and its history are unchanged.' : connectionError;
+    $('settings-message').scrollIntoView({ block: 'nearest' });
+  } finally {
+    connect.disabled = false;
+    if (restoreConnectFocusOnFailure && restoreConnectFocus && $('settings').open &&
+        document.activeElement === document.body) {
+      connect.focus();
+    }
+  }
+});
+const updateStatus = text => { $('updates-status').textContent = text; };
+function showStartupUpdateNotice(result) {
+  const button = $('updates-notice');
+  button.dataset.errorCode = '';
+  if (result?.status === 'unavailable') {
+    button.dataset.startupCheckState = 'unavailable';
+    const errorCode = ['rate_limited', 'http_error', 'invalid_response', 'timeout', 'check_failed'].includes(result.errorCode)
+      ? result.errorCode : 'check_failed';
+    button.dataset.errorCode = errorCode;
+    if (manualUpdateCheckStarted) return;
+    showUpdateNotice('unavailable', null, errorCode);
+    updateStatus(button.title); return;
+  }
+  const options = result?.status === 'checked' ? result.options : null;
+  if (!options) { button.dataset.startupCheckState = 'unknown'; return; }
+  button.dataset.startupCheckState = 'checked';
+  if (manualUpdateCheckStarted) return;
+  const stable = options.stable;
+  if (!stable) showUpdateNotice('none');
+  else if (stable.relation === 'update') showUpdateNotice('available', stable.release.tag_name);
+  else if (stable.relation === 'downgrade') showUpdateNotice('downgrade', stable.release.tag_name);
+  else showUpdateNotice('current');
+  updateStatus(button.title);
+}
+function showUpdateNotice(status, version, errorCode) {
+  const button = $('updates-notice');
+  button.title = '';
+  if (status === 'pending') {
+    button.hidden = false; button.textContent = 'Checking for updates…';
+    button.title = 'Checking GitHub releases…'; return;
+  }
+  if (status === 'none') {
+    button.hidden = false; button.textContent = 'No stable release';
+    button.title = 'No stable release has been published yet. Open Settings to check; nothing is installed automatically.'; return;
+  }
+  if (status === 'available') {
+    button.hidden = false; button.textContent = 'Update available';
+    button.title = 'Stable ' + version + ' is available. Open Settings to review; nothing is installed automatically.'; return;
+  }
+  if (status === 'downgrade') {
+    button.hidden = false; button.textContent = 'Stable is older';
+    button.title = 'Stable ' + version + ' is older than this version; installing it would be a downgrade.'; return;
+  }
+  if (status === 'unsupported') {
+    button.hidden = false; button.textContent = 'Package unavailable';
+    button.title = 'This stable release has no package for this device.'; return;
+  }
+  if (status === 'current') {
+    button.hidden = true; button.textContent = ''; return;
+  }
+  button.hidden = false; button.textContent = 'Updates unavailable';
+  button.title = errorCode === 'rate_limited'
+    ? 'GitHub rate limit reached. Open Settings to retry later.'
+    : 'The release check failed or timed out. Open Settings to retry.';
+}
+let manualUpdateCheckStarted = false;
+let checkedUpdate = null, updateDownloaded = false, updateExtracted = false, updateBusy = false, updateDownloading = false;
+function updateButtons() {
+  const available = checkedUpdate?.status === 'available';
+  $('updates-check').disabled = updateBusy;
+  $('updates-download').disabled = updateBusy || !available || updateDownloaded;
+  $('updates-cancel').disabled = !updateDownloading;
+  $('updates-extract').disabled = updateBusy || !updateDownloaded || checkedUpdate?.distribution === 'installer' || updateExtracted;
+  $('updates-launch').disabled = updateBusy || !updateDownloaded || (checkedUpdate?.distribution !== 'installer' && !updateExtracted);
+  $('update-distribution').disabled = updateBusy;
+}
+$('updates-check').addEventListener('click', async () => {
+  manualUpdateCheckStarted = true;
+  showUpdateNotice('pending');
+  updateBusy = true; checkedUpdate = null; updateDownloaded = false; updateExtracted = false; updateButtons();
+  const status = $('updates-status');
+  if (window.__tusUpdaterSmokeDiagnostic === true) status.dataset.updateCheckState = 'pending';
+  updateStatus('Checking GitHub releases…');
+  try {
+    checkedUpdate = await bridge.checkUpdates($('update-distribution').value);
+    const resultStatus = checkedUpdate?.status;
+    const knownStatus = ['available', 'current', 'downgrade', 'unsupported', 'none'].includes(resultStatus);
+    showUpdateNotice(knownStatus ? resultStatus : 'unavailable', checkedUpdate?.version);
+    if (window.__tusUpdaterSmokeDiagnostic === true) status.dataset.updateCheckState = knownStatus ? resultStatus : 'unknown';
+    if (resultStatus === 'available') updateStatus('Stable: ' + checkedUpdate.version + ' is available. Review and download it when ready.\n\nRelease notes:\n' + String(checkedUpdate.notes || 'No release notes were provided.').trim().slice(0, 1200));
+    else if (resultStatus === 'current') updateStatus('No newer stable release is available.');
+    else if (resultStatus === 'downgrade') updateStatus('This stable release is older than the installed version. It will not be downloaded or installed.');
+    else if (resultStatus === 'unsupported') updateStatus('This stable release has no package for this device.');
+    else if (resultStatus === 'none') updateStatus('No stable release has been published yet.');
+    else updateStatus($('updates-notice').title);
+  } catch {
+    if (window.__tusUpdaterSmokeDiagnostic === true) status.dataset.updateCheckState = 'unavailable';
+    showUpdateNotice('unavailable');
+    updateStatus($('updates-notice').title);
+  }
+  finally { updateBusy = false; updateButtons(); }
+});
+$('update-distribution').addEventListener('change', () => { checkedUpdate = null; updateDownloaded = false; updateExtracted = false; updateStatus('Check again for the selected Windows package.'); updateButtons(); });
+$('updates-download').addEventListener('click', async () => {
+  const status = $('updates-status');
+  delete status.dataset.updateFailure;
+  delete status.dataset.updatePhase;
+  delete status.dataset.verifierCode;
+  delete status.dataset.verifierErrorType;
+  delete status.dataset.updateFailureCode;
+  delete status.dataset.updateHttpStatus;
+  updateDownloading = true; updateBusy = true; updateButtons(); updateStatus('Downloading release package…');
+  try {
+    status.dataset.updateInvokeStatus = 'pending';
+    const result = await bridge.downloadUpdate();
+    status.dataset.updateInvokeStatus = 'fulfilled';
+    if (result?.cancelled === true) {
+      updateStatus('Download cancelled. You can try again.');
+      return;
+    }
+    updateDownloaded = true;
+    updateStatus('Verified ' + result.assetName + ' (SHA-256 ' + result.sha256.slice(0, 12) + '…).');
+  } catch (error) {
+    status.dataset.updateInvokeStatus = 'rejected';
+    if (error?.name === 'AbortError' || error?.code === 'ABORT_ERR') updateStatus('Download cancelled. You can try again.');
+    else updateStatus(String(error?.message || error).slice(0, 300));
+  }
+  finally { updateDownloading = false; updateBusy = false; updateButtons(); }
+});
+$('updates-cancel').addEventListener('click', async () => {
+  try { if (await bridge.cancelUpdate()) updateStatus('Cancelling download…'); }
+  catch (error) { updateStatus(String(error?.message || error).slice(0, 300)); }
+});
+$('updates-extract').addEventListener('click', async () => {
+  const status = $('updates-status');
+  delete status.dataset.updateExtractFailureCode;
+  delete status.dataset.updateExtractStage;
+  delete status.dataset.updateExtractOperation;
+  status.dataset.updateExtractInvokeStatus = 'pending';
+  updateBusy = true; updateButtons(); updateStatus('Choose a destination folder…');
+  try {
+    const result = await bridge.extractUpdate();
+    status.dataset.updateExtractInvokeStatus = 'fulfilled';
+    if (result.canceled) updateStatus('Folder selection cancelled.');
+    else { updateExtracted = true; updateStatus('Verified archive extracted. You can now launch the new copy.'); }
+  } catch (error) {
+    status.dataset.updateExtractInvokeStatus = 'rejected';
+    updateStatus(String(error?.message || error).slice(0, 300));
+  }
+  finally { updateBusy = false; updateButtons(); }
+});
+$('updates-launch').addEventListener('click', async () => {
+  const status = $('updates-status');
+  if (window.__tusUpdaterSmokeDiagnostic === true) {
+    status.dataset.updateLaunchClickStatus = 'received';
+    status.dataset.updateLaunchInvokeStatus = 'pending';
+  }
+  try {
+    const result = await bridge.launchUpdate();
+    if (window.__tusUpdaterSmokeDiagnostic === true) status.dataset.updateLaunchInvokeStatus = 'fulfilled';
+    updateStatus(result.started ? 'Waiting for the quit confirmation…' : 'Update launch cancelled.');
+  } catch (error) {
+    if (window.__tusUpdaterSmokeDiagnostic === true) status.dataset.updateLaunchInvokeStatus = 'rejected';
+    updateStatus(String(error?.message || error).slice(0, 300));
+  }
+});
+bridge?.onUpdateProgress(progress => {
+  if (progress?.state === 'downloading') {
+    const received = (progress.received / 1048576).toFixed(1);
+    const total = (progress.total / 1048576).toFixed(1);
+    updateStatus('Downloading release package: ' + received + ' / ' + total + ' MB.');
+  } else if (progress?.state === 'verifying') {
+    updateStatus('Verifying release provenance…');
+  } else if (progress?.state === 'failed') {
+    const status = $('updates-status');
+    status.dataset.updateFailure = 'true';
+    status.dataset.updatePhase = progress.phase === 'provenance' ? 'provenance' : 'download';
+    status.dataset.updateFailureCode = typeof progress.failureCode === 'string' ? progress.failureCode : 'OTHER';
+    status.dataset.verifierCode = typeof progress.verifierCode === 'string' ? progress.verifierCode : 'OTHER';
+    status.dataset.verifierErrorType = typeof progress.verifierErrorType === 'string' ? progress.verifierErrorType : 'OTHER';
+    status.dataset.updateHttpStatus = Number.isInteger(progress.httpStatus) && progress.httpStatus >= 400 && progress.httpStatus <= 599 ? String(progress.httpStatus) : '';
+  } else if (progress?.state === 'verified') {
+    updateStatus('Verified ' + progress.assetName + ' (SHA-256 ' + progress.sha256.slice(0, 12) + '…).');
+  } else if (progress?.state === 'extract-failed') {
+    $('updates-status').dataset.updateExtractFailureCode = typeof progress.failureCode === 'string' ? progress.failureCode : 'OTHER';
+    $('updates-status').dataset.updateExtractStage = typeof progress.extractStage === 'string' ? progress.extractStage : 'unknown';
+    $('updates-status').dataset.updateExtractOperation = typeof progress.extractOperation === 'string' ? progress.extractOperation : 'unknown';
+  } else if (progress?.state === 'extracted') {
+    updateExtracted = true; updateStatus('Verified archive extracted. You can now launch the new copy.'); updateButtons();
+  } else if (progress?.state === 'launch-cancelled') {
+    updateStatus('Quit was cancelled. TUS is still open; the update remains available.');
+  }
+});
+updateButtons();
 const toolRows = new Map(), itemRows = new Map(), moveStarts = new Map();
 let stopRequested = false, acceptedThreadId = null, currentTurnId = null;
 const retiredTurns = new Set();
 function activityThread(threadId) {
-  if (threadId !== acceptedThreadId) { retiredTurns.clear(); currentTurnId = null; moveStarts.clear(); }
+  if (threadId !== acceptedThreadId) { retiredTurns.clear(); currentTurnId = null; moveStarts.clear(); if(agentBuildPreview&&agentBuildPreview.threadId!==threadId)clearAgentBuildPreview('Conversation changed; this preview is no longer available.'); }
   acceptedThreadId = threadId;
 }
 function activityRow(text, status = 'running') {
@@ -244,51 +1706,14 @@ function toolArguments(event) {
 function toolLabel(event) {
   if (event.name === 'world_state') return 'Read world state';
   if (event.name === 'world_catalog') return 'Read world catalog';
-  if (event.name === 'world_schema') return 'Read action schema';
-  if (!['world_command', 'world_build', 'world_action'].includes(event.name)) return 'Requested tool';
+  if (event.name === 'world_schema') return 'Read build schema';
+  if (event.name === 'world_action') return 'Preview single build action';
+  if (event.name === 'world_preview') return 'Preview construction set';
+  if (event.name === 'world_apply') return 'Apply approved construction';
+  if (event.name !== 'world_command') return 'Requested tool';
   const args = toolArguments(event);
-  if (!args) return ['world_build', 'world_action'].includes(event.name) ? 'Build shape (invalid design)' : 'World command';
-  if (event.name === 'world_build') return constructionLabel(args) || 'Build shape (invalid design)';
-  if (event.name === 'world_action') return constructionLabel({ objectType: args.capabilityId, position: args.input?.position }) || 'Build shape';
-  const labels = { build: 'Build shape', update: 'Edit shape', remove: 'Remove shape', move: 'Move player' };
-  return args?.command?.type === 'build' ? constructionLabel(args.command) || 'Build shape' : labels[args?.command?.type] || labels[args?.type] || 'World command';
-}
-function previewAction(response) {
-  const action = response?.apply, preview = response?.preview;
-  const keys = (value, expected) => value && typeof value === 'object' && !Array.isArray(value) && Object.keys(value).length === expected.length && expected.every(key => Object.hasOwn(value, key));
-  const vector = (value, size = false) => keys(value, ['x', 'y', 'z']) && ['x', 'y', 'z'].every(axis => Number.isFinite(value[axis]) && (size ? value[axis] >= .25 && value[axis] <= 50 : Math.abs(value[axis]) <= 1000));
-  if (!keys(action, ['worldId', 'catalogVersion', 'capabilityId', 'action', 'input']) || typeof action.worldId !== 'string' || !Number.isSafeInteger(action.catalogVersion) || action.catalogVersion < 1 || !['block', 'bridge', 'port'].includes(action.capabilityId) || action.action !== 'build') return null;
-  if (!keys(action.input, ['position', 'size', 'color']) || !keys(preview, ['objectType', 'position', 'size', 'color']) || preview.objectType !== action.capabilityId || !vector(action.input.position) || !vector(action.input.size, true) || typeof action.input.color !== 'string' || !/^#[a-fA-F0-9]{6}$/.test(action.input.color)) return null;
-  if (JSON.stringify(preview.position) !== JSON.stringify(action.input.position) || JSON.stringify(preview.size) !== JSON.stringify(action.input.size) || preview.color !== action.input.color) return null;
-  return action;
-}
-function offerPreview(row, label, response) {
-  const action = previewAction(response);
-  if (!action) return false;
-  const generation = settingsGeneration;
-  row.textContent = (constructionLabel(response.preview, 'Preview') || label) + ' · ready to apply';
-  row.dataset.status = 'preview';
-  const apply = document.createElement('button'); apply.type = 'button'; apply.textContent = 'Apply build';
-  apply.addEventListener('click', async () => {
-    if (apply.disabled) return;
-    apply.disabled = true; cancel.disabled = true;
-    if (generation !== settingsGeneration) { row.textContent = label + ' · preview expired after settings changed'; row.dataset.status = 'expired'; return; }
-    row.dataset.status = 'applying'; apply.textContent = 'Applying…';
-    try {
-      const result = await request('/action', 'POST', action);
-      if (generation !== settingsGeneration) { row.textContent = label + ' · Apply outcome unknown after settings changed'; row.dataset.status = 'unknown'; return; }
-      if (!Number.isSafeInteger(result?.revision) || typeof result.object?.id !== 'string' || result.object.type !== action.capabilityId) throw new Error('unconfirmed');
-      row.textContent = (constructionLabel(result.object, 'Built') || label) + ' · server confirmed · revision ' + result.revision;
-      row.dataset.status = 'completed';
-      await poll();
-    } catch {
-      if (generation === settingsGeneration) { row.textContent = label + ' · Apply was not confirmed. Refresh the world before retrying.'; row.dataset.status = 'unknown'; }
-    }
-  });
-  const cancel = document.createElement('button'); cancel.type = 'button'; cancel.textContent = 'Cancel preview';
-  cancel.addEventListener('click', () => { apply.disabled = true; row.textContent = label + ' · preview cancelled'; row.dataset.status = 'cancelled'; });
-  row.append(apply); row.append(cancel);
-  return true;
+  const labels = { update: 'Edit shape', remove: 'Remove shape', move: 'Move player', move_group: 'Move object group' };
+  return labels[args?.command?.type] || 'World command';
 }
 function toolActivity(event) {
   if (!busy || event.threadId !== acceptedThreadId || !event.turnId || event.id == null || retiredTurns.has(event.turnId)) return;
@@ -308,19 +1733,30 @@ function toolActivity(event) {
     const started = moveStarts.get(key); moveStarts.delete(key);
     if (started && started.generation === settingsGeneration && success && Number.isSafeInteger(response?.revision) && response.revision >= latestStateRevision) {
       latestStateRevision = response.revision;
-      const position = started.position;
-      if (started.version === localMovementVersion && position && ['x', 'y', 'z'].every(axis => Number.isFinite(position[axis]) && Math.abs(position[axis]) <= 1000)) { playerPosition = { x: position.x, y: position.y, z: position.z }; lastPosition = positionKey(playerPosition); }
+      const position = response?.position ?? started.position;
+      if (started.version === localMovementVersion && position && ['x', 'y', 'z'].every(axis => Number.isFinite(position[axis]) && Math.abs(position[axis]) <= 1000)) { playerPosition = { x: position.x, y: position.y, z: position.z }; playerVelocityY = response?.velocityY ?? 0; lastPosition = positionKey(playerPosition); }
     }
   }
-  const revision = Number.isSafeInteger(response?.revision) && response.revision >= 0 ? ` · revision ${response.revision}` : '';
-  const constructionRequest = event.name === 'world_action' || event.name === 'world_build' || (event.name === 'world_command' && toolArguments(event)?.command?.type === 'build');
-  if (constructionRequest) {
-    if (success && offerPreview(row, label, response)) return;
-    row.textContent = label + (success ? ' · preview not confirmed' : ' · failed');
-    row.dataset.status = success ? 'unconfirmed' : 'failed';
+  const revision = Number.isSafeInteger(response?.revision) && response.revision >= 0 ? ' · revision ' + response.revision : '';
+  if (event.name === 'world_preview') {
+    const shown=success&&typeof response?.previewId==='string'&&Array.isArray(response.objects)&&showAgentBuildPreview(response,event.threadId);
+    row.textContent = shown ? 'Complete set previewed locally · waiting for your decision' : label + (success?' · preview not confirmed':' · failed');
+    row.dataset.status = shown ? 'completed' : 'failed';
+  } else if (event.name === 'world_action') {
+    const shown=success&&response?.preview&&response?.apply&&showAgentBuildPreview({previewId:'catalog-action',objects:[response.preview],applyPayload:response.apply},event.threadId);
+    row.textContent=shown?'Single action previewed locally · waiting for your decision':label+(success?' · preview not confirmed':' · failed');
+    row.dataset.status=shown?'completed':'failed';
+  } else if (event.name === 'world_apply') {
+    const created = response?.objects;
+    const confirmed = success && Array.isArray(created) && created.length > 0 && created.length <= 32 && created.every(object => typeof object?.id === 'string' && object.id.length > 0) && revision;
+    if (confirmed) { clearAgentBuildPreview('Server confirmed ' + created.length + ' ' + (created.length===1?'object':'objects') + revision + '.'); void poll(); }
+    else if (agentBuildPreview) agentBuildPreview.status.textContent = 'Apply failed or was not confirmed. The approved preview cannot be retried; inspect the world and ask the agent for a new proposal.';
+    row.textContent = confirmed ? 'Server confirmed ' + created.length + ' approved ' + (created.length===1?'object':'objects') + revision : label + (success ? ' · result not confirmed' : ' · failed');
+    row.dataset.status = confirmed ? 'completed' : 'failed';
   } else {
     row.textContent = label + (success ? ' · completed' : ' · failed') + revision; row.dataset.status = success ? 'completed' : 'failed';
   }
+  updateAgentBuildPreviewControls();
   if (!success) $('agent-stop-reason').textContent = 'A tool failed. The turn may continue; wait for its final status.';
 }
 function notificationActivity(method, params) {
@@ -355,15 +1791,80 @@ function notificationActivity(method, params) {
     $('agent-intent').textContent = 'No action currently running.';
   }
 }
+function openAgentControls() { keys.clear(); jumpRequested = false; $('agent-controls').showModal(); void refreshAgentControls(); }
+
 let streamMessage = null;
-$('chat-form').addEventListener('submit', async event => { event.preventDefault(); const text = $('prompt').value.trim(); if (!text || !connected || busy) return; busy = true; startActivity(); updateChatControls(); addMessage(text, 'user'); $('prompt').value = ''; streamMessage = null; try { await bridge.sendPrompt(text); } catch (error) { addMessage(error.message, 'error'); $('activity-state').textContent = 'Error'; $('agent-stop-reason').textContent = 'Request could not be confirmed: ' + error.message; busy = false; updateChatControls(); } });
+$('agent-controls-open').addEventListener('click', openAgentControls);
+$('agent-goal-manage').addEventListener('click', openAgentControls);
+$('agent-controls-close').addEventListener('click', () => $('agent-controls').close());
+for (const id of ['goal-objective-input', 'goal-criteria-input', 'goal-confirm-start']) $(id).addEventListener('input', updateAgentControlButtons);
+$('goal-confirm-start').addEventListener('change', updateAgentControlButtons);
+$('agent-model').addEventListener('change', () => { populateAgentEfforts($('agent-model').value); updateAgentControlButtons(); });
+$('goal-create').addEventListener('click', () => runGoalAction(threadId => bridge.createAgentGoal(threadId, { objective: $('goal-objective-input').value, completionCriteria: $('goal-criteria-input').value }), 'Native Goal creation was accepted; checking its current state.'));
+$('goal-pause').addEventListener('click', () => runGoalAction(threadId => bridge.pauseAgentGoal(threadId), 'Pause request accepted; confirming native Goal state.'));
+$('goal-resume').addEventListener('click', () => runGoalAction(threadId => bridge.resumeAgentGoal(threadId), 'Resume request accepted; confirming native Goal state.'));
+$('goal-clear').addEventListener('click', () => { if (window.confirm('Clear the native Goal from this Codex conversation?')) void runGoalAction(threadId => bridge.clearAgentGoal(threadId), 'Clear request accepted; confirming native Goal state.'); });
+$('goal-stop-turn').addEventListener('click', async () => { $('goal-stop-turn').disabled = true; $('agent-controls-message').textContent = 'Stop requested for the current turn; waiting for Codex to confirm.'; try { await bridge.interrupt(); } catch (error) { $('agent-controls-message').textContent = error.message; } finally { if ($('agent-controls').open) void refreshAgentControls(); } });
+$('agent-model-save').addEventListener('click', async () => {
+  const threadId = settings.threadId, modelId = $('agent-model').value || null, effort = $('agent-effort').value;
+  if (!connected || !threadId || agentControlBusy) return;
+  agentControlBusy = true; updateAgentControlButtons(); $('agent-controls-message').textContent = '';
+  try {
+    const saved = await bridge.saveAgentModel({ threadId, modelId, effort });
+    if (!connected || settings.threadId !== threadId) throw new Error('Codex conversation changed; refresh agent controls.');
+    settings = { ...settings, agentControlThreadId: saved.modelId ? threadId : '', agentModelId: saved.modelId, agentEffort: saved.effort };
+    $('agent-controls-message').textContent = 'Saved for future explicit chat requests. Provider access is not guaranteed by the catalog, and an active Goal was not restarted.';
+    renderAgentControls(agentControlState);
+  } catch (error) { $('agent-controls-message').textContent = error.message; }
+  finally { agentControlBusy = false; updateAgentControlButtons(); }
+});
+function sceneContextForPrompt() {
+  const point = value => ({ x:value.x, y:value.y, z:value.z });
+  return {
+    revision:worldRevision, selectedIds:[...selectedIds],
+    camera:{position:point(camera.position),target:point(controls.target),fov:camera.fov,aspect:camera.aspect,near:camera.near,far:camera.far,
+      viewport:{width:renderer.domElement.clientWidth,height:renderer.domElement.clientHeight}},
+  };
+}
+$('chat-form').addEventListener('submit',async event=>{
+  event.preventDefault();const text=$('prompt').value.trim();
+  if(!text||!connected||busy)return;
+  if(agentBuildPreview){const preview=agentBuildPreview;if(!preview.attempted&&!preview.applyPayload)void bridge.decideBuildPreview(preview.previewId,'cancel',preview.threadId).catch(()=>{});clearAgentBuildPreview('A new request replaced this local proposal. No shared-world changes were made.');}
+  ordinaryTurn=true;busy=true;startActivity();updateChatControls();addMessage(text,'user');$('prompt').value='';streamMessage=null;
+  try{
+    const result=await bridge.sendPrompt(text,sceneContextForPrompt()),context=result?.sceneContext;
+    $('scene-context-status').textContent=!context
+      ? 'Scene context could not be confirmed for this request.'
+      : context.connectionChangedAfterAcceptance
+        ? 'Request accepted, but the Codex connection changed before confirmation. Check the conversation before retrying.'
+        : `Scene context captured for this request: revision ${context.revision}, ${context.selectedCount} selected, ${context.includedObjectCount}/${context.totalObjectCount} objects${context.truncated?' (partial)':''}.`;
+  }catch(error){
+    $('scene-context-status').textContent=/^Turn outcome is unknown:/i.test(error.message)
+      ? 'Turn outcome is unknown; check the Codex conversation before retrying.'
+      : 'Scene context was not sent: '+error.message;
+    addMessage(error.message,'error');$('activity-state').textContent='Error';
+    $('agent-stop-reason').textContent='Request could not be confirmed: '+error.message;
+    ordinaryTurn=false;busy=false;updateChatControls();
+  }
+});
 $('interrupt').addEventListener('click', async () => { $('interrupt').disabled = true; try { stopRequested = true; $('activity-state').textContent = 'Stopping'; $('agent-stop-reason').textContent = 'Stop requested; waiting for Codex to confirm interruption.'; await bridge.interrupt(); } catch (error) { addMessage(error.message, 'error'); $('interrupt').disabled = !busy; } });
 function codexEvent(event) {
+  if (event.type === 'history') {
+    if (event.threadId !== settings.threadId) return;
+    $('chat').replaceChildren();
+    if (event.available === true && Array.isArray(event.messages)) {
+      for (const message of event.messages) {
+        if (['user', 'assistant'].includes(message?.role) && typeof message.text === 'string' && message.text.trim()) addMessage(message.text, message.role);
+      }
+    } else addMessage('Saved Codex chat history is unavailable.', 'system');
+    if (event.truncated === true) addMessage('Showing recent game chat; older messages remain in Codex.', 'system');
+  }
   if (event.type === 'tool-start' || event.type === 'tool-result') toolActivity(event);
-  if (event.type === 'connected') { activityThread(event.threadId); connected = true; settings.threadId = event.threadId; $('agent-status').textContent = 'Ready · responds only when asked'; }
+  if (event.type === 'connected') { clearAgentBuildPreview('Codex conversation changed; this preview is no longer available.'); activityThread(event.threadId); connected = true; settings.threadId = event.threadId; agentControlState = null; goalMessageContextId = null; refreshAgentStatus(); void refreshAgentControls(); }
   if (event.type === 'error') addMessage(event.message || 'Codex reported an error.', 'error');
-  if (event.type === 'disconnected') { $('activity-state').textContent = 'Disconnected'; $('agent-stop-reason').textContent = busy ? 'Connection ended before turn completion was confirmed. Check the world before retrying.' : 'Codex connection ended.'; connected = false; busy = false; $('agent-status').textContent = 'Codex disconnected'; addMessage(event.message || 'Codex disconnected.', 'error'); }
+  if (event.type === 'disconnected') { clearAgentBuildPreview('Codex disconnected; this preview is no longer available.'); const activityUnknown = busy || Boolean(agentControlState?.goal) || Boolean(goalMessageContextId); agentControlRead++; agentControlState = null; $('activity-state').textContent = 'Disconnected'; $('agent-stop-reason').textContent = busy ? 'Connection ended before turn completion was confirmed. Check the world before retrying.' : 'Codex connection ended.'; connected = false; ordinaryTurn = false; busy = false; setAgentStatus(activityUnknown ? 'Codex disconnected · activity unknown' : 'Codex disconnected'); $('agent-goal-summary').hidden = true; addMessage(event.message || 'Codex disconnected.', 'error'); if ($('agent-controls').open) void refreshAgentControls(); }
   if (event.type === 'approval') {
+    if ($('agent-controls').open) void refreshAgentControls();
     $('activity-state').textContent = 'Needs decision'; $('agent-stop-reason').textContent = 'Waiting for your response to an approval request; no approval has been granted.';
     const entry = addMessage(`Codex requests approval: ${event.method}. This preview cannot grant elevated permissions.`, 'system');
     const denial = ['item/commandExecution/requestApproval', 'item/fileChange/requestApproval'].includes(event.method) ? { decision: 'decline' } : event.method === 'item/permissions/requestApproval' ? { permissions: {}, scope: 'turn' } : null;
@@ -375,11 +1876,24 @@ function codexEvent(event) {
   }
   if (event.type === 'notification') {
     const p = event.params || {};
+    if (p.threadId && settings.threadId && p.threadId !== settings.threadId) return;
+    if (event.method === 'thread/goal/updated' && p.goal) {
+      const goal = p.goal; agentControlState = agentControlState ? { ...agentControlState, goal } : agentControlState;
+      if (goal.status === 'active') goalMessageContextId = goal.id || settings.threadId;
+      else if (!busy) goalMessageContextId = null;
+      addMessage(`Native Goal status: ${typeof goal.status === 'string' ? goal.status : 'updated'}.`, 'system');
+      refreshAgentStatus(); void refreshAgentControls();
+    }
+    if (event.method === 'thread/goal/cleared') {
+      if (agentControlState) agentControlState = { ...agentControlState, goal: null };
+      if (!busy) goalMessageContextId = null; addMessage('Native Goal cleared.', 'system');
+      refreshAgentStatus(); void refreshAgentControls();
+    }
     notificationActivity(event.method, p);
-    if (event.method === 'turn/started') { busy = true; $('agent-status').textContent = 'Working on your request…'; }
-    if (event.method === 'item/agentMessage/delta') { if (!streamMessage) streamMessage = addMessage('', 'assistant'); streamMessage.textContent += p.delta || ''; $('chat').scrollTop = $('chat').scrollHeight; }
-    if (event.method === 'item/completed' && p.item?.type === 'agentMessage') { if (streamMessage) streamMessage.textContent = p.item.text || streamMessage.textContent; else if (p.item.text) addMessage(p.item.text, 'assistant'); streamMessage = null; }
-    if (event.method === 'turn/completed') { busy = false; $('agent-status').textContent = 'Ready · responds only when asked'; if (p.turn?.error?.message) addMessage(p.turn.error.message, 'error'); }
+    if (event.method === 'turn/started') { busy = true; refreshAgentStatus(); }
+    if (event.method === 'item/agentMessage/delta') { if (!streamMessage) streamMessage = addMessage('', ordinaryTurn || !goalMessageContextId ? 'assistant' : 'goal'); const body = streamMessage.querySelector('.chat-message-body'); if (body) body.textContent += p.delta || ''; else streamMessage.textContent += p.delta || ''; $('chat').scrollTop = $('chat').scrollHeight; }
+    if (event.method === 'item/completed' && p.item?.type === 'agentMessage') { if (streamMessage) { const body = streamMessage.querySelector('.chat-message-body'); if (body) body.textContent = p.item.text || body.textContent; else streamMessage.textContent = p.item.text || streamMessage.textContent; } else if (p.item.text) addMessage(p.item.text, ordinaryTurn || !goalMessageContextId ? 'assistant' : 'goal'); streamMessage = null; }
+    if (event.method === 'turn/completed') { ordinaryTurn = false; busy = false; updateAgentBuildPreviewControls(); if (p.turn?.error?.message) addMessage(p.turn.error.message, 'error'); if (goalMessageContextId && agentControlState?.goal?.status !== 'active') goalMessageContextId = null; refreshAgentStatus(); if ($('agent-controls').open) void refreshAgentControls(); }
     if (event.method === 'error') addMessage(p.error?.message || p.message || 'Codex reported an error.', 'error');
   }
   updateChatControls();
@@ -387,6 +1901,8 @@ function codexEvent(event) {
 try { initScene(); } catch (error) { $('scene-error').hidden = false; $('scene-error').textContent = `3D rendering unavailable: ${error.message}. Check hardware acceleration and restart.`; }
 if (!bridge) { feedback('Open this app through its desktop launcher.', true); $('settings-open').disabled = true; }
 else {
-  try { const saved = await bridge.loadSettings(); settings = { ...settings, ...saved }; $('workspace').value = settings.workspacePath || ''; $('codex').value = settings.codexPath || ''; $('server-url').value = settings.serverUrl; if (!/^http:\/\/(127\.0\.0\.1|localhost)(:|\/|$)/.test(settings.serverUrl)) settings.token = ''; $('token').value = settings.token; } catch (error) { feedback(error.message, true); }
+  $('update-distribution-setting').hidden = bridge.platform !== 'win32';
+  try { const saved = await bridge.loadSettings(); settings = { ...settings, ...saved }; $('lighting-quality').value=settings.lightingQuality||'full'; $('workspace').value = settings.workspacePath || ''; $('codex').value = settings.codexPath || ''; $('server-url').value = settings.serverUrl; if (!/^http:\/\/(127\.0\.0\.1|localhost)(:|\/|$)/.test(settings.serverUrl)) settings.token = ''; $('token').value = settings.token; } catch (error) { feedback(error.message, true); }
+  void bridge.checkStartupUpdates().then(showStartupUpdateNotice).catch(() => showStartupUpdateNotice({ status: 'unavailable' }));
   bridge.onCodexEvent(codexEvent); await poll(); setInterval(poll, 1000); setInterval(syncPosition, 250);
 }
