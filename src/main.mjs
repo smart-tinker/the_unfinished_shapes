@@ -447,7 +447,10 @@ app.whenReady().then(async()=>{
   handle('path:choose',async(kind)=>{if(!['workspace','codex'].includes(kind)) throw new Error('Unsupported path choice');const result=await dialog.showOpenDialog(win,{title:kind==='workspace'?'Choose game repository':'Choose Codex executable',properties:[kind==='workspace'?'openDirectory':'openFile']});return result.canceled?null:result.filePaths[0];});
   handle('world:request', async({serverUrl:url,token,method='GET',path:route,body})=>{
     const routes={'/state':'GET','/catalog':'GET','/command':'POST','/schema':'POST','/preview':'POST','/action':'POST'};
-    if(routes[route]!==method) throw new Error('Unsupported world request');
+    const projectId='[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}';
+    const projectCancel=typeof route==='string'&&method==='POST'&&new RegExp('^/projects/'+projectId+'/cancel$','i').test(route);
+    const projectCollection=route==='/projects'&&['GET','POST'].includes(method);
+    if(routes[route]!==method&&!projectCollection&&!projectCancel) throw new Error('Unsupported world request');
     const response=await fetch(serverUrl(url)+route,{method,headers:{Authorization:`Bearer ${token}`,'Content-Type':'application/json'},body:method==='POST'?JSON.stringify(body):undefined,signal:AbortSignal.timeout(5000),redirect:'error'});
     const result=await response.json();
     if(!response.ok){

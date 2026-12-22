@@ -989,6 +989,7 @@ async function poll() {
       const state=await request('/state');
       if(generation!==settingsGeneration||connectionGeneration!==worldConnectionGeneration)return;
       if(state?.error)throw new Error(state.message||state.error);
+      syncPersonalProjectContext(state);
       if(scene&&state.revision>=latestStateRevision){
         renderWorld(state,active.movementVersion);
         confirmPendingRemovals(state,connectionGeneration,active.sequence);
@@ -1028,6 +1029,162 @@ async function pollAfterRemoval(afterSequence,generation) {
   }
   return null;
 }
+const personalProjectIdPattern=/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+const personalProjectSelectionKey='tus.personal-project-selection';
+let personalProjects=[],personalProjectOwnerId=null,personalProjectWorldId=null,selectedPersonalProjectId=null;
+let personalProjectReadSequence=0,personalProjectsLoading=false,personalProjectLoadAttempted=false,personalProjectMutation=null;
+let personalProjectMessage='Connect to a world to view saved projects.';
+function readPersonalProjectSelection(){
+  try{
+    const saved=JSON.parse(localStorage.getItem(personalProjectSelectionKey)||'null');
+    return saved&&typeof saved.ownerId==='string'&&typeof saved.worldId==='string'&&typeof saved.projectId==='string'&&personalProjectIdPattern.test(saved.projectId)?saved:null;
+  }catch{return null;}
+}
+function savePersonalProjectSelection(){
+  try{
+    if(selectedPersonalProjectId&&personalProjectOwnerId&&personalProjectWorldId)
+      localStorage.setItem(personalProjectSelectionKey,JSON.stringify({ownerId:personalProjectOwnerId,worldId:personalProjectWorldId,projectId:selectedPersonalProjectId}));
+    else localStorage.removeItem(personalProjectSelectionKey);
+  }catch{}
+}
+function validPersonalProject(project,ownerId,worldId){
+  return project&&typeof project.id==='string'&&personalProjectIdPattern.test(project.id)&&project.ownerId===ownerId&&project.worldId===worldId&&
+    typeof project.goal==='string'&&Array.isArray(project.criteria)&&project.criteria.every(item=>typeof item==='string')&&
+    ['active','cancelled'].includes(project.status)&&Number.isSafeInteger(project.revision)&&Array.isArray(project.operations)&&
+    project.operations.every(operation=>Array.isArray(operation?.objectIds)&&operation.objectIds.every(id=>typeof id==='string'));
+}
+function personalProjectContextIsCurrent(ownerId,worldId,generation){
+  return generation===worldConnectionGeneration&&ownerId===personalProjectOwnerId&&worldId===personalProjectWorldId;
+}
+function clearPersonalProjectState(forgetSelection=false){
+  personalProjectReadSequence++;personalProjects=[];selectedPersonalProjectId=null;personalProjectOwnerId=null;personalProjectWorldId=null;
+  personalProjectsLoading=false;personalProjectLoadAttempted=false;personalProjectMutation=null;
+  personalProjectMessage='Connect to a world to view saved projects.';
+  $('personal-project-goal').value='';$('personal-project-criteria').value='';
+  if(forgetSelection)try{localStorage.removeItem(personalProjectSelectionKey);}catch{}
+  renderPersonalProjects();
+}
+function renderPersonalProjects(){
+  const select=$('personal-project-select');
+  select.replaceChildren();
+  const empty=document.createElement('option');empty.value='';empty.textContent=personalProjects.length?'Select a saved project':'No saved projects';select.append(empty);
+  for(const project of personalProjects){
+    const option=document.createElement('option');option.value=project.id;
+    option.textContent=project.goal.replace(/\s+/g,' ').slice(0,72)+' · '+project.status;select.append(option);
+  }
+  const selected=personalProjects.find(project=>project.id===selectedPersonalProjectId)||null;
+  select.value=selected?.id||'';
+  $('personal-project-count').textContent=personalProjectOwnerId?String(personalProjects.length)+' saved':'Not connected';
+  $('personal-project-detail').hidden=!selected;
+  if(selected){
+    $('personal-project-status').textContent=selected.status;
+    $('personal-project-goal-display').textContent=selected.goal;
+    $('personal-project-criteria-display').replaceChildren(...selected.criteria.map(text=>{const item=document.createElement('li');item.textContent=text;return item;}));
+    const operations=selected.operations.length,objects=selected.operations.reduce((total,operation)=>total+operation.objectIds.length,0);
+    $('personal-project-progress').textContent=operations+' confirmed Apply operation'+(operations===1?'':'s')+'; '+objects+' shared object'+(objects===1?'':'s')+' created. Criteria completion is not reported by the server.';
+    $('personal-project-waiting').textContent=selected.status==='cancelled'?'This project is cancelled; no further project actions are accepted.':'The server has not reported a waiting reason.';
+  }else{
+    $('personal-project-status').textContent='';$('personal-project-goal-display').textContent='';
+    $('personal-project-criteria-display').replaceChildren();$('personal-project-progress').textContent='';$('personal-project-waiting').textContent='';
+  }
+  $('personal-project-message').textContent=personalProjectMessage;
+  $('personal-project-goal').disabled=Boolean(personalProjectMutation);
+  $('personal-project-criteria').disabled=Boolean(personalProjectMutation);
+  $('personal-project-create').disabled=!personalProjectOwnerId||!personalProjectWorldId||Boolean(personalProjectMutation);
+  $('personal-project-refresh').disabled=!personalProjectOwnerId||!personalProjectWorldId||personalProjectsLoading||Boolean(personalProjectMutation);
+  select.disabled=!personalProjectOwnerId||!personalProjects.length||Boolean(personalProjectMutation);
+  $('personal-project-cancel').disabled=!selected||selected.status!=='active'||Boolean(personalProjectMutation);
+}
+async function refreshPersonalProjects(){
+  const ownerId=personalProjectOwnerId,worldId=personalProjectWorldId,generation=worldConnectionGeneration;
+  if(!ownerId||!worldId||personalProjectMutation)return;
+  const sequence=++personalProjectReadSequence;
+  personalProjectLoadAttempted=true;personalProjectsLoading=true;personalProjectMessage='Loading saved projects…';renderPersonalProjects();
+  const isCurrent=()=>sequence===personalProjectReadSequence&&personalProjectContextIsCurrent(ownerId,worldId,generation);
+  try{
+    const result=await request('/projects');
+    if(!isCurrent())return;
+    if(!Array.isArray(result?.projects)||!result.projects.every(project=>validPersonalProject(project,ownerId,worldId)))
+      throw new Error('invalid project response');
+    const saved=readPersonalProjectSelection();
+    const savedMatches=saved?.ownerId===ownerId&&saved?.worldId===worldId&&result.projects.some(project=>project.id===saved.projectId);
+    const currentMatches=result.projects.some(project=>project.id===selectedPersonalProjectId);
+    personalProjects=result.projects;
+    selectedPersonalProjectId=savedMatches?saved.projectId:currentMatches?selectedPersonalProjectId:null;
+    if(saved&&!savedMatches)try{localStorage.removeItem(personalProjectSelectionKey);}catch{}
+    if(selectedPersonalProjectId)savePersonalProjectSelection();
+    personalProjectMessage=personalProjects.length?'Saved projects loaded from the server.':'No saved projects yet.';
+  }catch{
+    if(isCurrent())personalProjectMessage='Saved projects could not be loaded. Refresh to try again.';
+  }finally{
+    if(sequence===personalProjectReadSequence){personalProjectsLoading=false;renderPersonalProjects();}
+  }
+}
+function syncPersonalProjectContext(state){
+  const ownerId=state?.me?.id,worldId=state?.worldId;
+  if(typeof ownerId!=='string'||!ownerId||typeof worldId!=='string'||!worldId){
+    clearPersonalProjectState(true);return;
+  }
+  if(ownerId!==personalProjectOwnerId||worldId!==personalProjectWorldId){
+    const switched=personalProjectOwnerId!==null||personalProjectWorldId!==null;
+    clearPersonalProjectState(switched);personalProjectOwnerId=ownerId;personalProjectWorldId=worldId;
+  }
+  const saved=readPersonalProjectSelection();
+  if(saved&&(saved.ownerId!==ownerId||saved.worldId!==worldId))try{localStorage.removeItem(personalProjectSelectionKey);}catch{}
+  if(!personalProjectLoadAttempted&&!personalProjectsLoading)return refreshPersonalProjects();
+}
+async function createPersonalProject(event){
+  event.preventDefault();
+  if(!personalProjectOwnerId||!personalProjectWorldId||personalProjectMutation)return;
+  const goal=$('personal-project-goal').value.trim();
+  const criteria=$('personal-project-criteria').value.split(/\r?\n/).map(item=>item.trim()).filter(Boolean);
+  if(!goal||goal.length>2000||criteria.length<1||criteria.length>32||criteria.some(item=>item.length>240)){
+    personalProjectMessage='Enter a goal (up to 2,000 characters) and 1–32 criteria (up to 240 characters each).';renderPersonalProjects();return;
+  }
+  const ownerId=personalProjectOwnerId,worldId=personalProjectWorldId,generation=worldConnectionGeneration,mutation={};
+  personalProjectMutation=mutation;personalProjectMessage='Saving the personal project…';renderPersonalProjects();
+  try{
+    const project=await request('/projects','POST',{goal,criteria});
+    if(!personalProjectContextIsCurrent(ownerId,worldId,generation)||personalProjectMutation!==mutation)return;
+    if(!validPersonalProject(project,ownerId,worldId))throw new Error('invalid project response');
+    personalProjects=[...personalProjects.filter(item=>item.id!==project.id),project];selectedPersonalProjectId=project.id;
+    personalProjectLoadAttempted=true;savePersonalProjectSelection();
+    $('personal-project-goal').value='';$('personal-project-criteria').value='';
+    personalProjectMessage='Project saved privately on the server.';
+  }catch{
+    if(personalProjectContextIsCurrent(ownerId,worldId,generation)&&personalProjectMutation===mutation)
+      personalProjectMessage='Creation could not be confirmed. Refresh the list before trying again.';
+  }finally{
+    if(personalProjectMutation===mutation){personalProjectMutation=null;renderPersonalProjects();}
+  }
+}
+async function cancelSelectedPersonalProject(){
+  const project=personalProjects.find(item=>item.id===selectedPersonalProjectId);
+  if(!project||project.status!=='active'||personalProjectMutation)return;
+  const ownerId=personalProjectOwnerId,worldId=personalProjectWorldId,generation=worldConnectionGeneration,mutation={};
+  personalProjectMutation=mutation;personalProjectMessage='Cancelling the project…';renderPersonalProjects();
+  try{
+    const cancelled=await request('/projects/'+project.id+'/cancel','POST',{});
+    if(!personalProjectContextIsCurrent(ownerId,worldId,generation)||personalProjectMutation!==mutation)return;
+    if(!validPersonalProject(cancelled,ownerId,worldId)||cancelled.id!==project.id||cancelled.status!=='cancelled')throw new Error('invalid cancellation response');
+    personalProjects=personalProjects.map(item=>item.id===project.id?cancelled:item);
+    personalProjectMessage='Project cancelled. Its shared builds were kept.';
+  }catch{
+    if(personalProjectContextIsCurrent(ownerId,worldId,generation)&&personalProjectMutation===mutation)
+      personalProjectMessage='Cancellation could not be confirmed. Refresh the list to check; shared builds were not removed.';
+  }finally{
+    if(personalProjectMutation===mutation){personalProjectMutation=null;renderPersonalProjects();}
+  }
+}
+$('personal-project-form').addEventListener('submit',createPersonalProject);
+$('personal-project-select').addEventListener('change',()=>{
+  const id=$('personal-project-select').value;
+  selectedPersonalProjectId=personalProjects.some(project=>project.id===id)?id:null;
+  savePersonalProjectSelection();personalProjectMessage='';renderPersonalProjects();
+});
+$('personal-project-refresh').addEventListener('click',refreshPersonalProjects);
+$('personal-project-cancel').addEventListener('click',cancelSelectedPersonalProject);
+renderPersonalProjects();
 const positionKeyCoordinate = value => value === PLAYER_BOUNDARY ? 'edge+' : value === -PLAYER_BOUNDARY ? 'edge-' : value.toFixed(2);
 function positionKey(position) { return `${positionKeyCoordinate(position.x)},${position.y.toFixed(8)},${positionKeyCoordinate(position.z)}`; }
 let lastPosition = '';
@@ -1448,7 +1605,7 @@ async function saveSettings({ reconnecting = false } = {}) {
     await bridge.disconnectCodex(); connected = false; busy = false; updateChatControls();
     setAgentStatus('Settings changed · reconnect Codex');
   }
-  settings = next; settingsGeneration++;if(worldConnectionChanged){worldConnectionGeneration++;pendingRemovals.clear();}$('lighting-quality').value=settings.lightingQuality||'full';updateWorldLighting(worldState);
+  settings = next; settingsGeneration++;if(worldConnectionChanged){worldConnectionGeneration++;pendingRemovals.clear();clearPersonalProjectState();}$('lighting-quality').value=settings.lightingQuality||'full';updateWorldLighting(worldState);
   const { token, ...persisted } = settings; await bridge.saveSettings(persisted);
   worldRevision = -1; objectSnapshot = ''; worldState = { lighting:{version:0,ambientIntensity:2.6,sunIntensity:3.1}, objects: [] };worldLightingPreview=null;lightingInputVersion=-1;lampLights.clear(); meId = null; playerPosition = { x: 0, y: 0, z: 0 }; playerVelocityY = 0; jumpRequested = false; lastPosition = ''; latestStateRevision = -1; localMovementVersion++; moveStarts.clear();
   if (scene) { selectObject(null); objectData.clear(); for (const mesh of meshes.values()) { sceneRoot.remove(mesh); disposeGroup(mesh); } meshes.clear(); beaconLabels.clear();lampLights.clear(); for (const mesh of otherPlayers.values()) { scene.remove(mesh); disposeGroup(mesh); } otherPlayers.clear(); }
