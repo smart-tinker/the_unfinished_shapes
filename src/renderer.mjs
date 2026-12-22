@@ -156,18 +156,20 @@ async function refreshAgentControls() {
     $('agent-controls-runtime').textContent = 'Unknown'; $('agent-controls-thread').textContent = 'Unknown'; $('agent-controls-turn').textContent = 'Unknown'; $('agent-controls-current-model').textContent = 'Unknown';
     $('goal-support-status').textContent = 'Connect Codex to check native Goal support.';
     $('active-goal').hidden = true; $('agent-goal-summary').hidden = true; $('agent-goal-summary-text').textContent = ''; $('agent-model').replaceChildren(); const option = document.createElement('option'); option.value = ''; option.textContent = 'Connect Codex to load models'; $('agent-model').append(option); populateAgentEfforts('', '');
-    updateAgentControlButtons(); return;
+    updateAgentControlButtons(); return null;
   }
   agentControlLoading = true; $('agent-controls-status').textContent = 'Reading current Codex state…'; updateAgentControlButtons();
   try {
     const state = await bridge.readAgentControls(threadId);
-    if (requestId !== agentControlRead || !connected || settings.threadId !== threadId) return;
+    if (requestId !== agentControlRead || !connected || settings.threadId !== threadId) return null;
     if (!state?.connected || state.threadId !== threadId) throw new Error('Codex conversation changed; refresh agent controls.');
     renderAgentControls(state);
+    return state;
   } catch (error) {
-    if (requestId !== agentControlRead || !connected || settings.threadId !== threadId) return;
+    if (requestId !== agentControlRead || !connected || settings.threadId !== threadId) return null;
     agentControlState = null; refreshAgentStatus(); $('agent-controls-status').textContent = 'Codex is connected, but its current state is unknown.';
     $('goal-support-status').textContent = error.message; updateAgentControlButtons();
+    return null;
   } finally {
     if (requestId === agentControlRead) { agentControlLoading = false; updateAgentControlButtons(); }
   }
@@ -1170,6 +1172,7 @@ function personalProjectOperationMatches(project,pending){
   return project?.id===pending.projectId&&project.operations?.some(operation=>operation.id===pending.operationId&&operation.criterionIndex===pending.criterionIndex&&operation.objectIds.length===pending.body.actions.length)===true;
 }
 let personalProjectReadSequence=0,personalProjectsLoading=false,personalProjectLoadAttempted=false,personalProjectMutation=null;
+let personalProjectGoalPreview=null,personalProjectGoalOperation=null,personalProjectGoalMessage='';
 let personalProjectMessage='Connect to a world to view saved projects.';
 function readPersonalProjectSelection(){
   try{
@@ -1198,7 +1201,8 @@ function clearPersonalProjectState(forgetSelection=false){
   if(typeof clearBuildPreview==='function')clearBuildPreview();
   personalProjectReadSequence++;personalProjects=[];selectedPersonalProjectId=null;personalProjectOwnerId=null;personalProjectWorldId=null;
   personalProjectsLoading=false;personalProjectLoadAttempted=false;personalProjectMutation=null;
-  personalProjectMessage='Connect to a world to view saved projects.';
+  personalProjectMessage='Connect to a world to view saved projects.';personalProjectGoalPreview=null;personalProjectGoalOperation=null;personalProjectGoalMessage='';
+  $('personal-project-goal-confirm-start').checked=false;
   $('personal-project-goal').value='';$('personal-project-criteria').value='';$('personal-project-site-notes-input').value='';
   if(forgetSelection)try{localStorage.removeItem(personalProjectSelectionKey);}catch{}
   renderPersonalProjects();
@@ -1246,20 +1250,21 @@ function renderPersonalProjects(){
   $('personal-project-site-notes-input').disabled=Boolean(personalProjectMutation);
   $('personal-project-create').disabled=!personalProjectOwnerId||!personalProjectWorldId||Boolean(personalProjectMutation);
   $('personal-project-refresh').disabled=!personalProjectOwnerId||!personalProjectWorldId||personalProjectsLoading||Boolean(personalProjectMutation);
-  select.disabled=!personalProjectOwnerId||!personalProjects.length||Boolean(personalProjectMutation);
-  $('personal-project-cancel').disabled=!selected||selected.status!=='active'||Boolean(personalProjectMutation);
+  select.disabled=!personalProjectOwnerId||!personalProjects.length||Boolean(personalProjectMutation)||Boolean(personalProjectGoalOperation);
+  $('personal-project-cancel').disabled=!selected||selected.status!=='active'||Boolean(personalProjectMutation)||Boolean(personalProjectGoalOperation);
   updateAgentBuildPreviewControls();
+  renderPersonalProjectGoalPreview(selected);
   if(typeof updateBuildProjectTarget==='function')updateBuildProjectTarget();
 }
 async function refreshPersonalProjects(){
   const ownerId=personalProjectOwnerId,worldId=personalProjectWorldId,generation=worldConnectionGeneration;
-  if(!ownerId||!worldId||personalProjectMutation)return;
+  if(!ownerId||!worldId||personalProjectMutation)return false;
   const sequence=++personalProjectReadSequence;
   personalProjectLoadAttempted=true;personalProjectsLoading=true;personalProjectMessage='Loading saved projects…';renderPersonalProjects();
   const isCurrent=()=>sequence===personalProjectReadSequence&&personalProjectContextIsCurrent(ownerId,worldId,generation);
   try{
     const result=await request('/projects');
-    if(!isCurrent())return;
+    if(!isCurrent())return false;
     if(!Array.isArray(result?.projects)||!result.projects.every(project=>validPersonalProject(project,ownerId,worldId)))
       throw new Error('invalid project response');
     const saved=readPersonalProjectSelection();
@@ -1274,12 +1279,15 @@ async function refreshPersonalProjects(){
     if(pending&&!pending.invalid&&result.projects.some(project=>personalProjectOperationMatches(project,pending))){
       clearPendingPersonalProjectApply(ownerId,worldId);personalProjectMessage='A previously submitted project Apply is confirmed by the server.';
     }
+    return true;
   }catch{
     if(isCurrent())personalProjectMessage='Saved projects could not be loaded. Refresh to try again.';
+    return false;
   }finally{
     if(sequence===personalProjectReadSequence){personalProjectsLoading=false;renderPersonalProjects();}
   }
 }
+
 async function submitPendingPersonalProjectApply(pending){
   const ownerId=personalProjectOwnerId,worldId=personalProjectWorldId,generation=worldConnectionGeneration;
   if(!ownerId||!worldId||pending?.invalid||!validPendingPersonalProjectApply(pending,ownerId,worldId)||personalProjectMutation)return;
@@ -1316,6 +1324,201 @@ function syncPersonalProjectContext(state){
   if(saved&&(saved.ownerId!==ownerId||saved.worldId!==worldId))try{localStorage.removeItem(personalProjectSelectionKey);}catch{}
   if(!personalProjectLoadAttempted&&!personalProjectsLoading)return refreshPersonalProjects();
 }
+function personalProjectGoalPreviewFor(project,context){
+  const progress=project?.progress,criteria=project?.criteria,siteNotes=project?.siteNotes??'';
+  if(!project||project.status!=='active'||!Number.isSafeInteger(project.revision)||typeof project.goal!=='string'||
+     !project.goal.trim()||project.goal.length>2000||!Array.isArray(criteria)||criteria.length<1||criteria.length>32||
+     !criteria.every(item=>typeof item==='string'&&item.length>0&&item.length<=240)||
+     typeof siteNotes!=='string'||[...siteNotes].length>1000||/[\u0000-\u0009\u000b-\u001f\u007f-\u009f]/.test(siteNotes)||
+     !Array.isArray(project.operations)||project.operations.length>1000||
+     !progress||!['designing','executing','waiting','completed'].includes(progress.phase)||
+     !(progress.reason===null||progress.reason==='required_object_missing')||
+     (progress.phase==='waiting')!==(progress.reason==='required_object_missing')||
+     !Array.isArray(progress.criteria)||progress.criteria.length!==criteria.length||
+     !progress.criteria.every((item,index)=>item?.index===index&&['pending','waiting','verified'].includes(item.status))||
+     !Array.isArray(progress.steps)||progress.steps.length>1000||
+     !progress.steps.every(step=>Number.isSafeInteger(step?.criterionIndex)&&step.criterionIndex>=0&&step.criterionIndex<criteria.length&&
+       ['verified','waiting'].includes(step.status)&&Array.isArray(step.objectIds)&&step.objectIds.length<=32&&step.objectIds.every(id=>typeof id==='string')&&
+       Array.isArray(step.missingObjectIds)&&step.missingObjectIds.length<=32&&step.missingObjectIds.every(id=>typeof id==='string')&&
+       ((step.status==='verified'&&step.reason===null)||(step.status==='waiting'&&step.reason==='required_object_missing'))))return null;
+  const waitingText=progress.reason==='required_object_missing'?'A required object from a confirmed group is missing.':
+    progress.phase==='waiting'?'A complete linked group is still required.':'No current waiting reason was reported.';
+  const stepText=progress.steps.length?progress.steps.map(step=>'Criterion '+(step.criterionIndex+1)+': '+
+    (step.status==='verified'?'confirmed':'waiting')+'; '+step.objectIds.length+' shared object'+(step.objectIds.length===1?'':'s')+
+    (step.reason==='required_object_missing'?'; required object missing':''))
+    :['No confirmed linked steps.'];
+  const progressSummary=criteria.map((_,index)=>{
+    const steps=progress.steps.filter(step=>step.criterionIndex===index);
+    const confirmed=steps.filter(step=>step.status==='verified').length,waiting=steps.filter(step=>step.status==='waiting').length;
+    return (index+1)+': '+progress.criteria[index].status+'; '+confirmed+' confirmed group'+(confirmed===1?'':'s')+
+      ', '+waiting+' waiting group'+(waiting===1?'':'s');
+  }).join('\n');
+  const objective='Continue personal project '+project.id+' in the current TUS world. Use current world state before planning more work; do not repeat confirmed steps.'+
+    '\n\nProject goal:\n'+project.goal+'\n\nSite and constraints:\n'+(siteNotes.trim()?siteNotes:'Not specified.')+
+    '\n\nCurrent phase: '+progress.phase+'.\nConfirmed progress by criterion:\n'+progressSummary+
+    '\n\nCurrent waiting reason:\n'+waitingText;
+  const completionCriteria=criteria.map((item,index)=>(index+1)+'. '+item).join('\n');
+  if(objective.length>10000||completionCriteria.length>10000)return null;
+  const snapshot=JSON.stringify({
+    project:{id:project.id,ownerId:project.ownerId,worldId:project.worldId,status:project.status,revision:project.revision,
+      goal:project.goal,siteNotes,criteria,operations:project.operations,progress},
+    visible:{target:'Target Codex conversation: '+context.threadId,objective,completionCriteria,stepText,waitingText}
+  });
+  return {...context,projectId:project.id,revision:project.revision,snapshot,objective,completionCriteria,stepText,waitingText,attempted:false};
+}
+function renderPersonalProjectGoalPreview(selected){
+  const preview=personalProjectGoalPreview;
+  const visible=Boolean(preview&&selected&&selected.id===preview.projectId&&preview.ownerId===personalProjectOwnerId&&
+    preview.worldId===personalProjectWorldId&&preview.generation===worldConnectionGeneration);
+  const fresh=visible?personalProjectGoalPreviewFor(selected,preview):null;
+  const snapshotCurrent=Boolean(fresh&&fresh.snapshot===preview.snapshot);
+  const state=agentControlState;
+  const threadCurrent=Boolean(visible&&connected&&settings.threadId===preview.threadId&&state?.connected===true&&state.threadId===preview.threadId);
+  $('personal-project-goal-prepare').disabled=!selected||selected.status!=='active'||Boolean(personalProjectMutation)||
+    Boolean(personalProjectGoalOperation)||agentControlBusy;
+  $('personal-project-goal-preview').hidden=!visible;
+  $('personal-project-goal-start').disabled=!visible||!snapshotCurrent||!threadCurrent||state?.goalSupported!==true||Boolean(state?.goal)||
+    state?.threadStatus!=='idle'||Boolean(state?.turnId)||state?.pendingApprovals!==0||$('personal-project-goal-confirm-start').checked!==true||
+    Boolean(preview?.attempted)||Boolean(personalProjectGoalOperation)||agentControlBusy;
+  $('personal-project-goal-cancel').disabled=!visible||Boolean(personalProjectGoalOperation);
+  if(!visible){
+    $('personal-project-goal-target').textContent='';$('personal-project-goal-objective-preview').textContent='';
+    $('personal-project-goal-criteria-preview').textContent='';$('personal-project-goal-steps-preview').replaceChildren();
+    $('personal-project-goal-waiting-preview').textContent='';
+    $('personal-project-goal-message').textContent=personalProjectGoalMessage;
+    return;
+  }
+  $('personal-project-goal-target').textContent='Target Codex conversation: '+preview.threadId;
+  $('personal-project-goal-objective-preview').textContent=preview.objective;
+  $('personal-project-goal-criteria-preview').textContent=preview.completionCriteria;
+  $('personal-project-goal-steps-preview').replaceChildren(...preview.stepText.map(text=>{const item=document.createElement('li');item.textContent=text;return item;}));
+  $('personal-project-goal-waiting-preview').textContent=preview.waitingText;
+  const message=personalProjectGoalMessage||(!snapshotCurrent?'Project data or live progress changed. Review and prepare the latest snapshot before Start.':
+    !threadCurrent?'The target Codex conversation changed or is disconnected. Prepare again for the current conversation.':
+    state.goal?'This conversation already has a Native Goal. It remains unchanged.':
+    state.goalSupported!==true?'Native Goal support is unavailable or unknown; no Goal was started.':
+    state.threadStatus!=='idle'||state.turnId||state.pendingApprovals!==0?'Wait until this conversation is idle with no pending approval.':
+    preview.attempted?'The Start outcome is unconfirmed. Check this conversation; this preview will not retry automatically.':
+    $('personal-project-goal-confirm-start').checked!==true?'Review the preview and confirm before Start.':
+    'Review complete. Start affects only this conversation and sends no chat message.');
+  $('personal-project-goal-message').textContent=message;
+}
+async function prepareSelectedPersonalProjectGoal(){
+  const selectedId=selectedPersonalProjectId,ownerId=personalProjectOwnerId,worldId=personalProjectWorldId;
+  const generation=worldConnectionGeneration,threadId=settings.threadId;
+  if(personalProjectGoalOperation||agentControlBusy)return;
+  if(!selectedId||!ownerId||!worldId||!connected||!threadId){
+    personalProjectGoalMessage='Select an active project and connect the Codex conversation that should receive its Native Goal.';
+    renderPersonalProjects();return;
+  }
+  const operation={kind:'prepare'};personalProjectGoalOperation=operation;personalProjectGoalPreview=null;
+  personalProjectGoalMessage='Refreshing the project and current Codex conversation…';
+  $('personal-project-goal-confirm-start').checked=false;renderPersonalProjects();
+  try{
+    const [projectsFresh,state]=await Promise.all([refreshPersonalProjects(),refreshAgentControls()]);
+    if(personalProjectGoalOperation!==operation)return;
+    if(!projectsFresh||!personalProjectContextIsCurrent(ownerId,worldId,generation)||selectedPersonalProjectId!==selectedId||
+       !connected||settings.threadId!==threadId||!state?.connected||state.threadId!==threadId){
+      personalProjectGoalMessage='The project or target conversation changed. No Native Goal was created.';
+      return;
+    }
+    const current=personalProjects.find(project=>project.id===selectedId);
+    const preview=personalProjectGoalPreviewFor(current,{ownerId,worldId,generation,threadId});
+    if(!preview){
+      personalProjectGoalMessage=current?.status==='cancelled'?'This project is cancelled. No Native Goal was created.':
+        'The current project progress could not be verified. No Native Goal was prepared.';
+      return;
+    }
+    personalProjectGoalPreview=preview;
+    personalProjectGoalMessage=state.goal?'This conversation already has a Native Goal. It will not be changed.':
+      state.goalSupported===true?'Review the current project snapshot before Start.':
+      'Native Goal support is unavailable or unknown; the project remains unchanged.';
+  }catch{
+    if(personalProjectGoalOperation===operation)
+      personalProjectGoalMessage='The project or Codex conversation could not be verified. No Native Goal was created.';
+  }finally{
+    if(personalProjectGoalOperation===operation){personalProjectGoalOperation=null;renderPersonalProjects();}
+  }
+}
+async function startPreparedPersonalProjectGoal(){
+  const preview=personalProjectGoalPreview;
+  if(!preview||preview.attempted||personalProjectGoalOperation||agentControlBusy)return;
+  const {ownerId,worldId,generation,threadId,projectId}=preview;
+  if(!personalProjectContextIsCurrent(ownerId,worldId,generation)||selectedPersonalProjectId!==projectId||
+     settings.threadId!==threadId||!connected){
+    personalProjectGoalPreview=null;personalProjectGoalMessage='The project or target conversation changed. Prepare again; no Native Goal was started.';
+    renderPersonalProjects();return;
+  }
+  if($('personal-project-goal-confirm-start').checked!==true)return;
+  const operation={kind:'start'};personalProjectGoalOperation=operation;agentControlBusy=true;
+  personalProjectGoalMessage='Rechecking the project and target Codex conversation before Start.';renderPersonalProjects();
+  let attempted=false;
+  const expectedObjective=preview.objective.trim()+'\n\nCompletion criteria: '+preview.completionCriteria.trim();
+  try{
+    const [projectsFresh,state]=await Promise.all([refreshPersonalProjects(),refreshAgentControls()]);
+    if(personalProjectGoalOperation!==operation)return;
+    if(!projectsFresh||!personalProjectContextIsCurrent(ownerId,worldId,generation)||selectedPersonalProjectId!==projectId||
+       settings.threadId!==threadId||!connected){
+      personalProjectGoalPreview=null;personalProjectGoalMessage='The project or target conversation changed. No Native Goal was started.';
+      return;
+    }
+    const current=personalProjects.find(project=>project.id===projectId);
+    const fresh=personalProjectGoalPreviewFor(current,{ownerId,worldId,generation,threadId});
+    if(!fresh||fresh.snapshot!==preview.snapshot){
+      personalProjectGoalPreview=null;$('personal-project-goal-confirm-start').checked=false;
+      personalProjectGoalMessage='Project data or live progress changed (or the project was cancelled). Review the latest state and prepare again.';
+      return;
+    }
+    if(!state?.connected||state.threadId!==threadId||state.goalSupported!==true||state.goal||
+       state.threadStatus!=='idle'||state.turnId||state.pendingApprovals!==0){
+      personalProjectGoalMessage=state?.goal?'This conversation already has a Native Goal. It was not changed.':
+        state?.goalSupported!==true?'Native Goal support is unavailable or unknown; no Goal was started.':
+        'The target conversation is no longer idle. No Goal was started.';
+      return;
+    }
+    if(!personalProjectContextIsCurrent(ownerId,worldId,generation)||selectedPersonalProjectId!==projectId||
+       settings.threadId!==threadId||!connected||personalProjectGoalOperation!==operation)return;
+    attempted=true;personalProjectGoalPreview={...preview,attempted:true};
+    personalProjectGoalMessage='Starting the Native Goal in the current conversation; no chat message is sent.';renderPersonalProjects();
+    await bridge.createAgentGoal(threadId,{objective:preview.objective,completionCriteria:preview.completionCriteria});
+    if(personalProjectGoalOperation!==operation)return;
+    const after=await refreshAgentControls();
+    if(personalProjectGoalOperation!==operation)return;
+    if(personalProjectContextIsCurrent(ownerId,worldId,generation)&&settings.threadId===threadId&&
+       after?.connected&&after.threadId===threadId&&after.goal?.threadId===threadId&&after.goal.objective===expectedObjective){
+      personalProjectGoalPreview=null;personalProjectGoalMessage='Native Goal confirmed in the current conversation. No chat message or project Apply was sent.';
+    }else{
+      personalProjectGoalPreview={...preview,attempted:true};
+      personalProjectGoalMessage='The Native Goal Start outcome could not be confirmed. Check this conversation; this preview will not retry automatically.';
+    }
+  }catch{
+    if(personalProjectGoalOperation===operation&&attempted&&connected&&settings.threadId===threadId&&
+       personalProjectContextIsCurrent(ownerId,worldId,generation)){
+      const after=await refreshAgentControls();
+      if(personalProjectGoalOperation!==operation)return;
+      if(after?.connected&&after.threadId===threadId&&after.goal?.threadId===threadId&&after.goal.objective===expectedObjective){
+        personalProjectGoalPreview=null;personalProjectGoalMessage='Native Goal confirmed in the current conversation. No chat message or project Apply was sent.';
+      }else{
+        personalProjectGoalPreview={...preview,attempted:true};
+        personalProjectGoalMessage='The Native Goal Start outcome could not be confirmed. Check this conversation; this preview will not retry automatically.';
+      }
+    }else if(personalProjectGoalOperation===operation){
+      personalProjectGoalMessage=attempted?'The Native Goal Start outcome is unconfirmed; no retry was sent.':
+        'The project or current conversation could not be rechecked. No Native Goal was started.';
+    }
+  }finally{
+    agentControlBusy=false;
+    if(personalProjectGoalOperation===operation){personalProjectGoalOperation=null;renderPersonalProjects();}
+    updateAgentControlButtons();
+  }
+}
+function cancelPreparedPersonalProjectGoal(){
+  if(personalProjectGoalOperation)return;
+  personalProjectGoalPreview=null;$('personal-project-goal-confirm-start').checked=false;
+  personalProjectGoalMessage='Preparation cancelled. The personal project and current Native Goal were not changed.';
+  renderPersonalProjects();
+}
+
 async function createPersonalProject(event){
   event.preventDefault();
   if(!personalProjectOwnerId||!personalProjectWorldId||personalProjectMutation)return;
@@ -1353,6 +1556,7 @@ async function cancelSelectedPersonalProject(){
     if(!personalProjectContextIsCurrent(ownerId,worldId,generation)||personalProjectMutation!==mutation)return;
     if(!validPersonalProject(cancelled,ownerId,worldId)||cancelled.id!==project.id||cancelled.status!=='cancelled')throw new Error('invalid cancellation response');
     personalProjects=personalProjects.map(item=>item.id===project.id?cancelled:item);
+    personalProjectGoalPreview=null;$('personal-project-goal-confirm-start').checked=false;personalProjectGoalMessage='';
     personalProjectMessage='Project cancelled. Its shared builds were kept.';
   }catch{
     if(personalProjectContextIsCurrent(ownerId,worldId,generation)&&personalProjectMutation===mutation)
@@ -1365,11 +1569,16 @@ $('personal-project-form').addEventListener('submit',createPersonalProject);
 $('personal-project-select').addEventListener('change',()=>{
   const id=$('personal-project-select').value;
   selectedPersonalProjectId=personalProjects.some(project=>project.id===id)?id:null;
+  personalProjectGoalPreview=null;personalProjectGoalMessage='';$('personal-project-goal-confirm-start').checked=false;
   savePersonalProjectSelection();personalProjectMessage='';renderPersonalProjects();
 });
 $('personal-project-refresh').addEventListener('click',refreshPersonalProjects);
 $('personal-project-cancel').addEventListener('click',cancelSelectedPersonalProject);
 $('personal-project-resume-apply').addEventListener('click',resumePendingPersonalProjectApply);
+$('personal-project-goal-prepare').addEventListener('click',prepareSelectedPersonalProjectGoal);
+$('personal-project-goal-start').addEventListener('click',startPreparedPersonalProjectGoal);
+$('personal-project-goal-cancel').addEventListener('click',cancelPreparedPersonalProjectGoal);
+$('personal-project-goal-confirm-start').addEventListener('change',renderPersonalProjects);
 renderPersonalProjects();
 const positionKeyCoordinate = value => value === PLAYER_BOUNDARY ? 'edge+' : value === -PLAYER_BOUNDARY ? 'edge-' : value.toFixed(2);
 function positionKey(position) { return `${positionKeyCoordinate(position.x)},${position.y.toFixed(8)},${positionKeyCoordinate(position.z)}`; }

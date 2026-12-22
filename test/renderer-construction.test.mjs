@@ -95,6 +95,179 @@ test('personal projects create, restore selection from a server list, and show o
  assert.equal(restarted.element('personal-project-site-notes-display').textContent,'Not specified.');
 });
 
+test('a saved project can be previewed and explicitly started as a native Goal in the current conversation',async()=>{
+ const project={id:'11111111-1111-4111-8111-111111111111',worldId:'world-a',ownerId:'alice',goal:'Build a sheltered plaza.',
+  criteria:['A player can enter.','A light is installed.'],siteNotes:'<b>Keep the ridge clear</b>\nDo not reserve land.',status:'active',revision:4,
+  operations:[{id:'operation-1',objectIds:['shape-1']},{id:'operation-2',objectIds:['lamp-1']}],
+  progress:{phase:'waiting',reason:'required_object_missing',criteria:[
+   {index:0,status:'verified',stepIds:['step-1'],objectIds:['shape-1'],missingObjectIds:[],reason:null},
+   {index:1,status:'waiting',stepIds:['step-2'],objectIds:['lamp-1'],missingObjectIds:['lamp-1'],reason:'required_object_missing'}],
+   steps:[
+    {stepId:'step-1',criterionIndex:0,objectIds:['shape-1'],missingObjectIds:[],status:'verified',reason:null},
+    {stepId:'step-2',criterionIndex:1,objectIds:['lamp-1'],missingObjectIds:['lamp-1'],status:'waiting',reason:'required_object_missing'}]}};
+ const h=rendererHarness(),stored=new Map(),requests=[],bridgeCalls=[];let goal=null;
+ h.context.localStorage={getItem:key=>stored.get(key)??null,setItem:(key,value)=>stored.set(key,value),removeItem:key=>stored.delete(key)};
+ h.context.settings={threadId:'new-conversation'};h.context.connected=true;h.context.busy=false;
+ h.context.agentControlState=null;h.context.agentControlRead=0;h.context.agentControlLoading=false;h.context.agentControlBusy=false;h.context.goalMessageContextId=null;
+ h.context.request=async(path,method='GET',body)=>{requests.push({path,method,body});return {projects:[structuredClone(project)]};};
+ h.context.bridge={
+  readAgentControls:async threadId=>{bridgeCalls.push({method:'read',threadId});return {connected:true,threadId,goalSupported:true,goal:null,threadStatus:'idle',turnId:null,pendingApprovals:0,models:[]};},
+  createAgentGoal:async(threadId,value)=>{bridgeCalls.push({method:'goal',threadId,value});goal={threadId,objective:value.objective.trim()+'\n\nCompletion criteria: '+value.completionCriteria.trim(),status:'active'};return goal;}
+ };
+ h.load('function populateAgentEfforts(', 'async function refreshAgentControls(');
+ h.load('async function refreshAgentControls(', 'async function runGoalAction(');
+ h.load('const personalProjectIdPattern=', 'const positionKeyCoordinate');
+ await h.run("syncPersonalProjectContext({worldId:'world-a',me:{id:'alice'}})");
+ h.element('personal-project-select').value=project.id;h.element('personal-project-select').listeners.change();
+ h.element('goal-objective-input').value='Keep this manual draft.';
+ h.element('goal-criteria-input').value='Do not replace this criterion.';
+ await h.element('personal-project-goal-prepare').listeners.click();
+ assert.equal(h.element('personal-project-goal-preview').hidden,false);
+ assert.match(h.element('personal-project-goal-target').textContent,/new-conversation/);
+ assert.match(h.element('personal-project-goal-objective-preview').textContent,/Build a sheltered plaza/);
+ assert.match(h.element('personal-project-goal-objective-preview').textContent,/<b>Keep the ridge clear<\/b>/);
+ assert.match(h.element('personal-project-goal-criteria-preview').textContent,/A player can enter\.\n2\. A light is installed\./);
+ assert.deepEqual(h.element('personal-project-goal-steps-preview').children.map(item=>item.textContent),[
+  'Criterion 1: confirmed; 1 shared object','Criterion 2: waiting; 1 shared object; required object missing'
+ ]);
+ assert.match(h.element('personal-project-goal-waiting-preview').textContent,/required object from a confirmed group is missing/i);
+ assert.equal(h.element('personal-project-goal-start').disabled,true);
+ assert.equal(bridgeCalls.some(call=>call.method==='goal'),false,'preparation is read-only');
+ assert.equal(h.element('goal-objective-input').value,'Keep this manual draft.');
+ assert.equal(h.element('goal-criteria-input').value,'Do not replace this criterion.');
+ await h.element('personal-project-goal-cancel').listeners.click();
+ assert.equal(h.element('personal-project-goal-preview').hidden,true);
+ assert.equal(h.element('personal-project-status').textContent,'active');
+ assert.equal(h.element('goal-objective-input').value,'Keep this manual draft.');
+ assert.equal(h.element('goal-criteria-input').value,'Do not replace this criterion.');
+ await h.element('personal-project-goal-prepare').listeners.click();
+ h.element('personal-project-goal-confirm-start').checked=true;h.element('personal-project-goal-confirm-start').listeners.change();
+ assert.equal(h.element('personal-project-goal-start').disabled,false);
+ const projectReadsBeforeStart=requests.filter(call=>call.path==='/projects').length;
+ await h.element('personal-project-goal-start').listeners.click();
+ assert.equal(requests.filter(call=>call.path==='/projects').length,projectReadsBeforeStart+1,'Start re-reads the project immediately before creating a Goal');
+ const calls=bridgeCalls.filter(call=>call.method==='goal');
+ assert.equal(calls.length,1);
+ assert.equal(calls[0].threadId,'new-conversation');
+ assert.match(calls[0].value.objective,/Project goal:\nBuild a sheltered plaza\./);
+ assert.match(calls[0].value.objective,/Do not reserve land\./);
+ assert.match(calls[0].value.objective,/Current phase: waiting/);
+ assert.match(calls[0].value.objective,/1: verified; 1 confirmed group/);
+ assert.match(calls[0].value.completionCriteria,/1\. A player can enter\.\n2\. A light is installed\./);
+ assert.equal(bridgeCalls.some(call=>!['read','goal'].includes(call.method)),false);
+ assert.equal(requests.every(call=>call.method==='GET'&&call.path==='/projects'),true);
+ assert.equal(h.element('personal-project-goal-preview').hidden,true);
+ assert.equal(goal.threadId,'new-conversation');
+ assert.equal(h.element('personal-project-status').textContent,'active');
+ assert.equal(h.element('goal-objective-input').value,'Keep this manual draft.');
+ assert.equal(h.element('goal-criteria-input').value,'Do not replace this criterion.');
+});
+
+test('a changed live project snapshot blocks Start even when project revision is unchanged',async()=>{
+ const initial={id:'11111111-1111-4111-8111-111111111111',worldId:'world-a',ownerId:'alice',goal:'Build a plaza.',
+  criteria:['The entry stays open.'],siteNotes:'',status:'active',revision:7,operations:[{id:'operation-1',objectIds:['shape-1']}],
+  progress:{phase:'completed',reason:null,criteria:[{index:0,status:'verified',stepIds:['step-1'],objectIds:['shape-1'],missingObjectIds:[],reason:null}],
+   steps:[{stepId:'step-1',criterionIndex:0,objectIds:['shape-1'],missingObjectIds:[],status:'verified',reason:null}]}};
+ const h=rendererHarness(),stored=new Map(),requests=[],bridgeCalls=[];let current=structuredClone(initial);
+ h.context.localStorage={getItem:key=>stored.get(key)??null,setItem:(key,value)=>stored.set(key,value),removeItem:key=>stored.delete(key)};
+ h.context.settings={threadId:'new-conversation'};h.context.connected=true;h.context.busy=false;
+ h.context.agentControlState=null;h.context.agentControlRead=0;h.context.agentControlLoading=false;h.context.agentControlBusy=false;h.context.goalMessageContextId=null;
+ h.context.request=async(path,method='GET')=>{requests.push({path,method});return {projects:[structuredClone(current)]};};
+ h.context.bridge={
+  readAgentControls:async threadId=>{bridgeCalls.push({method:'read',threadId});return {connected:true,threadId,goalSupported:true,goal:null,threadStatus:'idle',turnId:null,pendingApprovals:0,models:[]};},
+  createAgentGoal:async(threadId,value)=>{bridgeCalls.push({method:'goal',threadId,value});return {threadId,objective:value.objective,status:'active'};}
+ };
+ h.load('function populateAgentEfforts(', 'async function refreshAgentControls(');
+ h.load('async function refreshAgentControls(', 'async function runGoalAction(');
+ h.load('const personalProjectIdPattern=', 'const positionKeyCoordinate');
+ await h.run("syncPersonalProjectContext({worldId:'world-a',me:{id:'alice'}})");
+ h.element('personal-project-select').value=initial.id;h.element('personal-project-select').listeners.change();
+ await h.element('personal-project-goal-prepare').listeners.click();
+ const displayedSnapshot=JSON.parse(await h.run('personalProjectGoalPreview.snapshot'));
+ const displayedText={
+  target:h.element('personal-project-goal-target').textContent,
+  objective:h.element('personal-project-goal-objective-preview').textContent,
+  completionCriteria:h.element('personal-project-goal-criteria-preview').textContent,
+  stepText:h.element('personal-project-goal-steps-preview').children.map(item=>item.textContent),
+  waitingText:h.element('personal-project-goal-waiting-preview').textContent
+ };
+ assert.equal(JSON.stringify(displayedSnapshot.visible),JSON.stringify(displayedText));
+ assert.match(displayedText.stepText[0],/confirmed/);
+ current={...initial,progress:{phase:'waiting',reason:'required_object_missing',
+  criteria:[{index:0,status:'waiting',stepIds:['step-1'],objectIds:['shape-1'],missingObjectIds:['shape-1'],reason:'required_object_missing'}],
+  steps:[{stepId:'step-1',criterionIndex:0,objectIds:['shape-1'],missingObjectIds:['shape-1'],status:'waiting',reason:'required_object_missing'}]}};
+ assert.equal(current.revision,initial.revision);
+ h.context.latestProject=structuredClone(current);
+ const rechecked=await h.run("personalProjectGoalPreviewFor(latestProject,{ownerId:'alice',worldId:'world-a',generation:worldConnectionGeneration,threadId:'new-conversation'})");
+ assert.notEqual(rechecked.snapshot,displayedSnapshot.snapshot,'a live object deletion changes the exact preview snapshot even when revision is unchanged');
+ assert.match(rechecked.stepText[0],/waiting/);
+ h.element('personal-project-goal-confirm-start').checked=true;h.element('personal-project-goal-confirm-start').listeners.change();
+ assert.equal(h.element('personal-project-goal-start').disabled,true);
+ await h.element('personal-project-goal-start').listeners.click();
+ assert.equal(bridgeCalls.some(call=>call.method==='goal'),false);
+ assert.equal(h.element('personal-project-status').textContent,'active');
+ assert.match(h.element('personal-project-waiting').textContent,/required object from a linked group is missing/i);
+ assert.notEqual(h.element('personal-project-waiting').textContent,displayedText.waitingText);
+ assert.match(h.element('personal-project-goal-message').textContent,/changed|latest snapshot/i);
+ assert.equal(requests.every(call=>call.method==='GET'),true);
+});
+
+test('cancelled project, switched world or conversation, and an existing Goal cannot be replaced by project preparation',async()=>{
+ const project={id:'11111111-1111-4111-8111-111111111111',worldId:'world-a',ownerId:'alice',goal:'Build a plaza.',
+  criteria:['The entry stays open.'],siteNotes:'',status:'active',revision:1,operations:[],
+  progress:{phase:'designing',reason:null,criteria:[{index:0,status:'pending',stepIds:[],objectIds:[],missingObjectIds:[],reason:null}],steps:[]}};
+ const make=()=>{
+  const h=rendererHarness(),stored=new Map(),requests=[],bridgeCalls=[];let current=structuredClone(project),goal=null;
+  h.context.localStorage={getItem:key=>stored.get(key)??null,setItem:(key,value)=>stored.set(key,value),removeItem:key=>stored.delete(key)};
+  h.context.settings={threadId:'new-conversation'};h.context.connected=true;h.context.busy=false;
+  h.context.agentControlState=null;h.context.agentControlRead=0;h.context.agentControlLoading=false;h.context.agentControlBusy=false;h.context.goalMessageContextId=null;
+  h.context.request=async(path,method='GET')=>{requests.push({path,method});return {projects:current.ownerId==='alice'&&current.worldId==='world-a'?[structuredClone(current)]:[]};};
+  h.context.bridge={
+   readAgentControls:async threadId=>{bridgeCalls.push({method:'read',threadId});return {connected:true,threadId,goalSupported:true,goal,threadStatus:'idle',turnId:null,pendingApprovals:0,models:[]};},
+   createAgentGoal:async(threadId,value)=>{bridgeCalls.push({method:'goal',threadId,value});return null;}
+  };
+  h.load('function populateAgentEfforts(', 'async function refreshAgentControls(');
+  h.load('async function refreshAgentControls(', 'async function runGoalAction(');
+  h.load('const personalProjectIdPattern=', 'const positionKeyCoordinate');
+  return {h,requests,bridgeCalls,setProject:value=>current=value,setGoal:value=>goal=value};
+ };
+ const cancelled=make();await cancelled.h.run("syncPersonalProjectContext({worldId:'world-a',me:{id:'alice'}})");
+ cancelled.h.element('personal-project-select').value=project.id;cancelled.h.element('personal-project-select').listeners.change();
+ await cancelled.h.element('personal-project-goal-prepare').listeners.click();
+ cancelled.setProject({...project,status:'cancelled',revision:2,progress:{phase:'cancelled',reason:null,criteria:project.progress.criteria,steps:[]}});
+ cancelled.h.element('personal-project-goal-confirm-start').checked=true;
+ await cancelled.h.element('personal-project-goal-start').listeners.click();
+ assert.equal(cancelled.bridgeCalls.some(call=>call.method==='goal'),false);
+ assert.equal(cancelled.h.element('personal-project-status').textContent,'cancelled');
+
+ const existing=make();await existing.h.run("syncPersonalProjectContext({worldId:'world-a',me:{id:'alice'}})");
+ existing.h.element('personal-project-select').value=project.id;existing.h.element('personal-project-select').listeners.change();
+ existing.setGoal({threadId:'new-conversation',objective:'Previous Goal stays.',status:'active'});
+ await existing.h.element('personal-project-goal-prepare').listeners.click();
+ existing.h.element('personal-project-goal-confirm-start').checked=true;existing.h.element('personal-project-goal-confirm-start').listeners.change();
+ assert.equal(existing.h.element('personal-project-goal-start').disabled,true);
+ await existing.h.element('personal-project-goal-start').listeners.click();
+ assert.equal(existing.bridgeCalls.some(call=>call.method==='goal'),false);
+ assert.equal(existing.h.context.agentControlState.goal.objective,'Previous Goal stays.');
+
+ const switched=make();await switched.h.run("syncPersonalProjectContext({worldId:'world-a',me:{id:'alice'}})");
+ switched.h.element('personal-project-select').value=project.id;switched.h.element('personal-project-select').listeners.change();
+ await switched.h.element('personal-project-goal-prepare').listeners.click();
+ switched.h.context.settings.threadId='replacement-thread';switched.h.run('renderPersonalProjects()');
+ switched.h.element('personal-project-goal-confirm-start').checked=true;
+ await switched.h.element('personal-project-goal-start').listeners.click();
+ assert.equal(switched.bridgeCalls.some(call=>call.method==='goal'),false);
+ assert.equal(switched.h.element('personal-project-goal-preview').hidden,true);
+ assert.match(switched.h.element('personal-project-goal-message').textContent,/changed/i);
+
+ const changedWorld=make();await changedWorld.h.run("syncPersonalProjectContext({worldId:'world-a',me:{id:'alice'}})");
+ changedWorld.h.element('personal-project-select').value=project.id;changedWorld.h.element('personal-project-select').listeners.change();
+ await changedWorld.h.element('personal-project-goal-prepare').listeners.click();
+ await changedWorld.h.run("syncPersonalProjectContext({worldId:'world-b',me:{id:'bob'}})");
+ assert.equal(changedWorld.bridgeCalls.some(call=>call.method==='goal'),false);
+ assert.doesNotMatch(changedWorld.h.text(),/Build a plaza|The entry stays open/);
+});
+
 test('project creation rejects too many criteria and site notes before sending',async()=>{
  const h=rendererHarness(),calls=[];
  h.context.localStorage={getItem:()=>null,setItem(){},removeItem(){}};
