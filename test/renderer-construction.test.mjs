@@ -28,6 +28,117 @@ test('every construction palette kind is unique for the packaged client controls
  for(const kind of ['wall','floor','column'])assert.ok(kinds.includes(kind));
 });
 
+test('personal projects create, restore selection from a server list, and show only confirmed progress',async()=>{
+ const h=rendererHarness(),stored=new Map(),calls=[];
+ const project={id:'11111111-1111-4111-8111-111111111111',worldId:'world-a',ownerId:'alice',goal:'Build a sheltered plaza.',criteria:['A player can enter.','A light is installed.'],status:'active',revision:2,
+  operations:[{id:'op-1',fingerprint:'opaque',revision:2,objectIds:['shape-1','lamp-1']}]};
+ const storage={getItem:key=>stored.get(key)??null,setItem:(key,value)=>stored.set(key,value),removeItem:key=>stored.delete(key)};
+ h.context.localStorage=storage;
+ h.context.request=async(path,method='GET',body)=>{
+  calls.push({path,method,body});
+  if(method==='POST')return {...project,revision:0,operations:[]};
+  return {projects:[]};
+ };
+ h.load('const personalProjectIdPattern=', 'const positionKeyCoordinate');
+ await h.run("syncPersonalProjectContext({worldId:'world-a',me:{id:'alice'}})");
+ h.element('personal-project-goal').value=project.goal;
+ h.element('personal-project-criteria').value=project.criteria.join('\n');
+ await h.element('personal-project-form').listeners.submit({preventDefault(){}});
+ assert.deepEqual(calls.map(({path,method})=>[path,method]),[['/projects','GET'],['/projects','POST']]);
+ assert.deepEqual(JSON.parse(JSON.stringify(calls[1].body)),{goal:project.goal,criteria:project.criteria});
+ assert.equal(h.element('personal-project-select').value,project.id);
+ const pointer=JSON.parse(stored.values().next().value);
+ assert.deepEqual(Object.keys(pointer).sort(),['ownerId','projectId','worldId']);
+ assert.doesNotMatch(JSON.stringify(pointer),/sheltered|criteria/i);
+
+ const restarted=rendererHarness();restarted.context.localStorage=storage;
+ restarted.context.request=async()=>({projects:[project]});
+ restarted.load('const personalProjectIdPattern=', 'const positionKeyCoordinate');
+ await restarted.run("syncPersonalProjectContext({worldId:'world-a',me:{id:'alice'}})");
+ assert.equal(restarted.element('personal-project-select').value,project.id);
+ assert.equal(restarted.element('personal-project-detail').hidden,false);
+ assert.equal(restarted.element('personal-project-status').textContent,'active');
+ assert.equal(restarted.element('personal-project-goal-display').textContent,project.goal);
+ assert.deepEqual(restarted.element('personal-project-criteria-display').children.map(item=>item.textContent),project.criteria);
+ assert.match(restarted.element('personal-project-progress').textContent,/1 confirmed Apply operation; 2 shared objects created/);
+ assert.match(restarted.element('personal-project-waiting').textContent,/server has not reported a waiting reason/i);
+ assert.match(restarted.element('personal-project-progress').textContent,/completion is not reported/i);
+});
+
+test('project creation rejects more than 32 criteria before sending',async()=>{
+ const h=rendererHarness(),calls=[];
+ h.context.localStorage={getItem:()=>null,setItem(){},removeItem(){}};
+ h.context.request=async(path,method='GET')=>{calls.push([path,method]);return {projects:[]};};
+ h.load('const personalProjectIdPattern=', 'const positionKeyCoordinate');
+ await h.run("syncPersonalProjectContext({worldId:'world-a',me:{id:'alice'}})");
+ h.element('personal-project-goal').value='A safe goal';
+ h.element('personal-project-criteria').value=Array.from({length:33},(_,index)=>'criterion '+index).join('\n');
+ await h.element('personal-project-form').listeners.submit({preventDefault(){}});
+ assert.deepEqual(calls,[['/projects','GET']]);
+ assert.match(h.element('personal-project-message').textContent,/1–32 criteria/);
+});
+
+test('project cancellation uses only the cancel endpoint and does not remove a world build',async()=>{
+ const h=rendererHarness(),project={id:'11111111-1111-4111-8111-111111111111',worldId:'world-a',ownerId:'alice',goal:'Keep a plaza.',criteria:['A player can enter.'],status:'active',revision:0,operations:[]};
+ h.context.localStorage={getItem:()=>null,setItem(){},removeItem(){}};
+ h.context.worldState={objects:[{id:'shape-1',type:'block'}]};
+ h.context.requests=[];
+ h.context.request=async(path,method='GET',body)=>{
+  h.context.requests.push({path,method,body});
+  return method==='GET'?{projects:[project]}:{...project,status:'cancelled',revision:1};
+ };
+ h.load('const personalProjectIdPattern=', 'const positionKeyCoordinate');
+ await h.run("syncPersonalProjectContext({worldId:'world-a',me:{id:'alice'}})");
+ h.element('personal-project-select').value=project.id;
+ h.element('personal-project-select').listeners.change();
+ await h.element('personal-project-cancel').listeners.click();
+ assert.deepEqual(h.context.requests.map(({path,method})=>[path,method]),[
+  ['/projects','GET'],['/projects/'+project.id+'/cancel','POST'],
+ ]);
+ assert.deepEqual(JSON.parse(JSON.stringify(h.context.requests[1].body)),{});
+ assert.deepEqual(JSON.parse(JSON.stringify(h.context.worldState.objects)),[{id:'shape-1',type:'block'}]);
+ assert.equal(h.element('personal-project-status').textContent,'cancelled');
+ assert.match(h.element('personal-project-message').textContent,/shared builds were kept/i);
+ assert.equal(h.element('personal-project-cancel').disabled,true);
+});
+
+test('a late personal project list cannot cross an owner or world switch',async()=>{
+ const h=rendererHarness(),stored=new Map(),key='tus.personal-project-selection';
+ let resolveOld;
+ const oldProject={id:'11111111-1111-4111-8111-111111111111',worldId:'world-a',ownerId:'alice',goal:'Alice private goal.',criteria:['Only Alice.'],status:'active',revision:0,operations:[]};
+ const newProject={id:'22222222-2222-4222-8222-222222222222',worldId:'world-b',ownerId:'bob',goal:'Bob private goal.',criteria:['Only Bob.'],status:'active',revision:0,operations:[]};
+ stored.set(key,JSON.stringify({ownerId:'alice',worldId:'world-a',projectId:oldProject.id}));
+ h.context.localStorage={getItem:key=>stored.get(key)??null,setItem:(key,value)=>stored.set(key,value),removeItem:key=>stored.delete(key)};
+ let reads=0;
+ h.context.request=async()=>{
+  if(reads++===0)return new Promise(resolve=>{resolveOld=resolve;});
+  return {projects:[newProject]};
+ };
+ h.load('const personalProjectIdPattern=', 'const positionKeyCoordinate');
+ const oldRead=h.run("syncPersonalProjectContext({worldId:'world-a',me:{id:'alice'}})");
+ await h.run("syncPersonalProjectContext({worldId:'world-b',me:{id:'bob'}})");
+ resolveOld({projects:[oldProject]});await oldRead;
+ assert.doesNotMatch(h.text(),/Alice private goal|Only Alice/);
+ assert.match(h.text(),/Bob private goal/);
+ assert.equal(stored.has(key),false,'the old selection pointer is removed on owner/world change');
+});
+
+test('project errors expose fixed status copy, not server response text',async()=>{
+ const h=rendererHarness();
+ h.context.localStorage={getItem:()=>null,setItem(){},removeItem(){}};
+ h.context.request=async(path,method='GET')=>{
+  if(method==='POST')throw new Error('private server detail sentinel');
+  return {projects:[]};
+ };
+ h.load('const personalProjectIdPattern=', 'const positionKeyCoordinate');
+ await h.run("syncPersonalProjectContext({worldId:'world-a',me:{id:'alice'}})");
+ h.element('personal-project-goal').value='A safe goal';
+ h.element('personal-project-criteria').value='One criterion';
+ await h.element('personal-project-form').listeners.submit({preventDefault(){}});
+ assert.match(h.element('personal-project-message').textContent,/could not be confirmed/i);
+ assert.doesNotMatch(h.text(),/private server detail sentinel/);
+});
+
 test('build preview stays local until Apply and Cancel never sends a command',async()=>{
  class Shape { constructor(){this.points=[];} moveTo(x,y){this.points.push([x,y]);} lineTo(x,y){this.points.push([x,y]);} closePath(){} }
  class ExtrudeGeometry { constructor(shape,options){this.shape=shape;this.options=options;} translate(){return this;} }
