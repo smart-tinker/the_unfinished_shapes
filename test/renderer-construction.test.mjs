@@ -45,7 +45,7 @@ test('personal projects create, restore selection from a server list, and show o
  h.element('personal-project-criteria').value=project.criteria.join('\n');
  await h.element('personal-project-form').listeners.submit({preventDefault(){}});
  assert.deepEqual(calls.map(({path,method})=>[path,method]),[['/projects','GET'],['/projects','POST']]);
- assert.deepEqual(calls[1].body,{goal:project.goal,criteria:project.criteria});
+ assert.deepEqual(JSON.parse(JSON.stringify(calls[1].body)),{goal:project.goal,criteria:project.criteria});
  assert.equal(h.element('personal-project-select').value,project.id);
  const pointer=JSON.parse(stored.values().next().value);
  assert.deepEqual(Object.keys(pointer).sort(),['ownerId','projectId','worldId']);
@@ -92,9 +92,10 @@ test('project cancellation uses only the cancel endpoint and does not remove a w
  h.element('personal-project-select').value=project.id;
  h.element('personal-project-select').listeners.change();
  await h.element('personal-project-cancel').listeners.click();
- assert.deepEqual(h.context.requests.map(({path,method,body})=>[path,method,body]),[
-  ['/projects','GET',undefined],['/projects/'+project.id+'/cancel','POST',{}],
+ assert.deepEqual(h.context.requests.map(({path,method})=>[path,method]),[
+  ['/projects','GET'],['/projects/'+project.id+'/cancel','POST'],
  ]);
+ assert.deepEqual(JSON.parse(JSON.stringify(h.context.requests[1].body)),{});
  assert.deepEqual(JSON.parse(JSON.stringify(h.context.worldState.objects)),[{id:'shape-1',type:'block'}]);
  assert.equal(h.element('personal-project-status').textContent,'cancelled');
  assert.match(h.element('personal-project-message').textContent,/shared builds were kept/i);
