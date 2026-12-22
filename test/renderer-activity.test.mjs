@@ -139,6 +139,19 @@ test('world_preview is shown as a local pending set and never claims a server bu
   assert.equal(h.element('agent-actions').children[0].dataset.status, 'completed');
   assert.equal(h.context.cleared.length, 0);
 });
+test('world_action displays a server preview without claiming it was applied',()=>{
+  const h=activityHarness();
+  const response={preview:{objectType:'block',position:{x:3,y:1,z:4},size:{x:2,y:2,z:2},color:'#3366cc'},
+    apply:{worldId:'00000000-0000-4000-8000-000000000001',catalogVersion:1,capabilityId:'block',action:'build',
+      input:{position:{x:3,y:1,z:4},size:{x:2,y:2,z:2},color:'#3366cc'}}};
+  h.tool({type:'tool-start',name:'world_action',arguments:{}});
+  assert.equal(h.element('agent-intent').textContent,'Preview single build action requested.');
+  h.tool({type:'tool-result',name:'world_action',result:{success:true,contentItems:[{type:'inputText',text:JSON.stringify(response)}]}});
+  assert.deepEqual(h.context.previews,[{value:{previewId:'catalog-action',objects:[response.preview],applyPayload:response.apply},threadId:'thread-1'}]);
+  assert.equal(h.element('agent-actions').children[0].textContent,'Single action previewed locally · waiting for your decision');
+  assert.equal(h.element('agent-actions').children[0].dataset.status,'completed');
+  assert.equal(h.context.cleared.length,0);
+});
 test('world_apply confirms only a server-returned object set and revision', () => {
   const h = activityHarness();
   h.context.agentBuildPreview = {status:{}};
@@ -171,10 +184,11 @@ test('construction intent uses a fixed label and never exposes arguments', () =>
 test('game guide requires in-game approval before the agent applies its preview', async () => {
   const { readFileSync } = await import('node:fs');
   const main = readFileSync(new URL('../src/main.mjs', import.meta.url), 'utf8');
-  assert.match(main, /To construct, call world_preview with the complete set and ask the player to review it/);
+  assert.match(main, /call world_catalog, then world_schema.*world_action for a server-validated preview/);
+  assert.match(main, /To construct an atomic set of 1–32 objects, call world_preview with the complete set and ask the player to review it/);
   assert.match(main, /Never call world_apply until the player explicitly clicks the in-game Apply button/);
   assert.match(main, /call it exactly once with only the returned previewId/);
-  assert.match(main, /Confirm construction only from a successful world_apply server result containing the created objects/);
+  assert.match(main, /Confirm construction only from a successful world_apply result or an explicit successful in-game Apply server result/);
   assert.match(main, /never build directly or create a new conversation automatically/);
 });
 

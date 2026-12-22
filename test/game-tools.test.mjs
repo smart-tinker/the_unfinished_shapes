@@ -37,6 +37,33 @@ test('agent builds only after an explicit in-game approval and server enforces r
  } finally {session.clear();await new Promise(r=>server.close(r));await rm(dir,{recursive:true,force:true});}
 });
 
+test('catalog-bound single construction remains a preview until its exact server payload is applied',async()=>{
+ const dir=await mkdtemp(path.join(os.tmpdir(),'tus-catalog-action-'));
+ const token='builder-secret-12345',server=await createWorldServer({dataPath:path.join(dir,'world.json'),users:{[token]:{id:'alice',role:'builder'}}});
+ await new Promise(r=>server.listen(0,'127.0.0.1',r));
+ const connection={url:'http://127.0.0.1:'+server.address().port,token};
+ const call=(name,args={})=>executeGameTool({name,arguments:args},connection);
+ const read=value=>JSON.parse(value.contentItems[0].text);
+ try {
+  const catalogResult=await call('world_catalog'),catalog=read(catalogResult);assert.equal(catalogResult.success,true);
+  assert.ok(catalog.capabilities.some(capability=>capability.id==='block'&&capability.actions.includes('build')));
+  const binding={worldId:catalog.worldId,catalogVersion:catalog.catalogVersion,capabilityId:'block',action:'build'};
+  const schemaResult=await call('world_schema',binding),schema=read(schemaResult);assert.equal(schemaResult.success,true);
+  assert.deepEqual(schema.inputSchema.required,['position','size','color']);
+  const input={position:{x:3,y:1,z:4},size:{x:2,y:2,z:2},color:'#3366cc'};
+  const previewResult=await call('world_action',{...binding,input}),preview=read(previewResult);assert.equal(previewResult.success,true);
+  assert.deepEqual(preview.apply,{...binding,input});
+  assert.deepEqual(preview.preview,{objectType:'block',...input});
+  const before=await (await fetch(connection.url+'/state',{headers:{Authorization:'Bearer '+token}})).json();
+  assert.equal(before.objects.length,0,'catalog, schema and preview do not persist a build');
+  const applied=await fetch(connection.url+'/action',{method:'POST',headers:{Authorization:'Bearer '+token,'Content-Type':'application/json'},body:JSON.stringify(preview.apply),redirect:'error'});
+  assert.equal(applied.status,200);const result=await applied.json();
+  assert.equal(result.object.type,'block');assert.equal(result.revision,1);
+  const after=await (await fetch(connection.url+'/state',{headers:{Authorization:'Bearer '+token}})).json();
+  assert.equal(after.objects.length,1);assert.equal(after.objects[0].ownerId,'alice');
+ } finally {await new Promise(r=>server.close(r));await rm(dir,{recursive:true,force:true});}
+});
+
 test('agent update requires expected values before any network request',async(t)=>{
  const fetch=t.mock.method(globalThis,'fetch',async()=>{throw new Error('Network must not be reached.');});
  for(const expected of [undefined,null,[],{},'old']) {

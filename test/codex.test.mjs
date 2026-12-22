@@ -52,6 +52,8 @@ test('connect initializes, starts workspace without invoking a model, and whitel
   const params=f.requests.find(x=>x.method==='thread/start').params;
   assert.equal(params.sandbox,'workspace-write'); assert.equal(params.approvalPolicy,'on-request');
   assert.match(params.developerInstructions,/call world_state before acting/);
+  assert.match(params.developerInstructions,/world_catalog.*world_schema.*world_action/);
+  assert.match(params.developerInstructions,/atomic set of 1–32 objects.*world_preview/);
   f.bridge.stop(); assert.equal(f.child.killed,true);
 });
 
@@ -121,7 +123,9 @@ test('saved ID is stable and wrong workspace/active threads fail without fallbac
   }
   const f=fixture(); assert.equal((await f.start({threadId:'saved'})).threadId,'saved');
   assert.equal(f.requests.some(x=>x.method==='thread/list'),false);
-  assert.match(f.requests.find(x=>x.method==='thread/resume').params.developerInstructions,/call world_state before acting/);
+  const resumed=f.requests.find(x=>x.method==='thread/resume');
+  assert.match(resumed.params.developerInstructions,/call world_state before acting/);
+  assert.equal(resumed.params.dynamicTools,undefined,'saved conversations are not silently given a new tool contract');
   f.bridge.stop();
 });
 
@@ -285,7 +289,7 @@ test('fresh game thread registers dynamic tools without selecting arbitrary hist
   assert.equal(f.requests.some(m=>m.method==='thread/list'),false);
   const init=f.requests.find(m=>m.method==='initialize'); assert.equal(init.params.capabilities.experimentalApi,true);
   const start=f.requests.find(m=>m.method==='thread/start');
-  assert.deepEqual(start.params.dynamicTools.map(t=>t.name),['world_state','world_preview','world_apply','world_command']);
+  assert.deepEqual(start.params.dynamicTools.map(t=>t.name),['world_state','world_catalog','world_schema','world_action','world_preview','world_apply','world_command']);
   assert.ok(start.params.dynamicTools.every(t=>t.type==='function' && t.inputSchema.type==='object'));
   f.bridge.stop();
 });
@@ -324,6 +328,9 @@ test('tool boundary observes fixed categories without affecting authorization', 
     {name:'world_preview',outcome:'namespace'},{name:'world_preview',outcome:'thread'},{name:'world_preview',outcome:'turn'}]);
   assert.equal(events.filter(e=>e.type==='tool' && e.id===93).length,1);
   for(let id=94;id<=97;id++) assert.equal(f.requests.find(m=>m.id===id)?.result?.success,false);
+  f.reply({id:98,method:'item/tool/call',params:{...params,tool:'world_action'}});
+  assert.deepEqual(seen.at(-1),{name:'world_action',outcome:'accepted'});
+  assert.equal(events.filter(e=>e.type==='tool'&&e.id===98).length,1);
   f.bridge.stop();
 });
 
@@ -370,8 +377,23 @@ test('world construction is proposed as an explicit object set and apply takes o
  const apply=WORLD_TOOLS.find(t=>t.name==='world_apply').inputSchema;assert.deepEqual(apply.required,['previewId']);assert.deepEqual(Object.keys(apply.properties),['previewId']);
  const command=WORLD_TOOLS.find(t=>t.name==='world_command').inputSchema.properties.command;
  assert.equal(command.properties.type.enum.includes('build'),false);
+ assert.ok(WORLD_TOOLS.some(tool=>tool.name==='world_catalog'));
+ assert.ok(WORLD_TOOLS.some(tool=>tool.name==='world_schema'));
+ assert.ok(WORLD_TOOLS.some(tool=>tool.name==='world_action'));
 });
 
+test('single action tools expose only catalog-bound schema and preview inputs',()=>{
+  const catalog=WORLD_TOOLS.find(tool=>tool.name==='world_catalog');
+  assert.deepEqual(catalog.inputSchema,{type:'object',properties:{},additionalProperties:false});
+  const schema=WORLD_TOOLS.find(tool=>tool.name==='world_schema').inputSchema;
+  assert.deepEqual(schema.required,['worldId','catalogVersion','capabilityId','action']);
+  assert.equal(schema.additionalProperties,false);
+  const action=WORLD_TOOLS.find(tool=>tool.name==='world_action').inputSchema;
+  assert.deepEqual(action.required,['worldId','catalogVersion','capabilityId','action','input']);
+  assert.equal(action.additionalProperties,false);
+  assert.equal(action.properties.input.additionalProperties,true,'the current world schema validates dynamic input on the server');
+  assert.match(action.description,/never applies or persists/i);
+});
 test('an accepted turn is returned if the conversation changes before its start response',async()=>{
   let f;
   f=fixture(request=>{
@@ -405,6 +427,7 @@ test('agent construction exposes preview and gated apply, never direct build',()
  assert.ok(apply,'agent must have a separate post-approval world_apply tool');
  assert.deepEqual(apply.required,['previewId']);assert.deepEqual(Object.keys(apply.properties),['previewId']);assert.equal(apply.additionalProperties,false);
  assert.equal(WORLD_TOOLS.some(tool=>tool.name==='world_build'),false);
+ assert.ok(WORLD_TOOLS.some(tool=>tool.name==='world_catalog')&&WORLD_TOOLS.some(tool=>tool.name==='world_schema')&&WORLD_TOOLS.some(tool=>tool.name==='world_action'));
  assert.equal(WORLD_TOOLS.find(tool=>tool.name==='world_command').inputSchema.properties.command.properties.type.enum.includes('build'),false);
 });
 
