@@ -388,11 +388,12 @@ test('single action tools expose only catalog-bound schema and preview inputs',(
   const schema=WORLD_TOOLS.find(tool=>tool.name==='world_schema').inputSchema;
   assert.deepEqual(schema.required,['worldId','catalogVersion','capabilityId','action']);
   assert.equal(schema.additionalProperties,false);
-  const action=WORLD_TOOLS.find(tool=>tool.name==='world_action').inputSchema;
+  const actionTool=WORLD_TOOLS.find(tool=>tool.name==='world_action');
+  const action=actionTool.inputSchema;
   assert.deepEqual(action.required,['worldId','catalogVersion','capabilityId','action','input']);
   assert.equal(action.additionalProperties,false);
   assert.equal(action.properties.input.additionalProperties,true,'the current world schema validates dynamic input on the server');
-  assert.match(action.description,/never applies or persists/i);
+  assert.match(actionTool.description,/never applies or persists/i);
 });
 test('an accepted turn is returned if the conversation changes before its start response',async()=>{
   let f;

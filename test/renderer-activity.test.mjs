@@ -147,7 +147,7 @@ test('world_action displays a server preview without claiming it was applied',()
   h.tool({type:'tool-start',name:'world_action',arguments:{}});
   assert.equal(h.element('agent-intent').textContent,'Preview single build action requested.');
   h.tool({type:'tool-result',name:'world_action',result:{success:true,contentItems:[{type:'inputText',text:JSON.stringify(response)}]}});
-  assert.deepEqual(h.context.previews,[{value:{previewId:'catalog-action',objects:[response.preview],applyPayload:response.apply},threadId:'thread-1'}]);
+  assert.deepEqual(JSON.parse(JSON.stringify(h.context.previews)),[{value:{previewId:'catalog-action',objects:[response.preview],applyPayload:response.apply},threadId:'thread-1'}]);
   assert.equal(h.element('agent-actions').children[0].textContent,'Single action previewed locally · waiting for your decision');
   assert.equal(h.element('agent-actions').children[0].dataset.status,'completed');
   assert.equal(h.context.cleared.length,0);

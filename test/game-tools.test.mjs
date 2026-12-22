@@ -93,6 +93,19 @@ test('agent edit tools preserve server validation and optimistic conflicts',asyn
   } finally {session.clear();await new Promise(r=>server.close(r));await rm(dir,{recursive:true,force:true});}
  });
 
+test('legacy group preview accepts 32 objects and rejects 33 without losing the valid pending group',async t=>{
+ const fetchMock=t.mock.method(globalThis,'fetch',async()=>{throw new Error('Network must not be reached.');});
+ const session=gameTools.createGameToolSession({url:'http://127.0.0.1:1',token:'unused'});
+ const design={objectType:'block',position:{x:0,y:0,z:0},size:{x:2,y:2,z:2},color:'#3366cc'};
+ const group=Array.from({length:32},()=>({...design}));
+ const accepted=await session.execute({name:'world_preview',threadId:'thread-1',arguments:{objects:group}});
+ assert.equal(accepted.success,true);const previewId=JSON.parse(accepted.contentItems[0].text).previewId;
+ assert.equal(JSON.parse(accepted.contentItems[0].text).objects.length,32);
+ const oversized=await session.execute({name:'world_preview',threadId:'thread-1',arguments:{objects:[...group,design]}});
+ assert.equal(oversized.success,false);assert.match(oversized.contentItems[0].text,/1–32 explicit object designs/);
+ assert.equal(fetchMock.mock.callCount(),0);assert.doesNotThrow(()=>session.decide(previewId,'apply','thread-1'));session.clear();
+});
+
 test('world_preview rejects malformed designs without contacting the server',async t=>{
  const fetchMock=t.mock.method(globalThis,'fetch',async()=>{throw new Error('Network must not be reached.');});
  const session=gameTools.createGameToolSession({url:'http://127.0.0.1:1',token:'unused'});
