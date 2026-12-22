@@ -4,11 +4,12 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { randomUUID } from 'node:crypto';
 import { performance } from 'node:perf_hooks';
-import { applyCommand, emptyWorld, validateWorld, mechanics, WorldError } from './world.mjs';
+import { applyCommand, applyWorldAction, emptyWorld, migrateWorld, validateCatalog, worldCatalog, worldSchema, previewWorldAction, mechanics, WorldError } from './world.mjs';
 
-export async function createWorldServer({dataPath, users, host = '127.0.0.1', port = 4174, onPersistenceSample} = {}) {
+export async function createWorldServer({dataPath, users, host = '127.0.0.1', port = 4174, onPersistenceSample, catalogReader = state => state.catalog} = {}) {
   if (!dataPath || typeof dataPath !== 'string') throw new Error('dataPath is required.');
   if (onPersistenceSample !== undefined && typeof onPersistenceSample !== 'function') throw new Error('onPersistenceSample must be a function.');
+  if (typeof catalogReader !== 'function') throw new Error('catalogReader must be a function.');
   if (!users || typeof users !== 'object' || Array.isArray(users) || !Object.keys(users).length) throw new Error('Configure at least one user token.');
   const identities = new Set();
   for (const [token,user] of Object.entries(users)) {
@@ -16,9 +17,12 @@ export async function createWorldServer({dataPath, users, host = '127.0.0.1', po
     identities.add(user.id);
   }
   users = structuredClone(users);
-  let state;
-  try { state = validateWorld(JSON.parse(await readFile(dataPath,'utf8'))); }
-  catch (error) { if (error.code === 'ENOENT') state = emptyWorld(); else throw error; }
+  let state, persistStartup = false;
+  try {
+    const saved = JSON.parse(await readFile(dataPath,'utf8'));
+    state = migrateWorld(saved);
+    persistStartup = saved.version === 1;
+  } catch (error) { if (error.code === 'ENOENT') { state = emptyWorld(); persistStartup = true; } else throw error; }
   let queue = Promise.resolve();
   const limits = new Map();
   const presence = new Map();
@@ -27,7 +31,7 @@ export async function createWorldServer({dataPath, users, host = '127.0.0.1', po
   async function save(next, commandType) {
     await mkdir(path.dirname(dataPath),{recursive:true});
     const temporary = `${dataPath}.${randomUUID()}.tmp`;
-    const measure = typeof onPersistenceSample === 'function';
+    const measure = typeof onPersistenceSample === 'function' && commandType !== undefined;
     const started = measure ? performance.now() : 0;
     try {
       const encoded = JSON.stringify(next);
@@ -41,6 +45,16 @@ export async function createWorldServer({dataPath, users, host = '127.0.0.1', po
         try { onPersistenceSample(sample); } catch {}
       }
     } catch(error) { await unlink(temporary).catch(()=>{}); throw error; }
+  }
+  if (persistStartup) await save(state);
+  async function currentCatalog(snapshot) {
+    try { return validateCatalog(await catalogReader(structuredClone(snapshot))); }
+    catch { throw new WorldError('catalog_unavailable','World catalog is unavailable.',503); }
+  }
+  function enqueue(operation) {
+    const pending = queue.then(operation);
+    queue = pending.catch(()=>{});
+    return pending;
   }
   function json(res,status,value) { res.writeHead(status,{'Content-Type':'application/json','Cache-Control':'no-store'}); res.end(JSON.stringify(value)); }
   const server = http.createServer(async (req,res) => {
@@ -63,7 +77,12 @@ export async function createWorldServer({dataPath, users, host = '127.0.0.1', po
         json(res,200,{...state,onlinePlayerIds:[...presence.keys()],mechanics,me:{id:actor.id,role:actor.role}});
         return;
       }
-      if (req.url !== '/command' || req.method !== 'POST') throw new WorldError('not_found','Unknown endpoint.',404);
+      if (req.url === '/catalog' && req.method === 'GET') {
+        const catalog = await enqueue(async()=>{const snapshot=state;return worldCatalog(snapshot,await currentCatalog(snapshot));});
+        json(res,200,catalog);return;
+      }
+      const routes = {'/command':'POST','/schema':'POST','/preview':'POST','/action':'POST'};
+      if (routes[req.url] !== req.method) throw new WorldError('not_found','Unknown endpoint.',404);
       if (!req.headers['content-type']?.startsWith('application/json')) throw new WorldError('invalid_content_type','Use application/json.',415);
       let bytes=0, chunks=[];
       for await (const chunk of req) {
@@ -71,26 +90,45 @@ export async function createWorldServer({dataPath, users, host = '127.0.0.1', po
         if(bytes>16384) throw new WorldError('body_too_large','Maximum command body is 16 KiB.',413);
         chunks.push(chunk);
       }
-      let command;
-      try { command=JSON.parse(Buffer.concat(chunks).toString('utf8')); }
+      let input;
+      try { input=JSON.parse(Buffer.concat(chunks).toString('utf8')); }
       catch { throw new WorldError('invalid_json','Malformed JSON.'); }
-      const operation = queue.then(async()=>{
-        const movedAt=Date.now(), previousMove=movementTimes.get(actor.id);
-        const deltaSeconds=command?.type==='move'&&previousMove!==undefined ? Math.min(.25,Math.max(0,(movedAt-previousMove)/1000)) : 0;
+      const result = await enqueue(async()=>{
+        if (req.url === '/command') {
+          const movedAt=Date.now(), previousMove=movementTimes.get(actor.id);
+          const deltaSeconds=input?.type==='move'&&previousMove!==undefined ? Math.min(.25,Math.max(0,(movedAt-previousMove)/1000)) : 0;
+          for (const [id,seenAt] of presence) if (movedAt-seenAt>=10_000) presence.delete(id);
+          presence.set(actor.id,movedAt);
+          const update = applyCommand(state,actor,input,deltaSeconds,{onlinePlayerIds:[...presence.keys()]});
+          await save(update.state,input.type);
+          state=update.state;
+          if(input?.type==='move')movementTimes.set(actor.id,movedAt);
+          presence.set(actor.id,Date.now());
+          return update.result;
+        }
+        const snapshot=state,catalog=await currentCatalog(snapshot);
+        if (req.url === '/schema') return worldSchema(snapshot,input,catalog);
+        if (req.url === '/preview') return previewWorldAction(snapshot,actor,input,catalog);
+        const movedAt=Date.now();
         for (const [id,seenAt] of presence) if (movedAt-seenAt>=10_000) presence.delete(id);
         presence.set(actor.id,movedAt);
-        const update = applyCommand(state,actor,command,deltaSeconds,{onlinePlayerIds:[...presence.keys()]});
-        await save(update.state,command.type);
+        const update=applyWorldAction(snapshot,actor,input,catalog);
+        await save(update.state,'build');
         state=update.state;
-        if(command?.type==='move')movementTimes.set(actor.id,movedAt);
         presence.set(actor.id,Date.now());
         return update.result;
       });
-      queue = operation.catch(()=>{});
-      json(res,200,await operation);
+      json(res,200,result);
     } catch(error) {
       if (!res.destroyed) json(res,error instanceof WorldError ? error.status : 500,{error:error instanceof WorldError ? error.code : 'storage_error',message:error instanceof WorldError ? error.message : 'The command could not be saved. World state was not changed.'});
     }
+  });
+  server.replaceCatalog = capabilities => enqueue(async()=>{
+    const catalog=validateCatalog(capabilities);
+    if (JSON.stringify(catalog) === JSON.stringify(state.catalog)) return worldCatalog(state,catalog);
+    if (state.catalogVersion >= Number.MAX_SAFE_INTEGER) throw new WorldError('catalog_version_exhausted','World catalog version limit reached.',409);
+    const next=structuredClone(state);next.catalog=catalog;next.catalogVersion++;
+    await save(next);state=next;return worldCatalog(next,catalog);
   });
   server.requestTimeout=10000;
   server.headersTimeout=10000;

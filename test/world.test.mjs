@@ -1,8 +1,58 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {emptyWorld,applyCommand,validateWorld,mechanics} from '../src/world.mjs';
+import {emptyWorld,applyCommand,validateWorld,migrateWorld,validateCatalog,worldCatalog,worldSchema,previewWorldAction,applyWorldAction,mechanics} from '../src/world.mjs';
 const builder={id:'alice',role:'builder'};
 const build={type:'build',objectType:'block',position:{x:0,y:1,z:0}};
+
+test('version-two worlds have distinct persisted identity and migrate legacy mechanics without loss',()=>{
+ const first=emptyWorld(),second=emptyWorld();
+ assert.equal(first.version,2);assert.equal(first.catalogVersion,1);assert.notEqual(first.worldId,second.worldId);
+ assert.deepEqual(first.catalog.map(item=>item.id),mechanics);
+ const objects=[
+  ...['block','bridge','port','door','gate','button','lamp'].map(objectType=>({objectType,position:{x:0,y:1,z:0},size:{x:2,y:2,z:2},color:'#123456'})),
+  {objectType:'sign',position:{x:0,y:1,z:0},size:{x:3,y:2,z:.5},color:'#123456',text:'Old sign'},
+  {objectType:'beacon',position:{x:0,y:1,z:0},size:{x:1,y:4,z:1},color:'#123456',name:'Old beacon'},
+  {objectType:'stairs',position:{x:0,y:1,z:0},size:{x:8,y:2,z:4},color:'#123456',direction:'east'},
+  {objectType:'ramp',position:{x:0,y:1,z:0},size:{x:4,y:2,z:8},color:'#123456',direction:'north'},
+ ];
+ const world=applyCommand(first,builder,{type:'build_group',objects}).state;
+ const withPlayer=applyCommand(world,builder,{type:'move',position:{x:3,y:0,z:4}}).state;
+ const legacy={...withPlayer,version:1};delete legacy.worldId;delete legacy.catalogVersion;delete legacy.catalog;
+ const migrated=migrateWorld(legacy);
+ assert.equal(migrated.version,2);assert.equal(migrated.catalogVersion,1);assert.notEqual(migrated.worldId,first.worldId);
+ assert.equal(migrated.revision,withPlayer.revision);assert.deepEqual(migrated.objects,withPlayer.objects);
+ assert.deepEqual(migrated.players,withPlayer.players);assert.deepEqual(migrated.lighting,withPlayer.lighting);
+ assert.equal(migrateWorld(migrated).worldId,migrated.worldId);validateWorld(migrated);
+});
+test('catalog schemas and previews preserve mechanic-specific fields and do not mutate the world',()=>{
+ const world=emptyWorld(),catalog=worldCatalog(world);
+ assert.equal(catalog.worldId,world.worldId);assert.equal(catalog.catalogVersion,1);
+ const binding={worldId:world.worldId,catalogVersion:1,action:'build'};
+ const stairs=worldSchema(world,{...binding,capabilityId:'stairs'});
+ assert.deepEqual(stairs.inputSchema.required,['position','size','color','direction']);
+ const sign=worldSchema(world,{...binding,capabilityId:'sign'});
+ assert.deepEqual(sign.inputSchema.required,['position','size','color','text']);
+ const beacon=worldSchema(world,{...binding,capabilityId:'beacon'});
+ assert.deepEqual(beacon.inputSchema.required,['position','size','color','name']);
+ const action={...binding,capabilityId:'stairs',input:{position:{x:0,y:1,z:0},size:{x:8,y:2,z:4},color:'#123456',direction:'east'}};
+ const preview=previewWorldAction(world,builder,action);
+ assert.deepEqual(preview.preview,{objectType:'stairs',position:action.input.position,size:action.input.size,color:action.input.color,direction:'east'});
+ assert.deepEqual(preview.apply,action);assert.equal(world.revision,0);assert.equal(world.objects.length,0);
+ assert.equal(JSON.stringify(preview).includes('ownerId'),false);assert.equal(JSON.stringify(preview).includes('"id"'),false);
+ const applied=applyWorldAction(world,builder,preview.apply);
+ assert.equal(applied.result.revision,1);assert.equal(applied.result.object.ownerId,'alice');
+ assert.equal(applied.result.object.direction,'east');assert.equal(applied.state.objects.length,1);
+ assert.throws(()=>previewWorldAction(world,builder,{...action,input:{...action.input,ownerId:'bob'}}),{code:'schema_mismatch'});
+ assert.throws(()=>previewWorldAction(world,{id:'viewer',role:'viewer'},action),{code:'forbidden'});
+});
+test('catalog validation rejects malformed and duplicate capabilities',()=>{
+ const catalog=emptyWorld().catalog;
+ assert.deepEqual(validateCatalog(catalog),catalog);
+ assert.throws(()=>validateCatalog([...catalog,{id:'block',actions:['build']}]),{code:'catalog_unavailable'});
+ assert.throws(()=>validateCatalog([{id:'future',actions:['execute']}]),{code:'catalog_unavailable'});
+ assert.throws(()=>validateCatalog([{id:'../unsafe',actions:['build']}]),{code:'catalog_unavailable'});
+});
+
 test('build is immutable and ownership is server-derived',()=>{
  const original=emptyWorld(); const {state,result}=applyCommand(original,builder,{...build,ownerId:'bob'});
  assert.equal(original.objects.length,0); assert.equal(state.objects[0].ownerId,'alice'); assert.equal(result.revision,1); validateWorld(state);

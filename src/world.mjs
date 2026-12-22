@@ -19,6 +19,23 @@ export class WorldError extends Error {
   constructor(code, message, status = 400) { super(message); this.code = code; this.status = status; }
 }
 function fail(code, message, status) { throw new WorldError(code, message, status); }
+const worldIdPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+function defaultCatalog() { return mechanics.map(id => ({id,actions:['build']})); }
+function validCatalog(catalog) {
+  if (!Array.isArray(catalog) || catalog.length > 100) return false;
+  const ids = new Set();
+  return catalog.every(entry => {
+    if (!entry || typeof entry !== 'object' || Array.isArray(entry) || Object.keys(entry).some(key => !['id','actions'].includes(key)) ||
+        typeof entry.id !== 'string' || !/^[a-z][a-z0-9_-]{0,63}$/.test(entry.id) || ids.has(entry.id) ||
+        !Array.isArray(entry.actions) || entry.actions.some(action => action !== 'build') || new Set(entry.actions).size !== entry.actions.length) return false;
+    ids.add(entry.id);
+    return true;
+  });
+}
+export function validateCatalog(catalog) {
+  if (!validCatalog(catalog)) fail('catalog_unavailable','World catalog is unavailable.',503);
+  return structuredClone(catalog);
+}
 export function vector(value, size = false) {
   if (!value || typeof value !== 'object' || !['x','y','z'].every(k => typeof value[k] === 'number' && Number.isFinite(value[k]) && (size ? value[k] >= 0.25 && value[k] <= 50 : Math.abs(value[k]) <= 1000))) fail('invalid_coordinates', size ? 'Size components must be 0.25–50.' : 'Coordinates must be finite and within ±1000.');
   return { x:value.x, y:value.y, z:value.z };
@@ -30,12 +47,16 @@ function validateLighting(value) {
   if (!exactKeys(value,['version','ambientIntensity','sunIntensity']) || !Number.isSafeInteger(value.version) || value.version < 0 ||
       !inRange(value.ambientIntensity,0,4) || !inRange(value.sunIntensity,0,5)) fail('invalid_state','Invalid saved world lighting.',500);
 }
-export function emptyWorld() { return { version: 1, revision: 0, lighting:defaultLighting(), objects: [], players: [] }; }
+export function emptyWorld() { return { version: 2, worldId: randomUUID(), catalogVersion: 1, catalog: defaultCatalog(), revision: 0, lighting:defaultLighting(), objects: [], players: [] }; }
+export function migrateWorld(state) {
+  if (state?.version === 1) return validateWorld({...state,version:2,worldId:randomUUID(),catalogVersion:1,catalog:defaultCatalog()});
+  return validateWorld(state);
+}
 function validLandmarkLabel(value, max, multiline = false) {
   return typeof value === 'string' && value.trim().length > 0 && [...value].length <= max && !/[\u0000-\u0008\u000b-\u001f\u007f]/.test(value) && (multiline || !/[\r\n]/.test(value));
 }
 export function validateWorld(state) {
-  if (!state || state.version !== 1 || !Number.isSafeInteger(state.revision) || state.revision < 0 || !Array.isArray(state.objects) || state.objects.length > 5000 || !Array.isArray(state.players) || state.players.length > 1000) fail('invalid_state', 'Invalid saved world. Refusing to overwrite it.', 500);
+  if (!state || ![1,2].includes(state.version) || (state.version === 2 && (typeof state.worldId !== 'string' || !worldIdPattern.test(state.worldId) || !Number.isSafeInteger(state.catalogVersion) || state.catalogVersion < 1 || !validCatalog(state.catalog))) || !Number.isSafeInteger(state.revision) || state.revision < 0 || !Array.isArray(state.objects) || state.objects.length > 5000 || !Array.isArray(state.players) || state.players.length > 1000) fail('invalid_state', 'Invalid saved world. Refusing to overwrite it.', 500);
   state = structuredClone(state);
   if (!Object.hasOwn(state,'lighting')) state.lighting = defaultLighting();
   else validateLighting(state.lighting);
@@ -91,6 +112,72 @@ export function validateWorld(state) {
     else if (typeof p.velocityY !== 'number' || !Number.isFinite(p.velocityY) || Math.abs(p.velocityY) > 20) fail('invalid_state', 'Invalid saved player movement.', 500);
   }
   return state;
+}
+function actionError(message) { fail('schema_mismatch',message); }
+function requireWorldBinding(state, request, keys) {
+  if (!exactKeys(request,keys)) actionError('Request must match the current world action schema.');
+  if (typeof request.worldId !== 'string') actionError('worldId is required.');
+  if (request.worldId !== state.worldId) fail('wrong_world','Request targets a different world.',409);
+  if (!Number.isSafeInteger(request.catalogVersion) || request.catalogVersion < 1) actionError('catalogVersion must be a positive integer.');
+  if (request.catalogVersion !== state.catalogVersion) fail('stale_version','The world catalog changed. Read it again before applying.',409);
+  if (typeof request.capabilityId !== 'string' || request.action !== 'build') actionError('Capability and build action are required.');
+}
+function vectorSchema(size = false) {
+  const value = {type:'number'};
+  if (size) { value.minimum = .25; value.maximum = 50; }
+  else { value.minimum = -1000; value.maximum = 1000; }
+  return {type:'object',properties:{x:{...value},y:{...value},z:{...value}},required:['x','y','z'],additionalProperties:false};
+}
+function buildInputSchema(capabilityId) {
+  const properties = {
+    position:vectorSchema(),
+    size:{...vectorSchema(true),description:'Object dimensions; each component is 0.25–50.'},
+    color:{type:'string',pattern:'^#[a-fA-F0-9]{6}$',description:'Hex object color.'},
+  };
+  const required = ['position','size','color'];
+  if (SHAPE_TYPES.includes(capabilityId)) { properties.direction={type:'string',enum:SHAPE_DIRECTIONS}; required.push('direction'); }
+  if (capabilityId === 'sign') { properties.text={type:'string',minLength:1,maxLength:240}; required.push('text'); }
+  if (capabilityId === 'beacon') { properties.name={type:'string',minLength:1,maxLength:48}; required.push('name'); }
+  return {type:'object',properties,required,additionalProperties:false};
+}
+export function worldCatalog(state, catalog = state.catalog) {
+  return {worldId:state.worldId,catalogVersion:state.catalogVersion,capabilities:structuredClone(catalog)};
+}
+export function worldSchema(state, request, catalog = state.catalog) {
+  requireWorldBinding(state,request,['worldId','catalogVersion','capabilityId','action']);
+  const capability = catalog.find(entry => entry.id === request.capabilityId);
+  if (!capability || !capability.actions.includes(request.action)) fail('unsupported_capability','This world action is not available.',409);
+  return {worldId:state.worldId,catalogVersion:state.catalogVersion,capabilityId:request.capabilityId,action:request.action,inputSchema:buildInputSchema(request.capabilityId)};
+}
+function boundAction(state, payload, catalog) {
+  requireWorldBinding(state,payload,['worldId','catalogVersion','capabilityId','action','input']);
+  const capability = catalog.find(entry => entry.id === payload.capabilityId);
+  if (!capability || !capability.actions.includes(payload.action) || !mechanics.includes(payload.capabilityId)) fail('unsupported_capability','This world action is not implemented.',409);
+  const input = payload.input;
+  const keys = ['position','size','color'];
+  if (SHAPE_TYPES.includes(payload.capabilityId)) keys.push('direction');
+  if (payload.capabilityId === 'sign') keys.push('text');
+  if (payload.capabilityId === 'beacon') keys.push('name');
+  if (!exactKeys(input,keys) || !exactKeys(input.position,['x','y','z']) || !exactKeys(input.size,['x','y','z'])) actionError('Build input does not match its schema.');
+  if ((SHAPE_TYPES.includes(payload.capabilityId) && typeof input.direction !== 'string') ||
+      (payload.capabilityId === 'sign' && typeof input.text !== 'string') ||
+      (payload.capabilityId === 'beacon' && typeof input.name !== 'string')) actionError('Build input does not match its schema.');
+  return {type:'build',objectType:payload.capabilityId,position:vector(input.position),size:vector(input.size,true),color:input.color,
+    ...(SHAPE_TYPES.includes(payload.capabilityId)?{direction:input.direction}:{}),
+    ...(payload.capabilityId==='sign'?{text:input.text}:{}),
+    ...(payload.capabilityId==='beacon'?{name:input.name}:{})};
+}
+export function previewWorldAction(state, actor, payload, catalog = state.catalog) {
+  const command = boundAction(state,payload,catalog);
+  const {result} = applyCommand(state,actor,command);
+  const preview = {objectType:command.objectType,position:result.object.position,size:result.object.size,color:result.object.color,
+    ...(Object.hasOwn(command,'direction')?{direction:command.direction}:{}),
+    ...(Object.hasOwn(command,'text')?{text:command.text}:{}),
+    ...(Object.hasOwn(command,'name')?{name:command.name}:{})};
+  return {preview,apply:{worldId:state.worldId,catalogVersion:state.catalogVersion,capabilityId:payload.capabilityId,action:payload.action,input:structuredClone(payload.input)}};
+}
+export function applyWorldAction(state, actor, payload, catalog = state.catalog) {
+  return applyCommand(state,actor,boundAction(state,payload,catalog));
 }
 function buildObject(actor, command, defaultsAllowed = true) {
   if (!mechanics.includes(command.objectType)) fail('new_mechanic_required','This mechanic is not implemented. Develop it in the repository and pass CI before deployment.',409);

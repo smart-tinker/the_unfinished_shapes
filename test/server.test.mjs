@@ -26,6 +26,116 @@ async function sendAndDropResponse(url,body,auth=token){
   req.end(JSON.stringify(body));
  });
 }
+
+test('new world identity is saved before listen and survives restart before a game command',async t=>{
+ const dir=await mkdtemp(path.join(tmpdir(),'shapes-world-id-')),dataPath=path.join(dir,'world.json');
+ t.after(()=>rm(dir,{recursive:true,force:true}));
+ const app=await createWorldServer({dataPath,users,port:0});t.after(async()=>{if(app.listening)await app.shutdown();});
+ const savedBeforeListen=JSON.parse(await readFile(dataPath,'utf8'));
+ assert.equal(savedBeforeListen.version,2);assert.equal(savedBeforeListen.catalogVersion,1);
+ const worldId=savedBeforeListen.worldId;
+ await app.start();
+ const state=await (await fetch('http://127.0.0.1:'+app.address().port+'/state',{headers:{Authorization:'Bearer '+token}})).json();
+ assert.equal(state.worldId,worldId);assert.equal(state.revision,0);
+ await app.shutdown();
+ const restarted=await createWorldServer({dataPath,users,port:0});await restarted.start();
+ t.after(async()=>{if(restarted.listening)await restarted.shutdown();});
+ const restored=await (await fetch('http://127.0.0.1:'+restarted.address().port+'/state',{headers:{Authorization:'Bearer '+token}})).json();
+ assert.equal(restored.worldId,worldId);assert.equal(restored.revision,0);
+});
+test('legacy world migration is persisted before listen and preserves saved objects, players and revision',async t=>{
+ const dir=await mkdtemp(path.join(tmpdir(),'shapes-world-migrate-')),dataPath=path.join(dir,'world.json');
+ t.after(()=>rm(dir,{recursive:true,force:true}));
+ const legacy={version:1,revision:7,lighting:{version:2,ambientIntensity:1.4,sunIntensity:3.1},
+  objects:[{id:'legacy-port',type:'port',position:{x:1,y:2,z:3},size:{x:12,y:1,z:8},color:'#abcdef',ownerId:'alice',blocksMovement:true,supportsPlayer:true}],
+  players:[{id:'alice',position:{x:4,y:0,z:5},velocityY:0}]};
+ await writeFile(dataPath,JSON.stringify(legacy));
+ const app=await createWorldServer({dataPath,users,port:0});t.after(async()=>{if(app.listening)await app.shutdown();});
+ const migrated=JSON.parse(await readFile(dataPath,'utf8')),worldId=migrated.worldId;
+ assert.equal(migrated.version,2);assert.equal(migrated.catalogVersion,1);assert.equal(migrated.revision,7);
+ assert.deepEqual(migrated.objects,legacy.objects);assert.deepEqual(migrated.players,legacy.players);assert.deepEqual(migrated.lighting,legacy.lighting);
+ await app.start();await app.shutdown();
+ const restarted=await createWorldServer({dataPath,users,port:0});await restarted.start();
+ t.after(async()=>{if(restarted.listening)await restarted.shutdown();});
+ const restored=await (await fetch('http://127.0.0.1:'+restarted.address().port+'/state',{headers:{Authorization:'Bearer '+token}})).json();
+ assert.equal(restored.worldId,worldId);assert.equal(restored.revision,7);
+ assert.deepEqual(restored.objects,legacy.objects);assert.deepEqual(restored.players,legacy.players);
+});
+test('independent server worlds keep distinct IDs at the same catalog version',async t=>{
+ const first=await fixture(t),second=await fixture(t);
+ const [a,b]=await Promise.all([first.url,second.url].map(url=>fetch(url+'/catalog',{headers:{Authorization:'Bearer '+token}}).then(r=>r.json())));
+ assert.equal(a.catalogVersion,b.catalogVersion);assert.notEqual(a.worldId,b.worldId);
+});
+test('world catalog schema and preview are read-only; Apply rechecks identity, version and server permissions',async t=>{
+ const f=await fixture(t),read=(route,auth=token)=>fetch(f.url+route,{headers:{Authorization:'Bearer '+auth}}),
+  post=(route,body,auth=token)=>fetch(f.url+route,{method:'POST',headers:{Authorization:'Bearer '+auth,'Content-Type':'application/json'},body:JSON.stringify(body)});
+ const alice=await (await read('/state')).json(),bob=await (await read('/state','test-only-bob-token')).json();
+ assert.equal(alice.worldId,bob.worldId);
+ const catalog=await (await read('/catalog')).json(),binding={worldId:catalog.worldId,catalogVersion:catalog.catalogVersion,capabilityId:'port',action:'build'};
+ const schema=await (await post('/schema',binding)).json();
+ assert.deepEqual(schema.inputSchema.required,['position','size','color']);
+ const action={...binding,input:{position:{x:1,y:0,z:1},size:{x:12,y:1,z:8},color:'#c8a570'}};
+ const previewResponse=await post('/preview',action);assert.equal(previewResponse.status,200);
+ const preview=await previewResponse.json();
+ assert.deepEqual(preview.preview,{objectType:'port',position:action.input.position,size:action.input.size,color:action.input.color});
+ assert.deepEqual(preview.apply,action);assert.equal(JSON.stringify(preview).includes('ownerId'),false);assert.equal(JSON.stringify(preview).includes('"id"'),false);
+ const before=JSON.parse(await readFile(f.dataPath,'utf8'));assert.equal(before.revision,0);assert.deepEqual(before.objects,[]);
+ for(const [payload,auth,code,status] of [
+  [{...preview.apply,worldId:'00000000-0000-4000-8000-000000000000'},token,'wrong_world',409],
+  [{...preview.apply,catalogVersion:preview.apply.catalogVersion+1},token,'stale_version',409],
+  [preview.apply,'test-only-bob-token','forbidden',403],
+  [{...preview.apply,input:{...preview.apply.input,ownerId:'bob'}},token,'schema_mismatch',400],
+ ]) {
+  const response=await post('/action',payload,auth);assert.equal(response.status,status);assert.equal((await response.json()).error,code);
+ }
+ assert.deepEqual(JSON.parse(await readFile(f.dataPath,'utf8')),before);
+ const appliedResponse=await post('/action',preview.apply);assert.equal(appliedResponse.status,200);
+ const applied=await appliedResponse.json();assert.equal(applied.revision,1);assert.equal(applied.object.ownerId,'alice');
+ const visible=await (await read('/state','test-only-bob-token')).json();
+ assert.equal(visible.worldId,alice.worldId);assert.deepEqual(visible.objects,[applied.object]);
+ await f.app.shutdown();
+ const restarted=await createWorldServer({dataPath:f.dataPath,users,port:0});await restarted.start();
+ t.after(async()=>{if(restarted.listening)await restarted.shutdown();});
+ const restored=await (await fetch('http://127.0.0.1:'+restarted.address().port+'/state',{headers:{Authorization:'Bearer '+token}})).json();
+ assert.equal(restored.worldId,alice.worldId);assert.equal(restored.revision,1);assert.deepEqual(restored.objects,[applied.object]);
+});
+test('same live catalog interface sees updates, while unsupported capabilities remain unimplemented',async t=>{
+ const f=await fixture(t),read=()=>fetch(f.url+'/catalog',{headers:{Authorization:'Bearer '+token}}).then(r=>r.json()),
+  post=(route,body)=>fetch(f.url+route,{method:'POST',headers:{Authorization:'Bearer '+token,'Content-Type':'application/json'},body:JSON.stringify(body)});
+ const before=await read(),state=await (await fetch(f.url+'/state',{headers:{Authorization:'Bearer '+token}})).json();
+ const changed=await f.app.replaceCatalog([...before.capabilities,{id:'test-lamp',actions:['build']}]);
+ assert.equal(changed.catalogVersion,before.catalogVersion+1);
+ const live=await read();assert.equal(live.worldId,before.worldId);assert.equal(live.catalogVersion,changed.catalogVersion);
+ assert.ok(live.capabilities.some(item=>item.id==='test-lamp'));
+ const binding={worldId:live.worldId,catalogVersion:live.catalogVersion,capabilityId:'test-lamp',action:'build'};
+ const schema=await (await post('/schema',binding)).json();assert.deepEqual(schema.inputSchema.required,['position','size','color']);
+ const unsupported=await post('/preview',{...binding,input:{position:{x:0,y:1,z:0},size:{x:2,y:2,z:2},color:'#123456'}});
+ assert.equal(unsupported.status,409);assert.equal((await unsupported.json()).error,'unsupported_capability');
+ const stale=await post('/schema',{...binding,catalogVersion:before.catalogVersion});
+ assert.equal(stale.status,409);assert.equal((await stale.json()).error,'stale_version');
+ assert.equal((await f.app.replaceCatalog(live.capabilities)).catalogVersion,live.catalogVersion);
+ const after=await (await fetch(f.url+'/state',{headers:{Authorization:'Bearer '+token}})).json();
+ assert.equal(after.revision,state.revision);assert.deepEqual(after.objects,state.objects);
+ const worldId=live.worldId,catalogVersion=live.catalogVersion;await f.app.shutdown();
+ const restarted=await createWorldServer({dataPath:f.dataPath,users,port:0});await restarted.start();
+ t.after(async()=>{if(restarted.listening)await restarted.shutdown();});
+ const restored=await (await fetch('http://127.0.0.1:'+restarted.address().port+'/catalog',{headers:{Authorization:'Bearer '+token}})).json();
+ assert.equal(restored.worldId,worldId);assert.equal(restored.catalogVersion,catalogVersion);
+ assert.ok(restored.capabilities.some(item=>item.id==='test-lamp'));
+});
+test('unavailable catalog fails closed without exposing provider details or changing the world',async t=>{
+ const dir=await mkdtemp(path.join(tmpdir(),'shapes-no-catalog-')),dataPath=path.join(dir,'world.json');
+ t.after(()=>rm(dir,{recursive:true,force:true}));
+ const app=await createWorldServer({dataPath,users,catalogReader:()=>{throw new Error('private provider detail');},port:0});
+ await app.start();t.after(async()=>{if(app.listening)await app.shutdown();});
+ const url='http://127.0.0.1:'+app.address().port,headers={Authorization:'Bearer '+token,'Content-Type':'application/json'},
+  binding={worldId:'00000000-0000-4000-8000-000000000000',catalogVersion:1,capabilityId:'block',action:'build',input:{position:{x:0,y:0,z:0},size:{x:2,y:2,z:2},color:'#123456'}};
+ const responses=[await fetch(url+'/catalog',{headers:{Authorization:'Bearer '+token}}),...await Promise.all(['/schema','/preview','/action'].map(route=>fetch(url+route,{method:'POST',headers,body:JSON.stringify(route==='/schema'?{worldId:binding.worldId,catalogVersion:binding.catalogVersion,capabilityId:binding.capabilityId,action:binding.action}:binding)})))];
+ for(const response of responses){assert.equal(response.status,503);const result=await response.json();assert.equal(result.error,'catalog_unavailable');assert.equal(result.message,'World catalog is unavailable.');assert.equal(result.message.includes('private'),false);}
+ const state=await (await fetch(url+'/state',{headers:{Authorization:'Bearer '+token}})).json();
+ assert.equal(state.revision,0);assert.deepEqual(state.objects,[]);assert.equal(JSON.parse(await readFile(dataPath,'utf8')).revision,0);
+});
+
 test('auth, persisted builds, and concurrent updates',async t=>{
  const f=await fixture(t);
  assert.equal((await fetch(f.url+'/state')).status,401);
