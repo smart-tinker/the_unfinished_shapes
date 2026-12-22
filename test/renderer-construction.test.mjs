@@ -30,6 +30,10 @@ test('construction palette exposes stairs, ramps, direction and preview/apply co
  assert.match(html,/id="build-preview"/);
  assert.match(html,/id="build-apply"/);
  assert.match(html,/id="build-cancel"/);
+ assert.match(html,/details id="personal-projects" class="activity-panel" open/);
+ assert.match(html,/<label for="build-project-criterion">Apply to a personal project criterion \(optional\)<\/label>/);
+ assert.match(html,/<select id="build-project-criterion" aria-describedby="build-project-help">/);
+ assert.match(readFileSync(new URL('../src/style.css',import.meta.url),'utf8'),/select:focus-visible/);
 });
 
 test('block palette includes wall, floor and column size presets',()=>{
@@ -156,6 +160,92 @@ test('project errors expose fixed status copy, not server response text',async()
  assert.doesNotMatch(h.text(),/private server detail sentinel/);
 });
 
+test('manual project Apply uses an explicit criterion, survives a lost response, and never replays the write',async t=>{
+ const directory=await mkdtemp(path.join(tmpdir(),'shapes-manual-project-')),token='test-only-alice-token';
+ let app;t.after(async()=>{if(app?.listening)await app.shutdown();await rm(directory,{recursive:true,force:true});});
+ app=await createWorldServer({dataPath:path.join(directory,'world.json'),users:{[token]:{id:'alice',role:'builder'}},port:0});await app.start();
+ const url='http://127.0.0.1:'+app.address().port,headers={Authorization:'Bearer '+token,'Content-Type':'application/json'};
+ const api=async(path,method='GET',body)=>{
+  const response=await fetch(url+path,{method,headers,body:method==='POST'?JSON.stringify(body):undefined});
+  return {status:response.status,value:await response.json()};
+ };
+ const state=(await api('/state')).value,created=await api('/projects','POST',{goal:'Build a sheltered plaza.',criteria:['A light is installed.','A complete group is installed.']});
+ assert.equal(created.status,200);const project=created.value,values=new Map([
+  ['tus.personal-project-selection',JSON.stringify({ownerId:'alice',worldId:state.worldId,projectId:project.id})],
+ ]);
+ const storage={getItem:key=>values.get(key)??null,setItem:(key,value)=>values.set(key,value),removeItem:key=>values.delete(key)};
+ let applyPosts=0,loseResponse=true;const requests=[];
+ const request=async(path,method='GET',body)=>{
+  requests.push({path,method,body});
+  const response=await fetch(url+path,{method,headers,body:method==='POST'?JSON.stringify(body):undefined}),value=await response.json();
+  assert.equal(response.ok,true);
+  if(method==='POST'&&path.endsWith('/apply')){applyPosts++;if(loseResponse){loseResponse=false;throw new Error('synthetic lost response');}}
+  return value;
+ };
+ const h=prepareProjectRenderer(rendererHarness(),{storage,request,worldId:state.worldId,ownerId:'alice'});
+ h.context.worldState=state;h.context.buildPreview=null;h.context.editing=false;h.context.selectedPreset='block';
+ h.context.document.querySelectorAll=()=>[];h.context.feedback=()=>{};h.context.commands=[];
+ h.context.command=async body=>{h.context.commands.push(body);return {object:{id:'unexpected',...body}};};
+ h.load('function clearBuildPreview()','function clearAgentBuildPreview(');
+ h.load('function buildDesign()','function pointerRay(');
+ h.load("for (const button of document.querySelectorAll('[data-kind]'))","$('remove').addEventListener('click'");
+ await h.run("syncPersonalProjectContext({worldId:"+JSON.stringify(state.worldId)+",me:{id:'alice'}})");
+ h.element('build-x').value='6';h.element('build-z').value='4';
+ await h.element('build-form').listeners.submit({preventDefault(){}});
+ assert.equal(requests.filter(item=>item.method==='POST').length,0,'showing the local preview sends no write');
+ assert.deepEqual(h.element('build-project-criterion').children.map(option=>option.value),['','criterion:0','criterion:1']);
+ h.element('build-project-criterion').value='criterion:1';h.element('build-project-criterion').listeners.change();
+ assert.equal(h.element('build-apply').textContent,'Apply to selected criterion');
+ await h.element('build-apply').listeners.click();
+ assert.equal(applyPosts,1,'the explicit project Apply sends once');
+ assert.equal(h.context.commands.length,0,'project Apply does not also send a world command');
+ assert.equal(values.has('tus.personal-project-apply:'+encodeURIComponent('alice')+':'+encodeURIComponent(state.worldId)),true,'the shared recovery marker is saved before Apply');
+ await h.element('build-form').listeners.submit({preventDefault(){}});
+ assert.equal(h.element('build-apply').disabled,true,'an unresolved project Apply also blocks a new ordinary write');
+ await h.element('build-apply').listeners.click();
+ assert.equal(applyPosts,1,'the same pending project cannot be duplicated through ordinary Apply');
+ const persisted=(await api('/projects')).value.projects[0],linked=persisted.operations.find(operation=>operation.criterionIndex===1);
+ assert.ok(linked,'the world server saved the selected criterion');
+ assert.equal(linked.objectIds.length,1,'the manual preview is recorded as one approved action');
+ assert.equal((await api('/state')).value.objects.length,1,'one shared object was built');
+ const postsBeforeRestart=applyPosts,restartedRequests=[];
+ const restarted=prepareProjectRenderer(rendererHarness(),{storage,worldId:state.worldId,ownerId:'alice',request:async(path,method='GET',body)=>{
+  restartedRequests.push({path,method,body});
+  const response=await fetch(url+path,{method,headers,body:method==='POST'?JSON.stringify(body):undefined});assert.equal(response.ok,true);return response.json();
+ }});
+ restarted.context.worldState=state;
+ await restarted.run("syncPersonalProjectContext({worldId:"+JSON.stringify(state.worldId)+",me:{id:'alice'}})");
+ assert.equal(applyPosts,postsBeforeRestart,'restart does not replay a project write');
+ assert.equal(restartedRequests.filter(item=>item.method==='POST').length,0,'project recovery is read-only');
+ assert.equal(values.has('tus.personal-project-apply:'+encodeURIComponent('alice')+':'+encodeURIComponent(state.worldId)),false,'the server receipt reconciles the same pending operation');
+ assert.equal(restarted.element('personal-project-select').value,project.id);
+ await app.shutdown();app=null;
+});
+
+test('a world switch clears a manual project preview before it can be applied',async()=>{
+ const project={id:'11111111-1111-4111-8111-111111111111',worldId:'world-a',ownerId:'alice',goal:'Build a plaza.',criteria:['A light is installed.'],status:'active',revision:1,operations:[]};
+ const requests=[],values=new Map([['tus.personal-project-selection',JSON.stringify({ownerId:'alice',worldId:'world-a',projectId:project.id})]]),storage={getItem:key=>values.get(key)??null,setItem:(key,value)=>values.set(key,value),removeItem:key=>values.delete(key)};
+ const h=prepareProjectRenderer(rendererHarness(),{storage,ownerId:'alice',worldId:'world-a',request:async(path,method='GET',body)=>{
+  requests.push({path,method,body});return path==='/projects'?{projects:requests.filter(item=>item.path==='/projects').length===1?[project]:[]}:{};
+ }});
+ h.context.document.querySelectorAll=()=>[];h.context.buildPreview=null;h.context.editing=false;h.context.selectedPreset='block';h.context.feedback=()=>{};
+ h.context.command=async()=>{throw new Error('unlinked Apply must not occur in this test');};
+ h.load('function clearBuildPreview()','function clearAgentBuildPreview(');
+ h.load('function buildDesign()','function pointerRay(');
+ h.load("for (const button of document.querySelectorAll('[data-kind]'))","$('remove').addEventListener('click'");
+ await h.run("syncPersonalProjectContext({worldId:'world-a',me:{id:'alice'}})");
+ assert.equal(requests.filter(item=>item.path==='/projects').length,1,'the original world projects are read before Preview');
+ await h.element('build-form').listeners.submit({preventDefault(){}});
+ assert.deepEqual(h.element('build-project-criterion').children.map(option=>option.value),['','criterion:0']);
+ h.context.worldConnectionGeneration=1;
+ await h.run("syncPersonalProjectContext({worldId:'world-b',me:{id:'alice'}})");
+ assert.equal(requests.filter(item=>item.path==='/projects').length,2,'projects are read again after switching worlds');
+ assert.equal(h.context.buildPreview,null,'the stale local preview is discarded on a world switch');
+ assert.equal(h.element('build-project-target').hidden,true);
+ await h.element('build-apply').listeners.click();
+ assert.equal(requests.filter(item=>item.method==='POST').length,0,'no Apply is sent from the old world preview');
+});
+
 test('build preview stays local until Apply and Cancel never sends a command',async()=>{
  class Shape { constructor(){this.points=[];} moveTo(x,y){this.points.push([x,y]);} lineTo(x,y){this.points.push([x,y]);} closePath(){} }
  class ExtrudeGeometry { constructor(shape,options){this.shape=shape;this.options=options;} translate(){return this;} }
@@ -186,6 +276,9 @@ test('build preview stays local until Apply and Cancel never sends a command',as
  h.element('build-x').value='4';h.element('build-z').value='6';h.element('build-direction').value='east';
  await h.element('build-form').listeners.submit({preventDefault(){}});
  assert.equal(commands.length,0,'preview must not mutate the server');
+ assert.equal(h.element('build-project-criterion').value,'','ordinary construction remains the default');
+ assert.deepEqual(h.element('build-project-criterion').children.map(option=>option.value),['']);
+ assert.equal(h.element('build-apply').textContent,'Apply to world');
  assert.equal(added.length,1,'preview geometry should appear locally');
  await h.element('build-apply').listeners.click();
  assert.equal(commands.length,1,'Apply sends one build command');

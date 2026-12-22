@@ -440,8 +440,9 @@ function clearBuildPreview() {
   if (buildPreview?.mesh) { scene?.remove(buildPreview.mesh); disposeGroup(buildPreview.mesh); }
   if(buildPreview?.lampId){previewLampLights.delete(buildPreview.lampId);updateWorldLighting();}
   buildPreview = null;
-  $('build-preview-actions').hidden = true; $('build-preview-status').hidden = true;
-  $('build-preview-status').textContent = ''; $('build-apply').disabled = false; $('build-cancel').disabled = false;
+  $('build-preview-actions').hidden = true; $('build-project-target').hidden = true; $('build-project-criterion').replaceChildren();
+  $('build-preview-status').hidden = true; $('build-preview-status').textContent = '';
+  $('build-apply').textContent = 'Apply to world'; $('build-apply').disabled = false; $('build-cancel').disabled = false;
 }
 function clearAgentBuildPreview(message = 'Preview cleared. The shared world was not changed.') {
   const preview=agentBuildPreview;if(!preview)return;
@@ -488,18 +489,23 @@ function catalogActionMatchesPreview(design,apply) {
     (type!=='sign'||(typeof design.text==='string'&&[...design.text].length<=240&&apply.input.text===design.text))&&
     (type!=='beacon'||(typeof design.name==='string'&&[...design.name].length<=48&&apply.input.name===design.name));
 }
-async function applyAgentBuildPreviewToProject(preview,criterionIndex){
-  const project=personalProjects.find(item=>item.id===preview.projectId),ownerId=personalProjectOwnerId,worldId=personalProjectWorldId,generation=worldConnectionGeneration;
+async function applyPersonalProjectBuildPreview(preview,criterionIndex){
+  const manual=preview.manual===true,ownerId=manual?preview.ownerId:personalProjectOwnerId,worldId=manual?preview.worldId:personalProjectWorldId,generation=manual?preview.generation:worldConnectionGeneration;
+  const project=personalProjects.find(item=>item.id===preview.projectId),setStatus=message=>{if(manual)$('build-preview-status').textContent=message;else preview.status.textContent=message;};
   if(!project||project.status!=='active'||selectedPersonalProjectId!==project.id||personalProjectMutation||
+     !Number.isSafeInteger(criterionIndex)||criterionIndex<0||criterionIndex>=project.criteria.length||
      !personalProjectContextIsCurrent(ownerId,worldId,generation)||worldState?.me?.id!==ownerId||worldState?.worldId!==worldId||!Number.isSafeInteger(worldState.catalogVersion)){
-    preview.status.textContent='The selected project or world changed. No project Apply was sent.';preview.attempted=false;updateAgentBuildPreviewControls();return;
+    setStatus('The selected project or world changed. No project Apply was sent.');
+    preview.attempted=false;if(!manual)updateAgentBuildPreviewControls();return;
   }
   if(readPendingPersonalProjectApply(ownerId,worldId)){
-    preview.status.textContent='A previous project Apply is unresolved. Resume or reconcile it before applying another group.';preview.attempted=false;updateAgentBuildPreviewControls();return;
+    setStatus('A previous project Apply is unresolved. Resume or reconcile it before applying another build.');
+    preview.attempted=false;if(!manual)updateAgentBuildPreviewControls();return;
   }
   let pending;
   try{
-    const actions=preview.objects.map(design=>{
+    const designs=manual?[preview.command]:preview.objects;
+    const actions=designs.map(design=>{
       const input={position:design.position,size:design.size,color:design.color};
       if(design.direction!==undefined)input.direction=design.direction;
       if(design.text!==undefined)input.text=design.text;
@@ -508,15 +514,25 @@ async function applyAgentBuildPreviewToProject(preview,criterionIndex){
     });
     const body={operationId:crypto.randomUUID(),worldId,catalogVersion:worldState.catalogVersion,criterionIndex,actions};
     pending={projectId:project.id,operationId:body.operationId,criterionIndex,body};
-  }catch{preview.status.textContent='The project Apply could not be prepared. No shared-world change was sent.';preview.attempted=false;updateAgentBuildPreviewControls();return;}
-  try{await bridge.decideBuildPreview(preview.previewId,'cancel',preview.threadId);}
-  catch{preview.status.textContent='The old group Apply approval could not be cleared. No project Apply was sent.';preview.attempted=false;updateAgentBuildPreviewControls();return;}
+  }catch{setStatus('The project Apply could not be prepared. No shared-world change was sent.');preview.attempted=false;if(!manual)updateAgentBuildPreviewControls();return;}
+  if(!manual){
+    try{await bridge.decideBuildPreview(preview.previewId,'cancel',preview.threadId);}
+    catch{setStatus('The old group Apply approval could not be cleared. No project Apply was sent.');preview.attempted=false;updateAgentBuildPreviewControls();return;}
+  }
   if(!personalProjectContextIsCurrent(ownerId,worldId,generation)||selectedPersonalProjectId!==project.id){
-    clearAgentBuildPreview('The project selection changed; no shared-world change was sent.');return;
+    setStatus('The project selection changed; no shared-world change was sent.');
+    if(manual)preview.attempted=false;else clearAgentBuildPreview('The project selection changed; no shared-world change was sent.');
+    return;
   }
   try{savePendingPersonalProjectApply(ownerId,worldId,pending);}
-  catch{personalProjectMessage='The pending Apply could not be saved safely, so no project change was sent.';clearAgentBuildPreview('Recovery information could not be saved; no shared-world change was sent.');renderPersonalProjects();return;}
-  clearAgentBuildPreview('Submitting the complete group to the selected project criterion…');
+  catch{
+    personalProjectMessage='The pending Apply could not be saved safely, so no project change was sent.';
+    if(manual){setStatus('Recovery information could not be saved; no project Apply was sent.');preview.attempted=false;}
+    else{clearAgentBuildPreview('Recovery information could not be saved; no shared-world change was sent.');renderPersonalProjects();}
+    return;
+  }
+  if(manual)clearBuildPreview();
+  else clearAgentBuildPreview('Submitting the complete group to the selected project criterion…');
   await submitPendingPersonalProjectApply(pending);
 }
 function showAgentBuildPreview(value, threadId = settings.threadId) {
@@ -567,7 +583,7 @@ function showAgentBuildPreview(value, threadId = settings.threadId) {
     if(preview.projectApplySelect&&preview.projectApplySelect.value!==''&&preview.projectApplySelect.value!=='legacy'){
       const criterionIndex=Number(preview.projectApplySelect.value.slice('criterion:'.length));
       if(!preview.projectApplySelect.value.startsWith('criterion:')||!Number.isSafeInteger(criterionIndex)||criterionIndex<0)return;
-      preview.attempted=true;updateAgentBuildPreviewControls();await applyAgentBuildPreviewToProject(preview,criterionIndex);return;
+      preview.attempted=true;updateAgentBuildPreviewControls();await applyPersonalProjectBuildPreview(preview,criterionIndex);return;
     }
     if(preview.projectApplySelect&&preview.projectApplySelect.value!=='legacy')return;
     if(typeof readPendingPersonalProjectApply==='function'&&readPendingPersonalProjectApply()){preview.status.textContent='A previous project Apply is unresolved. Reconcile it before applying another group.';updateAgentBuildPreviewControls();return;}
@@ -621,6 +637,25 @@ function buildDesign() {
     ...(preset.type==='sign'?{text:$('build-sign-text').value}:{}),...(preset.type==='beacon'?{name:$('build-beacon-name').value}:{}),
   };
 }
+function updateBuildProjectTarget(){
+  const draft=typeof buildPreview==='undefined'?null:buildPreview,select=$('build-project-criterion'),target=$('build-project-target'),previous=select.value;
+  select.replaceChildren();
+  const ordinary=document.createElement('option');ordinary.value='';ordinary.textContent='Ordinary build (not linked)';select.append(ordinary);
+  const ownerId=typeof personalProjectOwnerId==='string'?personalProjectOwnerId:null,worldId=typeof personalProjectWorldId==='string'?personalProjectWorldId:null;
+  const selectedId=typeof selectedPersonalProjectId==='string'?selectedPersonalProjectId:null,projects=typeof personalProjects==='undefined'?[]:personalProjects;
+  const project=projects.find(item=>item.id===selectedId&&item.id===draft?.projectId&&item.status==='active'&&item.ownerId===ownerId&&item.worldId===worldId&&
+    draft.ownerId===ownerId&&draft.worldId===worldId&&draft.generation===worldConnectionGeneration);
+  const pending=ownerId&&worldId&&typeof readPendingPersonalProjectApply==='function'?readPendingPersonalProjectApply(ownerId,worldId):null;
+  if(project&&!pending)for(const [index,criterion] of project.criteria.entries()){
+    const option=document.createElement('option');option.value='criterion:'+index;option.textContent='Criterion '+(index+1)+': '+criterion;select.append(option);
+  }
+  if(Array.from(select.children).some(option=>option.value===previous))select.value=previous;
+  const isEditing=typeof editing==='boolean'&&editing,blocked=Boolean(pending);
+  target.hidden=!draft;select.disabled=!draft||draft.attempted||isEditing||blocked;
+  $('build-apply').disabled=!draft||draft.attempted||isEditing||blocked;
+  $('build-cancel').disabled=!draft||isEditing;
+  $('build-apply').textContent=select.value?'Apply to selected criterion':'Apply to world';
+}
 function previewSelectedBuild() {
   if (editing) return;
   clearBuildPreview();
@@ -633,29 +668,49 @@ function previewSelectedBuild() {
   });
   scene.add(mesh);
   const lampId=object.type==='lamp'&&registerPreviewLampLight(object.id,object,mesh)?object.id:null;
-  buildPreview = { command: design, mesh, lampId, attempted: false };
-  updateWorldLighting();
+  const ownerId=typeof personalProjectOwnerId==='string'?personalProjectOwnerId:null,worldId=typeof personalProjectWorldId==='string'?personalProjectWorldId:null;
+  const selectedId=typeof selectedPersonalProjectId==='string'?selectedPersonalProjectId:null,projects=typeof personalProjects==='undefined'?[]:personalProjects;
+  const project=projects.find(item=>item.id===selectedId&&item.status==='active'&&item.ownerId===ownerId&&item.worldId===worldId);
+  buildPreview={manual:true,command:design,mesh,lampId,ownerId,worldId,generation:worldConnectionGeneration,projectId:project?.id||null,attempted:false};
+  updateWorldLighting();updateBuildProjectTarget();
   $('build-preview-actions').hidden = false; $('build-preview-status').hidden = false;
-  $('build-preview-status').textContent = 'Local preview only. Apply to add this shape to the shared world.';
-  $('build-apply').disabled = false; feedback('Preview only — the shared world has not changed.');
+  const pending=ownerId&&worldId&&typeof readPendingPersonalProjectApply==='function'?readPendingPersonalProjectApply(ownerId,worldId):null;
+  $('build-preview-status').textContent=pending?'A previous project Apply is unresolved. Resume or reconcile it before another build.':
+    project?'Local preview only. Choose a project criterion to link this build, or apply it as an ordinary build.':
+    'Local preview only. Select an active project before previewing to link this build, or apply it as an ordinary build.';
+  feedback('Preview only — the shared world has not changed.');
 }
 async function applyBuildPreview() {
-  const draft = buildPreview;
-  if (!draft || draft.attempted || editing) return;
-  draft.attempted = true; editing = true; $('build-apply').disabled = true; $('build-cancel').disabled = true;
-  const generation = settingsGeneration;
-  try {
-    const result = await command(draft.command);
-    if (generation !== settingsGeneration) return;
-    if (!result.object) throw new Error('The server did not confirm the new shape.');
-    clearBuildPreview(); feedback('Shape added to the shared world.');
-  } catch (error) {
-    if (generation !== settingsGeneration) return;
-    $('build-preview-status').textContent = error.message + ' No automatic retry was sent; check the shared world before submitting again.';
-    feedback(error.message, true);
-  } finally {
-    editing = false;
-    if (buildPreview) { $('build-apply').disabled = buildPreview.attempted; $('build-cancel').disabled = false; }
+  const draft=buildPreview;
+  if(!draft||draft.attempted||editing)return;
+  if(typeof readPendingPersonalProjectApply==='function'&&readPendingPersonalProjectApply()){
+    $('build-preview-status').textContent='A previous project Apply is unresolved. Resume or reconcile it before another build.';
+    return;
+  }
+  const target=$('build-project-criterion').value;
+  if(target&&!/^criterion:\d+$/.test(target)){
+    $('build-preview-status').textContent='Select a valid project criterion or keep the ordinary build option.';
+    return;
+  }
+  draft.attempted=true;editing=true;updateBuildProjectTarget();
+  if(target){
+    try{await applyPersonalProjectBuildPreview(draft,Number(target.slice('criterion:'.length)));}
+    finally{editing=false;if(buildPreview===draft)updateBuildProjectTarget();}
+    return;
+  }
+  const generation=settingsGeneration;
+  try{
+    const result=await command(draft.command);
+    if(generation!==settingsGeneration)return;
+    if(!result.object)throw new Error('The server did not confirm the new shape.');
+    clearBuildPreview();feedback('Shape added to the shared world.');
+  }catch(error){
+    if(generation!==settingsGeneration)return;
+    $('build-preview-status').textContent=error.message+' No automatic retry was sent; check the shared world before submitting again.';
+    feedback(error.message,true);
+  }finally{
+    editing=false;
+    if(buildPreview)updateBuildProjectTarget();
   }
 }
 function pointerRay(event) {
@@ -1139,6 +1194,7 @@ function personalProjectContextIsCurrent(ownerId,worldId,generation){
   return generation===worldConnectionGeneration&&ownerId===personalProjectOwnerId&&worldId===personalProjectWorldId;
 }
 function clearPersonalProjectState(forgetSelection=false){
+  if(typeof clearBuildPreview==='function')clearBuildPreview();
   personalProjectReadSequence++;personalProjects=[];selectedPersonalProjectId=null;personalProjectOwnerId=null;personalProjectWorldId=null;
   personalProjectsLoading=false;personalProjectLoadAttempted=false;personalProjectMutation=null;
   personalProjectMessage='Connect to a world to view saved projects.';
@@ -1190,6 +1246,7 @@ function renderPersonalProjects(){
   select.disabled=!personalProjectOwnerId||!personalProjects.length||Boolean(personalProjectMutation);
   $('personal-project-cancel').disabled=!selected||selected.status!=='active'||Boolean(personalProjectMutation);
   updateAgentBuildPreviewControls();
+  if(typeof updateBuildProjectTarget==='function')updateBuildProjectTarget();
 }
 async function refreshPersonalProjects(){
   const ownerId=personalProjectOwnerId,worldId=personalProjectWorldId,generation=worldConnectionGeneration;
@@ -1468,6 +1525,7 @@ for (const button of document.querySelectorAll('[data-kind]')) button.addEventLi
   clearBuildPreview();
 });
 $('build-form').addEventListener('submit', event => { event.preventDefault(); previewSelectedBuild(); });
+$('build-project-criterion').addEventListener('change',updateBuildProjectTarget);
 $('build-apply').addEventListener('click', applyBuildPreview);
 $('build-cancel').addEventListener('click', () => {
   if (editing) return;
