@@ -524,6 +524,16 @@ await withSmokeCleanup(async () => {
   const observedMove = (await state('bob')).players.find(player => player.id === 'alice');
   assert.ok(observedMove.position.x > acceptedAgentPosition.players.find(player => player.id === 'alice').position.x, 'the second client sees Alice move farther under keyboard control');
   await alice.page.waitForFunction(minimum => Number(document.querySelector('#coordinates').textContent.match(/X ([\d.-]+)/)?.[1]) > minimum, acceptedAgentX);
+  alice.graphics.phase('manual shared construction');
+  await alice.page.locator('#build-x').fill('16');
+  await alice.page.locator('#build-z').fill('0');
+  await alice.page.locator('#build-preview').click();
+  await alice.page.locator('#build-apply').click();
+  await alice.page.waitForFunction(() => document.querySelector('#world-message').textContent.includes('Shape added to the shared world.'));
+  const builtState = await state(), built = builtState.objects[0];
+  assert.equal(built.ownerId, 'alice');
+  assert.deepEqual(built.position, { x: 16, y: 1, z: 0 });
+
   alice.graphics.phase('manual project Apply');
   await alice.page.locator('#personal-project-goal').fill('Build one shared block.');
   await alice.page.locator('#personal-project-criteria').fill('One complete linked build is present in the shared world.');
@@ -547,8 +557,8 @@ await withSmokeCleanup(async () => {
   assert.equal(await bob.page.locator('#personal-project-select option').count(), 1);
 
   const beforeProjectPreview = await state();
-  await alice.page.locator('#build-x').fill('16');
-  await alice.page.locator('#build-z').fill('0');
+  await alice.page.locator('#build-x').fill('8');
+  await alice.page.locator('#build-z').fill('-8');
   await alice.page.locator('#build-preview').click();
   await alice.page.waitForFunction(() => !document.querySelector('#build-project-target').hidden);
   await alice.page.locator('#build-project-criterion').selectOption('criterion:0');
@@ -572,18 +582,17 @@ await withSmokeCleanup(async () => {
   assert.equal(appliedProject.progress.phase, 'completed');
   assert.equal(appliedProject.progress.criteria[0].status, 'verified');
   assert.deepEqual(appliedProject.progress.criteria[0].objectIds, projectOperation.objectIds);
-  const builtState = await waitForState(snapshot => snapshot.objects.some(object => projectOperation.objectIds.includes(object.id)), 'the UI-applied project build to reach shared state');
-  const built = builtState.objects.find(object => projectOperation.objectIds.includes(object.id));
-  assert.equal(built.ownerId, 'alice');
-  assert.deepEqual(built.position, { x: 16, y: 1, z: 0 });
-  assert.equal(projectOperation.revision, builtState.revision);
-  await Promise.all(clients.map(client => client.page.waitForFunction(revision => Number(document.querySelector('#revision').textContent.split(' ')[1]) >= revision, builtState.revision)));
+  const projectBuiltState = await waitForState(snapshot => snapshot.objects.some(object => projectOperation.objectIds.includes(object.id)), 'the UI-applied project build to reach shared state');
+  const projectBuilt = projectBuiltState.objects.find(object => projectOperation.objectIds.includes(object.id));
+  assert.equal(projectBuilt.ownerId, 'alice');
+  assert.deepEqual(projectBuilt.position, { x: 8, y: 1, z: -8 });
+  assert.equal(projectOperation.revision, projectBuiltState.revision);
+  await Promise.all(clients.map(client => client.page.waitForFunction(revision => Number(document.querySelector('#revision').textContent.split(' ')[1]) >= revision, projectBuiltState.revision)));
   const bobBuiltState = await state('bob');
   assert.equal(Object.hasOwn(bobBuiltState, 'projects'), false);
-  assert.ok(bobBuiltState.objects.some(object => object.id === built.id), 'Bob sees the shared project build without project data');
-  await select(bob, built);
-  assert.equal(Number(await bob.page.locator('#edit-size-x').inputValue()), built.size.x);
-
+  assert.ok(bobBuiltState.objects.some(object => object.id === projectBuilt.id), 'Bob sees the shared project build without project data');
+  await select(bob, projectBuilt);
+  assert.equal(Number(await bob.page.locator('#edit-size-x').inputValue()), projectBuilt.size.x);
 
    alice.graphics.phase('shared lamp preview and state');
    const beforeLampPreview=await state();
@@ -860,7 +869,7 @@ await withSmokeCleanup(async () => {
     return progress.includes('1/1 criteria verified') && progress.includes('phase completed');
   });
   const bobRestoredState = await state('bob');
-  assert.ok(bobRestoredState.objects.some(object => object.id === built.id), 'Bob still sees the project build after restart');
+  assert.ok(bobRestoredState.objects.some(object => object.id === projectBuilt.id), 'Bob still sees the project build after restart');
   assert.equal(Object.hasOwn(bobRestoredState, 'projects'), false, 'the shared state does not expose Alice project data');
   const restoredBobProjectsResponse = await projectRead('bob');
   assert.equal(restoredBobProjectsResponse.status, 200);
@@ -875,12 +884,14 @@ await withSmokeCleanup(async () => {
   await select(returning, restored.objects[0]);
   assert.equal(await returning.page.locator('#edit-size-x').inputValue(), '5');
 
-  alice.graphics.phase('manual removal');
+  alice.graphics.phase('remove linked project build');
+  await select(alice, projectBuilt);
+  await select(returning, projectBuilt);
   await alice.page.locator('#remove').click();
   await alice.page.waitForFunction(() => document.querySelector('#world-message').textContent.includes('removed'));
   await returning.page.waitForFunction(() => document.querySelector('#selection-label').textContent === 'No shape selected');
-  const removedBuildState = await waitForState(snapshot => !snapshot.objects.some(object => object.id === built.id), 'the project build removal to reach shared state');
-  assert.equal(removedBuildState.objects.length, 1);
+  const removedProjectState = await waitForState(snapshot => !snapshot.objects.some(object => object.id === projectBuilt.id), 'the project build removal to reach shared state');
+  assert.equal(removedProjectState.objects.length, 2);
   const waitingProjectResponse = await projectRead('alice', project.id);
   assert.equal(waitingProjectResponse.status, 200);
   const waitingProject = await waitingProjectResponse.json();
@@ -889,14 +900,22 @@ await withSmokeCleanup(async () => {
   assert.equal(waitingProject.progress.phase, 'waiting');
   assert.equal(waitingProject.progress.reason, 'required_object_missing');
   assert.equal(waitingProject.progress.criteria[0].status, 'waiting');
-  assert.ok(waitingProject.progress.criteria[0].missingObjectIds.includes(built.id));
+  assert.ok(waitingProject.progress.criteria[0].missingObjectIds.includes(projectBuilt.id));
   await alice.page.locator('#personal-project-refresh').click();
   await alice.page.waitForFunction(() => {
     const progress = document.querySelector('#personal-project-progress').textContent;
     return progress.includes('0/1 criteria verified') && progress.includes('phase waiting') &&
       document.querySelector('#personal-project-waiting').textContent.includes('required object from a linked group is missing');
   });
-  assert.equal((await state('bob')).objects.length, 1);
+  assert.equal((await state('bob')).objects.length, 2);
+
+  alice.graphics.phase('manual removal');
+  await select(alice, built);
+  await alice.page.locator('#remove').click();
+  await alice.page.waitForFunction(() => document.querySelector('#world-message').textContent.includes('removed'));
+  await returning.page.waitForFunction(() => document.querySelector('#selection-label').textContent === 'No shape selected');
+  const removedBuildState = await waitForState(snapshot => !snapshot.objects.some(object => object.id === built.id), 'the ordinary build removal to reach shared state');
+  assert.equal(removedBuildState.objects.length, 1);
   await select(alice,lamp);await alice.page.locator('#remove').click();
   const removedLamp=await waitForState(snapshot=>snapshot.objects.length===0,'the lamp removal to reach shared state');
   await Promise.all([alice,returning].map(client=>client.page.waitForFunction(revision=>Number(document.querySelector('#revision').textContent.split(' ')[1])>=revision,removedLamp.revision)));
@@ -905,6 +924,7 @@ await withSmokeCleanup(async () => {
     const settings = JSON.parse(await readFile(path.join(dir, id, 'settings.json'), 'utf8'));
     assert.equal(Object.hasOwn(settings, 'token'), false);
   }
+
   alice.graphics.phase('shared island boundary');
   await focus(alice);
   await alice.page.keyboard.down('d');
