@@ -464,7 +464,12 @@ function registerPreviewLampLight(id,object,mesh) {
 function updateAgentBuildPreviewControls() {
   if(!agentBuildPreview)return;
   const current=agentBuildPreview,valid=connected&&settings.threadId===current.threadId&&!current.attempted;
-  current.applyButton.disabled=!valid||busy;current.cancelButton.disabled=!valid||busy;
+  const pending=typeof readPendingPersonalProjectApply==='function'?readPendingPersonalProjectApply():null,choice=current.projectApplySelect?.value;
+  const selectedProjectId=typeof selectedPersonalProjectId==='string'?selectedPersonalProjectId:null;
+  const projectCurrent=!current.projectId||current.projectId===selectedProjectId;
+  current.applyButton.disabled=!valid||busy||Boolean(pending)||!projectCurrent||(Boolean(current.projectApplySelect)&&!choice);
+  current.cancelButton.disabled=!valid||busy;
+  if(current.projectApplySelect)current.applyButton.textContent=choice?.startsWith('criterion:')?'Apply complete group to criterion':choice==='legacy'?'Approve and Apply unlinked':'Choose an Apply target';
 }
 function catalogActionMatchesPreview(design,apply) {
   const exact=(value,keys)=>value&&typeof value==='object'&&!Array.isArray(value)&&Object.keys(value).length===keys.length&&keys.every(key=>Object.hasOwn(value,key));
@@ -483,6 +488,37 @@ function catalogActionMatchesPreview(design,apply) {
     (type!=='sign'||(typeof design.text==='string'&&[...design.text].length<=240&&apply.input.text===design.text))&&
     (type!=='beacon'||(typeof design.name==='string'&&[...design.name].length<=48&&apply.input.name===design.name));
 }
+async function applyAgentBuildPreviewToProject(preview,criterionIndex){
+  const project=personalProjects.find(item=>item.id===preview.projectId),ownerId=personalProjectOwnerId,worldId=personalProjectWorldId,generation=worldConnectionGeneration;
+  if(!project||project.status!=='active'||selectedPersonalProjectId!==project.id||personalProjectMutation||
+     !personalProjectContextIsCurrent(ownerId,worldId,generation)||worldState?.me?.id!==ownerId||worldState?.worldId!==worldId||!Number.isSafeInteger(worldState.catalogVersion)){
+    preview.status.textContent='The selected project or world changed. No project Apply was sent.';preview.attempted=false;updateAgentBuildPreviewControls();return;
+  }
+  if(readPendingPersonalProjectApply(ownerId,worldId)){
+    preview.status.textContent='A previous project Apply is unresolved. Resume or reconcile it before applying another group.';preview.attempted=false;updateAgentBuildPreviewControls();return;
+  }
+  let pending;
+  try{
+    const actions=preview.objects.map(design=>{
+      const input={position:design.position,size:design.size,color:design.color};
+      if(design.direction!==undefined)input.direction=design.direction;
+      if(design.text!==undefined)input.text=design.text;
+      if(design.name!==undefined)input.name=design.name;
+      return {capabilityId:design.objectType,action:'build',input};
+    });
+    const body={operationId:crypto.randomUUID(),worldId,catalogVersion:worldState.catalogVersion,criterionIndex,actions};
+    pending={projectId:project.id,operationId:body.operationId,criterionIndex,body};
+  }catch{preview.status.textContent='The project Apply could not be prepared. No shared-world change was sent.';preview.attempted=false;updateAgentBuildPreviewControls();return;}
+  try{await bridge.decideBuildPreview(preview.previewId,'cancel',preview.threadId);}
+  catch{preview.status.textContent='The old group Apply approval could not be cleared. No project Apply was sent.';preview.attempted=false;updateAgentBuildPreviewControls();return;}
+  if(!personalProjectContextIsCurrent(ownerId,worldId,generation)||selectedPersonalProjectId!==project.id){
+    clearAgentBuildPreview('The project selection changed; no shared-world change was sent.');return;
+  }
+  try{savePendingPersonalProjectApply(ownerId,worldId,pending);}
+  catch{personalProjectMessage='The pending Apply could not be saved safely, so no project change was sent.';clearAgentBuildPreview('Recovery information could not be saved; no shared-world change was sent.');renderPersonalProjects();return;}
+  clearAgentBuildPreview('Submitting the complete group to the selected project criterion…');
+  await submitPendingPersonalProjectApply(pending);
+}
 function showAgentBuildPreview(value, threadId = settings.threadId) {
   const applyPayload=value?.applyPayload,objects=value?.objects;
   if(!value||typeof value.previewId!=='string'||!Array.isArray(objects)||objects.length<1||objects.length>32||(applyPayload&&(objects.length!==1||!catalogActionMatchesPreview(objects[0],applyPayload)))||typeof threadId!=='string'||!scene) { addMessage('The agent preview could not be displayed, so it cannot be approved.','error');return false; }
@@ -499,11 +535,25 @@ function showAgentBuildPreview(value, threadId = settings.threadId) {
     }
   } catch(error){clearPreviewLampLights(lampIds);for(const mesh of meshes){scene.remove(mesh);disposeGroup(mesh);}addMessage('The agent preview could not be displayed: '+error.message,'error');return false;}
   const card=addMessage('The agent proposes '+objects.length+' shapes. Does the complete set look right?','system');
-  const status=document.createElement('p');status.textContent='Amber shapes are local previews only; nothing has changed on the server.';
+  const status=document.createElement('p');status.textContent='Amber shapes are local previews only; nothing has changed on the server.';card.append(status);
+  const ownerId=typeof personalProjectOwnerId==='string'?personalProjectOwnerId:null,worldId=typeof personalProjectWorldId==='string'?personalProjectWorldId:null;
+  const list=typeof personalProjects!=='undefined'?personalProjects:[],selectedId=typeof selectedPersonalProjectId==='string'?selectedPersonalProjectId:null;
+  const project=!applyPayload?list.find(item=>item.id===selectedId&&item.status==='active'&&item.ownerId===ownerId&&item.worldId===worldId):null;
+  let projectApplySelect=null;
+  if(project){
+    status.textContent='Amber shapes are local previews only. Choose an unlinked Apply or the project criterion this complete group will satisfy.';
+    const label=document.createElement('label');label.textContent='Choose how to apply this complete group';
+    projectApplySelect=document.createElement('select');projectApplySelect.setAttribute('aria-label','Apply target for the complete group');
+    const choose=document.createElement('option');choose.value='';choose.textContent='Choose an Apply target';projectApplySelect.append(choose);
+    const legacy=document.createElement('option');legacy.value='legacy';legacy.textContent='Apply without linking to a project';projectApplySelect.append(legacy);
+    for(const [index,criterion] of project.criteria.entries()){const option=document.createElement('option');option.value='criterion:'+index;option.textContent='Criterion '+(index+1)+': '+criterion;projectApplySelect.append(option);}
+    projectApplySelect.addEventListener('change',updateAgentBuildPreviewControls);
+    card.append(label);card.append(projectApplySelect);
+  }
   const applyButton=document.createElement('button');applyButton.type='button';applyButton.textContent='Approve and Apply';
   const cancelButton=document.createElement('button');cancelButton.type='button';cancelButton.textContent='Cancel';
-  card.append(status);card.append(applyButton);card.append(cancelButton);
-  const preview={previewId:value.previewId,threadId,meshes,lampIds,card,status,applyButton,cancelButton,applyPayload,attempted:false};agentBuildPreview=preview;
+  card.append(applyButton);card.append(cancelButton);
+  const preview={previewId:value.previewId,threadId,meshes,lampIds,card,status,applyButton,cancelButton,applyPayload,projectId:project?.id||null,projectApplySelect,objects,attempted:false};agentBuildPreview=preview;
   updateWorldLighting();
   cancelButton.addEventListener('click',async()=>{
     if(agentBuildPreview!==preview||preview.attempted)return;
@@ -514,6 +564,13 @@ function showAgentBuildPreview(value, threadId = settings.threadId) {
   });
   applyButton.addEventListener('click',async()=>{
     if(agentBuildPreview!==preview||preview.attempted||busy||!connected||settings.threadId!==preview.threadId)return;
+    if(preview.projectApplySelect&&preview.projectApplySelect.value!==''&&preview.projectApplySelect.value!=='legacy'){
+      const criterionIndex=Number(preview.projectApplySelect.value.slice('criterion:'.length));
+      if(!preview.projectApplySelect.value.startsWith('criterion:')||!Number.isSafeInteger(criterionIndex)||criterionIndex<0)return;
+      preview.attempted=true;updateAgentBuildPreviewControls();await applyAgentBuildPreviewToProject(preview,criterionIndex);return;
+    }
+    if(preview.projectApplySelect&&preview.projectApplySelect.value!=='legacy')return;
+    if(typeof readPendingPersonalProjectApply==='function'&&readPendingPersonalProjectApply()){preview.status.textContent='A previous project Apply is unresolved. Reconcile it before applying another group.';updateAgentBuildPreviewControls();return;}
     preview.attempted=true;updateAgentBuildPreviewControls();
     if(preview.applyPayload){
       const generation=settingsGeneration;
@@ -1031,7 +1088,32 @@ async function pollAfterRemoval(afterSequence,generation) {
 }
 const personalProjectIdPattern=/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 const personalProjectSelectionKey='tus.personal-project-selection';
+const personalProjectApplyPrefix='tus.personal-project-apply:';
 let personalProjects=[],personalProjectOwnerId=null,personalProjectWorldId=null,selectedPersonalProjectId=null;
+function personalProjectApplyKey(ownerId,worldId){return personalProjectApplyPrefix+encodeURIComponent(ownerId)+':'+encodeURIComponent(worldId);}
+function validPendingPersonalProjectApply(value,ownerId,worldId){
+  const body=value?.body;
+  return value&&Object.keys(value).sort().join(',')==='body,criterionIndex,operationId,projectId'&&
+    typeof value.projectId==='string'&&personalProjectIdPattern.test(value.projectId)&&typeof value.operationId==='string'&&personalProjectIdPattern.test(value.operationId)&&
+    Number.isSafeInteger(value.criterionIndex)&&value.criterionIndex>=0&&body&&Object.keys(body).sort().join(',')==='actions,catalogVersion,criterionIndex,operationId,worldId'&&
+    body.operationId===value.operationId&&body.worldId===worldId&&Number.isSafeInteger(body.catalogVersion)&&body.catalogVersion>0&&body.criterionIndex===value.criterionIndex&&
+    Array.isArray(body.actions)&&body.actions.length>=1&&body.actions.length<=32&&body.actions.every(action=>action&&Object.keys(action).sort().join(',')==='action,capabilityId,input'&&
+      typeof action.capabilityId==='string'&&action.action==='build'&&action.input&&typeof action.input==='object'&&!Array.isArray(action.input));
+}
+function readPendingPersonalProjectApply(ownerId=personalProjectOwnerId,worldId=personalProjectWorldId){
+  if(typeof ownerId!=='string'||!ownerId||typeof worldId!=='string'||!worldId)return null;
+  try{const raw=localStorage.getItem(personalProjectApplyKey(ownerId,worldId));if(!raw)return null;const value=JSON.parse(raw);return validPendingPersonalProjectApply(value,ownerId,worldId)?value:{invalid:true};}
+  catch{return {invalid:true};}
+}
+function savePendingPersonalProjectApply(ownerId,worldId,value){localStorage.setItem(personalProjectApplyKey(ownerId,worldId),JSON.stringify(value));}
+function clearPendingPersonalProjectApply(ownerId,worldId){try{localStorage.removeItem(personalProjectApplyKey(ownerId,worldId));}catch{}}
+function personalProjectApplyReceiptMatches(result,pending){
+  return result?.projectId===pending.projectId&&result.operationId===pending.operationId&&Number.isSafeInteger(result.revision)&&result.revision>=0&&
+    Array.isArray(result.objectIds)&&result.objectIds.length===pending.body.actions.length&&result.objectIds.every(id=>typeof id==='string'&&id.length>0);
+}
+function personalProjectOperationMatches(project,pending){
+  return project?.operations?.some(operation=>operation.id===pending.operationId&&operation.criterionIndex===pending.criterionIndex&&operation.objectIds.length===pending.body.actions.length)===true;
+}
 let personalProjectReadSequence=0,personalProjectsLoading=false,personalProjectLoadAttempted=false,personalProjectMutation=null;
 let personalProjectMessage='Connect to a world to view saved projects.';
 function readPersonalProjectSelection(){
@@ -1081,12 +1163,25 @@ function renderPersonalProjects(){
     $('personal-project-goal-display').textContent=selected.goal;
     $('personal-project-criteria-display').replaceChildren(...selected.criteria.map(text=>{const item=document.createElement('li');item.textContent=text;return item;}));
     const operations=selected.operations.length,objects=selected.operations.reduce((total,operation)=>total+operation.objectIds.length,0);
-    $('personal-project-progress').textContent=operations+' confirmed Apply operation'+(operations===1?'':'s')+'; '+objects+' shared object'+(objects===1?'':'s')+' created. Criteria completion is not reported by the server.';
-    $('personal-project-waiting').textContent=selected.status==='cancelled'?'This project is cancelled; no further project actions are accepted.':'The server has not reported a waiting reason.';
+    const legacy=selected.operations.filter(operation=>!Number.isSafeInteger(operation.criterionIndex)).length,progress=selected.progress;
+    const phase=['designing','executing','waiting','completed','cancelled'].includes(progress?.phase)?progress.phase:null;
+    const criteriaProgress=Array.isArray(progress?.criteria)&&progress.criteria.length===selected.criteria.length?progress.criteria:null;
+    const steps=Array.isArray(progress?.steps)?progress.steps:null;
+    if(phase&&criteriaProgress&&steps){
+      const completeGroups=steps.filter(step=>step?.status==='verified').length,verified=criteriaProgress.filter(item=>item?.status==='verified').length;
+      $('personal-project-progress').textContent=completeGroups+' complete linked group'+(completeGroups===1?'':'s')+'; '+verified+'/'+selected.criteria.length+' criteria verified; '+legacy+' legacy unlinked operation'+(legacy===1?'':'s')+' not counted; phase '+phase+'.';
+    }else $('personal-project-progress').textContent=operations+' confirmed Apply operation'+(operations===1?'':'s')+'; '+objects+' shared object'+(objects===1?'':'s')+' created. Criteria completion is not reported by this server response.';
+    $('personal-project-waiting').textContent=selected.status==='cancelled'?'This project is cancelled; no further project actions are accepted.':progress?.reason==='required_object_missing'?'A required object from a linked group is missing.':phase==='waiting'?'A complete linked group is still required.':'The server has not reported a waiting reason.';
   }else{
     $('personal-project-status').textContent='';$('personal-project-goal-display').textContent='';
     $('personal-project-criteria-display').replaceChildren();$('personal-project-progress').textContent='';$('personal-project-waiting').textContent='';
   }
+  const pending=readPendingPersonalProjectApply(),resume=$('personal-project-resume-apply');
+  const pendingForSelected=Boolean(selected&&pending&&!pending.invalid&&pending.projectId===selected.id);
+  if(selected&&pending?.invalid)$('personal-project-progress').textContent+=' Recovery data is unavailable; inspect the world before another Apply.';
+  else if(pendingForSelected)$('personal-project-progress').textContent+=' Apply outcome is unknown; resume the same operation to reconcile safely.';
+  resume.hidden=!pendingForSelected;resume.disabled=!pendingForSelected||selected?.status!=='active'||Boolean(personalProjectMutation);
+  if(pendingForSelected)resume.textContent='Resume same Apply for criterion '+(pending.criterionIndex+1);
   $('personal-project-message').textContent=personalProjectMessage;
   $('personal-project-goal').disabled=Boolean(personalProjectMutation);
   $('personal-project-criteria').disabled=Boolean(personalProjectMutation);
@@ -1094,6 +1189,7 @@ function renderPersonalProjects(){
   $('personal-project-refresh').disabled=!personalProjectOwnerId||!personalProjectWorldId||personalProjectsLoading||Boolean(personalProjectMutation);
   select.disabled=!personalProjectOwnerId||!personalProjects.length||Boolean(personalProjectMutation);
   $('personal-project-cancel').disabled=!selected||selected.status!=='active'||Boolean(personalProjectMutation);
+  updateAgentBuildPreviewControls();
 }
 async function refreshPersonalProjects(){
   const ownerId=personalProjectOwnerId,worldId=personalProjectWorldId,generation=worldConnectionGeneration;
@@ -1114,11 +1210,38 @@ async function refreshPersonalProjects(){
     if(saved&&!savedMatches)try{localStorage.removeItem(personalProjectSelectionKey);}catch{}
     if(selectedPersonalProjectId)savePersonalProjectSelection();
     personalProjectMessage=personalProjects.length?'Saved projects loaded from the server.':'No saved projects yet.';
+    const pending=readPendingPersonalProjectApply(ownerId,worldId);
+    if(pending&&!pending.invalid&&result.projects.some(project=>personalProjectOperationMatches(project,pending))){
+      clearPendingPersonalProjectApply(ownerId,worldId);personalProjectMessage='A previously submitted project Apply is confirmed by the server.';
+    }
   }catch{
     if(isCurrent())personalProjectMessage='Saved projects could not be loaded. Refresh to try again.';
   }finally{
     if(sequence===personalProjectReadSequence){personalProjectsLoading=false;renderPersonalProjects();}
   }
+}
+async function submitPendingPersonalProjectApply(pending){
+  const ownerId=personalProjectOwnerId,worldId=personalProjectWorldId,generation=worldConnectionGeneration;
+  if(!ownerId||!worldId||pending?.invalid||!validPendingPersonalProjectApply(pending,ownerId,worldId)||personalProjectMutation)return;
+  const mutation={};personalProjectMutation=mutation;personalProjectMessage='Submitting the approved complete group…';renderPersonalProjects();
+  let confirmed=false;
+  try{
+    const result=await request('/projects/'+pending.projectId+'/apply','POST',pending.body);
+    if(!personalProjectApplyReceiptMatches(result,pending))throw new Error('invalid project Apply receipt');
+    confirmed=true;clearPendingPersonalProjectApply(ownerId,worldId);
+    if(personalProjectContextIsCurrent(ownerId,worldId,generation))personalProjectMessage='The complete group was recorded for the selected criterion.';
+  }catch{
+    if(personalProjectContextIsCurrent(ownerId,worldId,generation)&&personalProjectMutation===mutation)
+      personalProjectMessage='The Apply outcome is unknown. Refresh projects or resume the same Apply; no new operation was created.';
+  }finally{
+    if(personalProjectMutation===mutation){personalProjectMutation=null;if(personalProjectContextIsCurrent(ownerId,worldId,generation))renderPersonalProjects();}
+  }
+  if(confirmed&&personalProjectContextIsCurrent(ownerId,worldId,generation))await refreshPersonalProjects();
+}
+async function resumePendingPersonalProjectApply(){
+  const pending=readPendingPersonalProjectApply(),project=personalProjects.find(item=>item.id===selectedPersonalProjectId);
+  if(!pending||pending.invalid||!project||project.status!=='active'||pending.projectId!==project.id)return;
+  await submitPendingPersonalProjectApply(pending);
 }
 function syncPersonalProjectContext(state){
   const ownerId=state?.me?.id,worldId=state?.worldId;
@@ -1184,6 +1307,7 @@ $('personal-project-select').addEventListener('change',()=>{
 });
 $('personal-project-refresh').addEventListener('click',refreshPersonalProjects);
 $('personal-project-cancel').addEventListener('click',cancelSelectedPersonalProject);
+$('personal-project-resume-apply').addEventListener('click',resumePendingPersonalProjectApply);
 renderPersonalProjects();
 const positionKeyCoordinate = value => value === PLAYER_BOUNDARY ? 'edge+' : value === -PLAYER_BOUNDARY ? 'edge-' : value.toFixed(2);
 function positionKey(position) { return `${positionKeyCoordinate(position.x)},${position.y.toFixed(8)},${positionKeyCoordinate(position.z)}`; }
