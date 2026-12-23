@@ -475,6 +475,7 @@ function updateAgentBuildPreviewControls() {
   if(current.projectApplySelect)current.applyButton.textContent=choice?.startsWith('criterion:')?'Apply complete group to criterion':choice==='legacy'?'Approve and Apply unlinked':'Choose an Apply target';
 }
 function catalogActionMatchesPreview(design,apply) {
+  const worldId=/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
   const exact=(value,keys)=>value&&typeof value==='object'&&!Array.isArray(value)&&Object.keys(value).length===keys.length&&keys.every(key=>Object.hasOwn(value,key));
   const vectorMatches=(a,b,size=false)=>exact(a,['x','y','z'])&&exact(b,['x','y','z'])&&['x','y','z'].every(axis=>Number.isFinite(a[axis])&&a[axis]===b[axis]&&(size?a[axis]>=.25&&a[axis]<=50:Math.abs(a[axis])<=1000));
   if(design?.kind==='button_lamp_rule'){
@@ -501,7 +502,6 @@ function catalogActionMatchesPreview(design,apply) {
   const shape=SHAPE_TYPES.includes(type);
   const fields=['position','size','color',...(shape?['direction']:[]),...(type==='sign'?['text']:[]),...(type==='beacon'?['name']:[])];
   const previewKeys=['objectType',...fields];
-  const worldId=/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
   return exact(design,previewKeys)&&exact(apply,['worldId','catalogVersion','capabilityId','action','input'])&&
     worldId.test(apply.worldId)&&Number.isSafeInteger(apply.catalogVersion)&&apply.catalogVersion>0&&apply.capabilityId===type&&apply.action==='build'&&
     exact(apply.input,fields)&&vectorMatches(design.position,apply.input.position)&&vectorMatches(design.size,apply.input.size,true)&&
