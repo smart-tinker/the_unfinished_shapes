@@ -1314,7 +1314,7 @@ test('blueprint v2 stays private, checks direct Apply capabilities, and survives
  const firstCopyBefore=firstReceipt.objectIds.map(id=>beforeRestart.objects.find(object=>object.id===id));
  assert.equal(firstCopyBefore[1].targetId,firstCopyBefore[0].id);
  await app.shutdown();
- app=await createWorldServer({dataPath:f.dataPath,users:testUsers,port:0});await app.start();
+ app=await createWorldServer({dataPath:f.dataPath,users,port:0});await app.start();
  t.after(async()=>{if(app.listening)await app.shutdown();});
  url='http://127.0.0.1:'+app.address().port;
  const savedBeforeReplay=await readFile(f.dataPath,'utf8');
