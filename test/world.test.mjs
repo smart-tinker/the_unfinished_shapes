@@ -1,12 +1,12 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {emptyWorld,applyCommand,applyWorldActions,applyBlueprintPlacement,createWorldBlueprint,previewBlueprintPlacement,validateWorld,migrateWorld,validateCatalog,worldCatalog,worldSchema,previewWorldAction,applyWorldAction,mechanics} from '../src/world.mjs';
+import {emptyWorld,applyCommand,applyWorldActions,applyBlueprintPlacement,createWorldBlueprint,createWorldBlueprintVersion,previewBlueprintPlacement,validateWorld,migrateWorld,validateCatalog,worldCatalog,worldSchema,previewWorldAction,applyWorldAction,mechanics} from '../src/world.mjs';
 const builder={id:'alice',role:'builder'};
 const build={type:'build',objectType:'block',position:{x:0,y:1,z:0}};
 
 test('version-three worlds have distinct persisted identity and migrate legacy mechanics without loss',()=>{
  const first=emptyWorld(),second=emptyWorld();
- assert.equal(first.version,5);assert.equal(first.catalogVersion,1);assert.deepEqual(first.projects,[]);assert.deepEqual(first.blueprints,[]);assert.notEqual(first.worldId,second.worldId);
+ assert.equal(first.version,6);assert.equal(first.catalogVersion,1);assert.deepEqual(first.projects,[]);assert.deepEqual(first.blueprints,[]);assert.notEqual(first.worldId,second.worldId);
  assert.deepEqual(first.catalog.map(item=>item.id),mechanics);
  const objects=[
   ...['block','bridge','port','door','gate','button','lamp'].map(objectType=>({objectType,position:{x:0,y:1,z:0},size:{x:2,y:2,z:2},color:'#123456'})),
@@ -19,7 +19,7 @@ test('version-three worlds have distinct persisted identity and migrate legacy m
  const withPlayer=applyCommand(world,builder,{type:'move',position:{x:3,y:0,z:4}}).state;
  const legacy={...withPlayer,version:1};delete legacy.worldId;delete legacy.catalogVersion;delete legacy.catalog;
  const migrated=migrateWorld(legacy);
- assert.equal(migrated.version,5);assert.equal(migrated.catalogVersion,1);assert.deepEqual(migrated.projects,[]);assert.deepEqual(migrated.blueprints,[]);assert.notEqual(migrated.worldId,first.worldId);
+ assert.equal(migrated.version,6);assert.equal(migrated.catalogVersion,1);assert.deepEqual(migrated.projects,[]);assert.deepEqual(migrated.blueprints,[]);assert.notEqual(migrated.worldId,first.worldId);
  assert.equal(migrated.revision,withPlayer.revision);assert.deepEqual(migrated.objects,withPlayer.objects);
  assert.deepEqual(migrated.players,withPlayer.players);assert.deepEqual(migrated.lighting,withPlayer.lighting);
  assert.equal(migrateWorld(migrated).worldId,migrated.worldId);validateWorld(migrated);
@@ -55,7 +55,7 @@ test('legacy default catalog gains the button action once while a custom catalog
  const custom={...legacy,catalogVersion:7,catalog:[{id:'button',actions:['build']},{id:'lamp',actions:['build']}]};
  const preserved=migrateWorld(custom);
  assert.deepEqual(preserved.catalog,custom.catalog);assert.equal(preserved.catalogVersion,7);
- assert.equal(preserved.version,5);assert.deepEqual(preserved.blueprints,[]);
+ assert.equal(preserved.version,6);assert.deepEqual(preserved.blueprints,[]);
 });
 
 test('button lamp rule uses a typed catalog preview and remains outside project Apply',()=>{
@@ -98,7 +98,7 @@ test('version two migration preserves its world identity and all existing shared
  const v2=emptyWorld();v2.version=2;delete v2.projects;
  v2.revision=4;v2.objects=[{id:'legacy',type:'port',position:{x:1,y:0,z:2},size:{x:12,y:1,z:8},color:'#abcdef',ownerId:'alice',blocksMovement:true,supportsPlayer:true}];
  const migrated=migrateWorld(v2);
- assert.equal(migrated.version,5);assert.equal(migrated.worldId,v2.worldId);assert.equal(migrated.catalogVersion,v2.catalogVersion);
+ assert.equal(migrated.version,6);assert.equal(migrated.worldId,v2.worldId);assert.equal(migrated.catalogVersion,v2.catalogVersion);
  assert.equal(migrated.revision,4);assert.deepEqual(migrated.objects,v2.objects);assert.deepEqual(migrated.projects,[]);assert.deepEqual(migrated.blueprints,[]);
 });
 test('catalog validation rejects malformed and duplicate capabilities',()=>{
@@ -679,6 +679,39 @@ test('blueprint v1 copies internal button links with fresh IDs and rotated geome
  assert.equal(second.result.revision,first.result.revision+1);
  validateWorld(second.state);
 });
+test('blueprint v2 appends an immutable snapshot and returns version-scoped placement evidence',()=>{
+ let state=emptyWorld();
+ const built=applyCommand(state,builder,{type:'build_group',objects:[
+  {objectType:'block',position:{x:0,y:0,z:0},size:{x:2,y:2,z:2},color:'#123456'},
+  {objectType:'block',position:{x:2,y:0,z:0},size:{x:2,y:2,z:2},color:'#123456'},
+ ]});
+ state=built.state;
+ const v1=createWorldBlueprint(state,builder,{worldId:state.worldId,catalogVersion:state.catalogVersion,
+  expectedRevision:state.revision,objectIds:built.result.objects.map(object=>object.id)});
+ const copy=applyBlueprintPlacement(v1.state,builder,v1.result,{operationId:'11111111-1111-4111-8111-111111111111',
+  worldId:state.worldId,catalogVersion:state.catalogVersion,blueprintVersion:1,anchor:{x:10,y:0,z:10},rotation:0});
+ const oldCopy=copy.result.objectIds.map(id=>copy.state.objects.find(object=>object.id===id));
+ const extra=applyCommand(copy.state,builder,{type:'build',objectType:'block',position:{x:4,y:0,z:0}}).state.objects.at(-1);
+ const beforeV1=structuredClone(copy.state.blueprints[0]);
+ const v2=createWorldBlueprintVersion(copy.state,builder,copy.state.blueprints[0],{
+  worldId:state.worldId,catalogVersion:state.catalogVersion,expectedRevision:copy.state.revision,
+  expectedBlueprintVersion:1,objectIds:[...built.result.objects.map(object=>object.id),extra.id]});
+ assert.equal(v2.result.version,2);assert.equal(v2.result.members.length,3);
+ assert.deepEqual(v2.state.blueprints[0].members,beforeV1.members);
+ assert.equal(v2.state.blueprints[0].versions.length,1);
+ assert.equal(v2.state.blueprints[0].versions[0].version,2);
+ assert.throws(()=>createWorldBlueprintVersion(v2.state,builder,v2.state.blueprints[0],{
+  worldId:state.worldId,catalogVersion:state.catalogVersion,expectedRevision:v2.state.revision,
+  expectedBlueprintVersion:1,objectIds:[...built.result.objects.map(object=>object.id),extra.id]}),{code:'stale_version'});
+ const placed=applyBlueprintPlacement(v2.state,builder,v2.state.blueprints[0],{
+  operationId:'22222222-2222-4222-8222-222222222222',worldId:state.worldId,catalogVersion:state.catalogVersion,
+  blueprintVersion:2,anchor:{x:20,y:0,z:20},rotation:0});
+ assert.equal(placed.result.objectIds.length,3);assert.equal(placed.evidence.blueprintVersion,2);
+ assert.deepEqual(placed.evidence.objectIds,placed.result.objectIds);
+ assert.deepEqual(placed.result.objectIds.slice(0,2).map(id=>placed.state.objects.find(object=>object.id===id).position),
+  [{x:20,y:0,z:20},{x:22,y:0,z:20}]);
+ assert.deepEqual(copy.result.objectIds.map(id=>placed.state.objects.find(object=>object.id===id)),oldCopy);
+});
 test('blueprint capture and placement fail closed for foreign sources, external links, stale data, and missing capabilities',()=>{
  let state=emptyWorld();
  const ownBuild=applyCommand(state,builder,{...build});state=ownBuild.state;const own=ownBuild.result.object;
@@ -741,7 +774,7 @@ test('version-four migration preserves projects and world data while adding an e
   criteria:['Keep the placed block'],status:'active',revision:0,operations:[]};
  const legacy={...built.state,projects:[project],players:[{id:'alice',position:{x:2,y:0,z:3},velocityY:0}]};
  const migrated=migrateWorld(legacy);
- assert.equal(migrated.version,5);assert.equal(migrated.worldId,legacy.worldId);assert.equal(migrated.revision,legacy.revision);
+ assert.equal(migrated.version,6);assert.equal(migrated.worldId,legacy.worldId);assert.equal(migrated.revision,legacy.revision);
  assert.deepEqual(migrated.objects,legacy.objects);assert.deepEqual(migrated.players,legacy.players);
  assert.deepEqual(migrated.projects,legacy.projects);assert.deepEqual(migrated.blueprints,[]);
 });

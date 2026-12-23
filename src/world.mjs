@@ -70,7 +70,7 @@ function validateLighting(value) {
   if (!exactKeys(value,['version','ambientIntensity','sunIntensity']) || !Number.isSafeInteger(value.version) || value.version < 0 ||
       !inRange(value.ambientIntensity,0,4) || !inRange(value.sunIntensity,0,5)) fail('invalid_state','Invalid saved world lighting.',500);
 }
-export function emptyWorld() { return { version: 5, worldId: randomUUID(), catalogVersion: 1, catalog: defaultCatalog(), revision: 0, lighting:defaultLighting(), objects: [], players: [], projects: [], blueprints: [] }; }
+export function emptyWorld() { return { version: 6, worldId: randomUUID(), catalogVersion: 1, catalog: defaultCatalog(), revision: 0, lighting:defaultLighting(), objects: [], players: [], projects: [], blueprints: [] }; }
 export function migrateWorld(state) {
   if (state?.version === 1) return migrateWorld(validateWorld({...state,version:2,worldId:randomUUID(),catalogVersion:1,catalog:defaultCatalog()}));
   if (state?.version === 2) return migrateWorld({...validateWorld(state),version:3,projects:[]});
@@ -81,7 +81,16 @@ export function migrateWorld(state) {
       migrated.catalog=defaultCatalog();
       migrated.catalogVersion++;
     }
-    return validateWorld({...migrated,version:5,blueprints:[]});
+    return migrateWorld({...migrated,version:5,blueprints:[]});
+  }
+  if (state?.version === 5) {
+    const migrated=validateWorld(state);
+    return validateWorld({...migrated,version:6,blueprints:migrated.blueprints.map(blueprint=>({
+      ...blueprint,
+      placements:blueprint.placements.map(placement=>({blueprintVersion:1,...placement})),
+      versions:[],
+      verificationEvidence:[],
+    }))});
   }
   return validateWorld(state);
 }
@@ -112,7 +121,7 @@ function validateProject(project, worldId, worldRevision) {
   }
 }
 export function validateWorld(state) {
-  if (!state || ![1,2,3,4,5].includes(state.version) || (state.version >= 2 && (typeof state.worldId !== 'string' || !worldIdPattern.test(state.worldId) || !Number.isSafeInteger(state.catalogVersion) || state.catalogVersion < 1 || !validCatalog(state.catalog))) ||
+  if (!state || ![1,2,3,4,5,6].includes(state.version) || (state.version >= 2 && (typeof state.worldId !== 'string' || !worldIdPattern.test(state.worldId) || !Number.isSafeInteger(state.catalogVersion) || state.catalogVersion < 1 || !validCatalog(state.catalog))) ||
       (state.version >= 3 && (!Array.isArray(state.projects) || state.projects.length > 1000)) ||
       (state.version >= 5 && (!Array.isArray(state.blueprints) || state.blueprints.length > 1000)) ||
       !Number.isSafeInteger(state.revision) || state.revision < 0 || !Array.isArray(state.objects) || state.objects.length > 5000 || !Array.isArray(state.players) || state.players.length > 1000) fail('invalid_state', 'Invalid saved world. Refusing to overwrite it.', 500);
@@ -184,7 +193,7 @@ export function validateWorld(state) {
   if (state.version >= 5) {
     const blueprintIds = new Set();
     for (const blueprint of state.blueprints) {
-      validateBlueprint(blueprint,state.worldId,state.revision);
+      validateBlueprint(blueprint,state.worldId,state.revision,state.version);
       if (blueprintIds.has(blueprint.id)) fail('invalid_state','Duplicate saved blueprint.',500);
       blueprintIds.add(blueprint.id);
     }
@@ -336,38 +345,74 @@ function validBlueprintMember(member) {
         typeof member.link.targetLocalId==='string' && Number.isSafeInteger(member.link.durationSeconds) &&
         member.link.durationSeconds>=1 && member.link.durationSeconds<=maxButtonRuleDurationSeconds && typeof member.link.enabled==='boolean'))));
 }
-function validateBlueprint(blueprint,worldId,worldRevision) {
-  const keys=['id','version','sourceWorldId','ownerId','sourceRevision','requiredCapabilities','members','placements'];
-  if (!exactKeys(blueprint,keys) || typeof blueprint.id!=='string' || !worldIdPattern.test(blueprint.id) ||
-      blueprint.version!==1 || blueprint.sourceWorldId!==worldId ||
-      typeof blueprint.ownerId!=='string' || !/^[a-zA-Z0-9_-]{1,64}$/.test(blueprint.ownerId) ||
-      !Number.isSafeInteger(blueprint.sourceRevision) || blueprint.sourceRevision<0 || blueprint.sourceRevision>worldRevision ||
-      !Array.isArray(blueprint.members) || blueprint.members.length<1 || blueprint.members.length>32 ||
-      !Array.isArray(blueprint.requiredCapabilities) || !Array.isArray(blueprint.placements) || blueprint.placements.length>1000)
-    fail('invalid_state','Invalid saved blueprint.',500);
+function blueprintVersionSnapshot(blueprint,version) {
+  if (version===1) return {version:1,sourceRevision:blueprint.sourceRevision,requiredCapabilities:blueprint.requiredCapabilities,members:blueprint.members};
+  return blueprint.versions?.find(snapshot=>snapshot.version===version)??null;
+}
+function validateBlueprintSnapshot(snapshot,worldId,worldRevision) {
+  if (!snapshot || !Number.isSafeInteger(snapshot.sourceRevision) || snapshot.sourceRevision<0 || snapshot.sourceRevision>worldRevision ||
+      !Array.isArray(snapshot.members) || snapshot.members.length<1 || snapshot.members.length>32 ||
+      !Array.isArray(snapshot.requiredCapabilities))
+    fail('invalid_state','Invalid saved blueprint version.',500);
   const localIds=new Set();
-  for (const member of blueprint.members) {
+  for (const member of snapshot.members) {
     if (!validBlueprintMember(member) || localIds.has(member.localId)) fail('invalid_state','Invalid saved blueprint member.',500);
     localIds.add(member.localId);
   }
-  for (const member of blueprint.members) if (member.link) {
-    const target=blueprint.members.find(item=>item.localId===member.link.targetLocalId);
+  for (const member of snapshot.members) if (member.link) {
+    const target=snapshot.members.find(item=>item.localId===member.link.targetLocalId);
     const expected=member.link.kind==='button_lamp_rule'?'lamp':'door';
     if (!target || (expected==='lamp' ? target.objectType!=='lamp' : !['door','gate'].includes(target.objectType)))
       fail('invalid_state','Invalid saved blueprint link.',500);
   }
-  if (JSON.stringify(blueprint.requiredCapabilities)!==JSON.stringify(blueprintRequirements(blueprint.members)))
+  if (JSON.stringify(snapshot.requiredCapabilities)!==JSON.stringify(blueprintRequirements(snapshot.members)))
     fail('invalid_state','Invalid saved blueprint capabilities.',500);
-  const operationIds=new Set();
+}
+function validateBlueprint(blueprint,worldId,worldRevision,saveVersion) {
+  const versioned=saveVersion>=6;
+  const keys=['id','version','sourceWorldId','ownerId','sourceRevision','requiredCapabilities','members','placements',
+    ...(versioned?['versions','verificationEvidence']:[])];
+  if (!exactKeys(blueprint,keys) || typeof blueprint.id!=='string' || !worldIdPattern.test(blueprint.id) ||
+      blueprint.version!==1 || blueprint.sourceWorldId!==worldId ||
+      typeof blueprint.ownerId!=='string' || !/^[a-zA-Z0-9_-]{1,64}$/.test(blueprint.ownerId) ||
+      !Array.isArray(blueprint.placements) || blueprint.placements.length>1000 ||
+      (versioned&&(!Array.isArray(blueprint.versions)||blueprint.versions.length>999||
+        !Array.isArray(blueprint.verificationEvidence)||blueprint.verificationEvidence.length>1000)))
+    fail('invalid_state','Invalid saved blueprint.',500);
+  validateBlueprintSnapshot(blueprint,worldId,worldRevision);
+  const versions=new Set([1]);let previousVersion=1;
+  if (versioned) for (const snapshot of blueprint.versions) {
+    if (!exactKeys(snapshot,['version','sourceRevision','requiredCapabilities','members']) || snapshot.version!==previousVersion+1)
+      fail('invalid_state','Invalid saved blueprint version.',500);
+    validateBlueprintSnapshot(snapshot,worldId,worldRevision);
+    versions.add(snapshot.version);previousVersion=snapshot.version;
+  }
+  const operationIds=new Map();
   for (const placement of blueprint.placements) {
-    if (!exactKeys(placement,['operationId','fingerprint','revision','objectIds']) || typeof placement.operationId!=='string' ||
-        !worldIdPattern.test(placement.operationId) || operationIds.has(placement.operationId) ||
+    const blueprintVersion=versioned?placement.blueprintVersion:1;
+    const snapshot=blueprintVersionSnapshot(blueprint,blueprintVersion);
+    const placementKeys=versioned?['blueprintVersion','operationId','fingerprint','revision','objectIds']:
+      ['operationId','fingerprint','revision','objectIds'];
+    if (!exactKeys(placement,placementKeys) || !versions.has(blueprintVersion) ||
+        typeof placement.operationId!=='string' || !worldIdPattern.test(placement.operationId) || operationIds.has(placement.operationId) ||
         typeof placement.fingerprint!=='string' || !/^[a-f0-9]{64}$/.test(placement.fingerprint) ||
         !Number.isSafeInteger(placement.revision) || placement.revision<1 || placement.revision>worldRevision ||
-        !Array.isArray(placement.objectIds) || placement.objectIds.length!==blueprint.members.length ||
+        !Array.isArray(placement.objectIds) || placement.objectIds.length!==snapshot.members.length ||
         placement.objectIds.some(id=>typeof id!=='string'||!worldIdPattern.test(id)) || new Set(placement.objectIds).size!==placement.objectIds.length)
       fail('invalid_state','Invalid saved blueprint placement.',500);
-    operationIds.add(placement.operationId);
+    operationIds.set(placement.operationId,placement);
+  }
+  if (versioned) {
+    const evidenceIds=new Set();
+    for (const evidence of blueprint.verificationEvidence) {
+      const placement=operationIds.get(evidence.operationId);
+      if (!exactKeys(evidence,['blueprintVersion','operationId','revision','objectIds']) ||
+          typeof evidence.operationId!=='string' || evidenceIds.has(evidence.operationId) ||
+          !placement || evidence.blueprintVersion!==placement.blueprintVersion || evidence.revision!==placement.revision ||
+          JSON.stringify(evidence.objectIds)!==JSON.stringify(placement.objectIds))
+        fail('invalid_state','Invalid saved blueprint verification evidence.',500);
+      evidenceIds.add(evidence.operationId);
+    }
   }
 }
 function requireBlueprintOwner(blueprint,actor) {
@@ -416,16 +461,18 @@ function validateBlueprintCapture(state,actor,input) {
   if (input.catalogVersion!==state.catalogVersion) fail('stale_version','The world catalog changed. Read it again before saving.',409);
   if (input.expectedRevision!==state.revision) fail('stale_version','The world changed. Read it again before saving.',409);
 }
-export function createWorldBlueprint(state,actor,input,catalog=state.catalog) {
-  validateBlueprintCapture(state,actor,input);
-  if (state.blueprints.length>=1000) fail('blueprint_capacity','Blueprint capacity reached.',409);
-  const selectedObjects=input.objectIds.map(id=>state.objects.find(object=>object.id===id));
+function captureBlueprintSnapshot(state,actor,objectIds,catalog) {
+  if (!Array.isArray(objectIds) || objectIds.length<1 || objectIds.length>32 ||
+      objectIds.some(id=>typeof id!=='string'||id.length<1||id.length>128||/[\u0000-\u001f\u007f]/.test(id)) ||
+      new Set(objectIds).size!==objectIds.length)
+    actionError('Blueprint capture request must select 1–32 unique objects.');
+  const selectedObjects=objectIds.map(id=>state.objects.find(object=>object.id===id));
   if (selectedObjects.some(object=>!object)) fail('not_found','A blueprint source object was not found.',404);
   if (selectedObjects.some(object=>object.ownerId!==actor.id)) fail('forbidden','Blueprints can include only objects you own.',403);
-  const selected=new Map(selectedObjects.map((object,index)=>[object.id,{type:object.type,localId:`m${index}`}]));
+  const selected=new Map(selectedObjects.map((object,index)=>[object.id,{type:object.type,localId:'m'+index}]));
   const anchor=selectedObjects[0].position;
   const members=selectedObjects.map((object,index)=>{
-    const member={localId:`m${index}`,objectType:object.type,
+    const member={localId:'m'+index,objectType:object.type,
       position:{x:object.position.x-anchor.x,y:object.position.y-anchor.y,z:object.position.z-anchor.z},
       size:structuredClone(object.size),color:object.color,
       ...(SHAPE_TYPES.includes(object.type)?{direction:object.direction}:{}),
@@ -435,11 +482,43 @@ export function createWorldBlueprint(state,actor,input,catalog=state.catalog) {
     if (link) member.link=link;
     return member;
   });
-  const blueprint={id:randomUUID(),version:1,sourceWorldId:state.worldId,ownerId:actor.id,sourceRevision:state.revision,
-    requiredCapabilities:blueprintRequirements(members),members,placements:[]};
-  requireBlueprintCapabilities(blueprint,catalog);
+  const snapshot={sourceRevision:state.revision,requiredCapabilities:blueprintRequirements(members),members};
+  requireBlueprintCapabilities(snapshot,catalog);
+  return snapshot;
+}
+export function createWorldBlueprint(state,actor,input,catalog=state.catalog) {
+  validateBlueprintCapture(state,actor,input);
+  if (state.blueprints.length>=1000) fail('blueprint_capacity','Blueprint capacity reached.',409);
+  const snapshot=captureBlueprintSnapshot(state,actor,input.objectIds,catalog);
+  const blueprint={id:randomUUID(),version:1,sourceWorldId:state.worldId,ownerId:actor.id,...snapshot,
+    placements:[],versions:[],verificationEvidence:[]};
   const next=structuredClone(state);next.blueprints.push(blueprint);
   return {state:validateWorld(next),result:structuredClone(blueprint)};
+}
+export function createWorldBlueprintVersion(state,actor,blueprint,input,catalog=state.catalog) {
+  if (!exactKeys(input,['worldId','catalogVersion','expectedRevision','expectedBlueprintVersion','objectIds']) ||
+      typeof input.worldId!=='string' || !worldIdPattern.test(input.worldId) ||
+      !Number.isSafeInteger(input.catalogVersion) || input.catalogVersion<1 ||
+      !Number.isSafeInteger(input.expectedRevision) || input.expectedRevision<0 ||
+      !Number.isSafeInteger(input.expectedBlueprintVersion) || input.expectedBlueprintVersion<1 ||
+      !Array.isArray(input.objectIds) || input.objectIds.length<1 || input.objectIds.length>32 ||
+      input.objectIds.some(id=>typeof id!=='string'||id.length<1||id.length>128||/[\u0000-\u001f\u007f]/.test(id)) ||
+      new Set(input.objectIds).size!==input.objectIds.length)
+    actionError('Blueprint version request must bind a world, catalog, revision, blueprint version, and 1–32 unique objects.');
+  const current=state.blueprints.find(item=>item.id===blueprint?.id);
+  if (!current || current.ownerId!==actor.id) fail('not_found','Blueprint not found.',404);
+  if (actor.role==='viewer') fail('forbidden','Viewers cannot save blueprint versions.',403);
+  if (input.worldId!==state.worldId || current.sourceWorldId!==state.worldId) fail('wrong_world','Blueprint targets a different world.',409);
+  if (input.catalogVersion!==state.catalogVersion) fail('stale_version','The world catalog changed. Read it again before saving.',409);
+  if (input.expectedRevision!==state.revision) fail('stale_version','The world changed. Read it again before saving.',409);
+  const currentVersion=current.versions.at(-1)?.version??1;
+  if (input.expectedBlueprintVersion!==currentVersion) fail('stale_version','The blueprint changed. Read it again before saving.',409);
+  if (currentVersion>=1000) fail('blueprint_capacity','Blueprint version capacity reached.',409);
+  const snapshot=captureBlueprintSnapshot(state,actor,input.objectIds,catalog);
+  const version={version:currentVersion+1,...snapshot};
+  const next=structuredClone(state),stored=next.blueprints.find(item=>item.id===current.id);
+  stored.versions.push(version);
+  return {state:validateWorld(next),result:{blueprintId:current.id,...structuredClone(version)}};
 }
 export function validateBlueprintPlacementInput(input,withOperationId=false) {
   const keys=['worldId','catalogVersion','blueprintVersion','anchor','rotation'];
@@ -456,11 +535,12 @@ export function validateBlueprintPlacementInput(input,withOperationId=false) {
 function blueprintPlacementDesigns(state,actor,blueprint,input,catalog,validateBuild=false) {
   requireBlueprintOwner(blueprint,actor);
   if (blueprint.sourceWorldId!==state.worldId || input.worldId!==state.worldId) fail('wrong_world','Blueprint targets a different world.',409);
-  if (input.catalogVersion!==state.catalogVersion || input.blueprintVersion!==blueprint.version)
+  const snapshot=blueprintVersionSnapshot(blueprint,input.blueprintVersion);
+  if (input.catalogVersion!==state.catalogVersion || !snapshot)
     fail('stale_version','The blueprint or world catalog changed. Read it again before applying.',409);
-  requireBlueprintCapabilities(blueprint,catalog);
+  requireBlueprintCapabilities(snapshot,catalog);
   const turns=input.rotation/90;
-  const objects=blueprint.members.map(member=>{
+  const objects=snapshot.members.map(member=>{
     const {x,y,z}=member.position;
     const rotated=turns===0?{x,z}:turns===1?{x:-z,z:x}:turns===2?{x:-x,z:-z}:{x:z,z:-x};
     const position={x:input.anchor.x+rotated.x,y:input.anchor.y+y,z:input.anchor.z+rotated.z};
@@ -476,31 +556,55 @@ function blueprintPlacementDesigns(state,actor,blueprint,input,catalog,validateB
   if (validateBuild) applyWorldActions(state,actor,{worldId:state.worldId,catalogVersion:state.catalogVersion,actions},catalog);
   return objects;
 }
+function blueprintPlacementMatches(state,designs,created,actorId) {
+  if (created.length!==designs.length || new Set(created.map(object=>object.id)).size!==created.length) return false;
+  const ids=new Map(designs.map((design,index)=>[design.localId,created[index].id]));
+  const sameVector=(a,b)=>a&&b&&['x','y','z'].every(axis=>a[axis]===b[axis]);
+  return designs.every((design,index)=>{
+    const actual=state.objects.find(object=>object.id===created[index].id);
+    if (!actual || actual.ownerId!==actorId || actual.type!==design.objectType ||
+        !sameVector(actual.position,design.position) || !sameVector(actual.size,design.size) || actual.color!==design.color ||
+        Object.hasOwn(actual,'direction')!==Object.hasOwn(design,'direction') || actual.direction!==design.direction ||
+        Object.hasOwn(actual,'text')!==Object.hasOwn(design,'text') || actual.text!==design.text ||
+        Object.hasOwn(actual,'name')!==Object.hasOwn(design,'name') || actual.name!==design.name) return false;
+    if (design.link?.kind==='button_target')
+      return actual.targetId===ids.get(design.link.targetLocalId) && actual.targetState===design.link.targetState && actual.rule==null;
+    if (design.link?.kind==='button_lamp_rule')
+      return actual.targetId===null && actual.rule?.lampId===ids.get(design.link.targetLocalId) &&
+        actual.rule.durationSeconds===design.link.durationSeconds && actual.rule.enabled===design.link.enabled;
+    return design.objectType!=='button' || (actual.targetId===null && actual.rule==null);
+  });
+}
 export function previewBlueprintPlacement(state,actor,blueprint,input,catalog=state.catalog) {
   const request=validateBlueprintPlacementInput(input,false);
   const objects=blueprintPlacementDesigns(state,actor,blueprint,request,catalog,true);
-  return {preview:{blueprintId:blueprint.id,blueprintVersion:blueprint.version,worldId:state.worldId,
+  return {preview:{blueprintId:blueprint.id,blueprintVersion:request.blueprintVersion,worldId:state.worldId,
     catalogVersion:state.catalogVersion,anchor:structuredClone(request.anchor),rotation:request.rotation,objects},
     apply:{operationId:randomUUID(),...request}};
 }
 export function applyBlueprintPlacement(state,actor,blueprint,input,catalog=state.catalog) {
   const request=validateBlueprintPlacementInput(input,true);
   const designs=blueprintPlacementDesigns(state,actor,blueprint,request,catalog,false);
+  const snapshot=blueprintVersionSnapshot(blueprint,request.blueprintVersion);
   const actions=designs.map(({objectType,position,size,color,direction,text,name})=>({capabilityId:objectType,action:'build',
     input:{position,size,color,...(direction===undefined?{}:{direction}),...(text===undefined?{}:{text}),...(name===undefined?{}:{name})}}));
   const update=applyWorldActions(state,actor,{worldId:state.worldId,catalogVersion:state.catalogVersion,actions},catalog);
   const created=update.result.object?[update.result.object]:update.result.objects;
-  const ids=new Map(blueprint.members.map((member,index)=>[member.localId,created[index].id]));
-  for (let index=0;index<blueprint.members.length;index++) {
-    const member=blueprint.members[index];
+  const ids=new Map(snapshot.members.map((member,index)=>[member.localId,created[index].id]));
+  for (let index=0;index<snapshot.members.length;index++) {
+    const member=snapshot.members[index];
     if (!member.link) continue;
     const button=created[index],targetId=ids.get(member.link.targetLocalId);
     if (member.link.kind==='button_target') { button.targetId=targetId;button.targetState=member.link.targetState; }
     else button.rule={lampId:targetId,durationSeconds:member.link.durationSeconds,enabled:member.link.enabled};
   }
-  return {state:validateWorld(update.state),result:{blueprintId:blueprint.id,operationId:request.operationId,revision:update.result.revision,objectIds:created.map(object=>object.id)}};
+  if (!blueprintPlacementMatches(update.state,designs,created,actor.id))
+    fail('invalid_state','The placed group did not match its blueprint version.',500);
+  const evidence={blueprintVersion:request.blueprintVersion,operationId:request.operationId,
+    revision:update.result.revision,objectIds:created.map(object=>object.id)};
+  return {state:validateWorld(update.state),result:{blueprintId:blueprint.id,operationId:request.operationId,
+    revision:update.result.revision,objectIds:evidence.objectIds},evidence};
 }
-
 function buildObject(actor, command, defaultsAllowed = true) {
   if (!mechanics.includes(command.objectType)) fail('new_mechanic_required','This mechanic is not implemented. Develop it in the repository and pass CI before deployment.',409);
   const directional = SHAPE_TYPES.includes(command.objectType);

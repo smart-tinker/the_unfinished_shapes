@@ -4,7 +4,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createHash, randomUUID } from 'node:crypto';
 import { performance } from 'node:perf_hooks';
-import { applyCommand, applyWorldAction, applyWorldActions, applyBlueprintPlacement, createWorldBlueprint, emptyWorld, migrateWorld, validateBlueprintPlacementInput, validateCatalog, validateWorld, worldCatalog, worldSchema, previewBlueprintPlacement, previewWorldAction, mechanics, WorldError } from './world.mjs';
+import { applyCommand, applyWorldAction, applyWorldActions, applyBlueprintPlacement, createWorldBlueprint, createWorldBlueprintVersion, emptyWorld, migrateWorld, validateBlueprintPlacementInput, validateCatalog, validateWorld, worldCatalog, worldSchema, previewBlueprintPlacement, previewWorldAction, mechanics, WorldError } from './world.mjs';
 
 const projectIdPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 function exactKeys(value,keys) { return value && typeof value === 'object' && !Array.isArray(value) && Object.keys(value).length === keys.length && keys.every(key=>Object.hasOwn(value,key)); }
@@ -31,6 +31,19 @@ function ownedBlueprint(state,actor,id) {
   const blueprint=state.blueprints.find(item=>item.id===id);
   if (!blueprint || blueprint.ownerId!==actor.id) throw new WorldError('not_found','Blueprint not found.',404);
   return blueprint;
+}
+function blueprintV1View(blueprint) {
+  return {id:blueprint.id,version:1,sourceWorldId:blueprint.sourceWorldId,ownerId:blueprint.ownerId,
+    sourceRevision:blueprint.sourceRevision,requiredCapabilities:structuredClone(blueprint.requiredCapabilities),
+    members:structuredClone(blueprint.members),placements:blueprint.placements.filter(item=>(item.blueprintVersion??1)===1)
+      .map(({operationId,fingerprint,revision,objectIds})=>({operationId,fingerprint,revision,objectIds:[...objectIds]}))};
+}
+function blueprintVersionsView(blueprint) {
+  const versions=[{version:1,sourceRevision:blueprint.sourceRevision,
+    requiredCapabilities:blueprint.requiredCapabilities,members:blueprint.members},...blueprint.versions];
+  return {blueprintId:blueprint.id,currentVersion:versions.at(-1).version,
+    versions:versions.map(version=>({...structuredClone(version),
+      verificationEvidence:blueprint.verificationEvidence.filter(item=>item.blueprintVersion===version.version)}))};
 }
 function projectView(state,project) {
   const objects=new Set(state.objects.map(object=>object.id));
@@ -192,17 +205,21 @@ export async function createWorldServer({dataPath, users, host = '127.0.0.1', po
         return;
       }
       const projectMatch=/^\/projects\/([0-9a-f-]{36})(?:\/(apply|cancel))?$/i.exec(req.url);
-      const blueprintMatch=/^\/blueprints\/([0-9a-f-]{36})(?:\/(preview|apply))?$/i.exec(req.url);
+      const blueprintMatch=/^\/blueprints\/([0-9a-f-]{36})(?:\/(preview|apply|versions))?$/i.exec(req.url);
       if (projectMatch && req.method === 'GET' && !projectMatch[2]) {
         json(res,200,projectView(state,ownedProject(state,actor,projectMatch[1])));
         return;
       }
       if (req.url === '/blueprints' && req.method === 'GET') {
-        json(res,200,{blueprints:state.blueprints.filter(item=>item.ownerId===actor.id).map(item=>structuredClone(item))});
+        json(res,200,{blueprints:state.blueprints.filter(item=>item.ownerId===actor.id).map(blueprintV1View)});
+        return;
+      }
+      if (blueprintMatch && req.method === 'GET' && blueprintMatch[2]==='versions') {
+        json(res,200,blueprintVersionsView(ownedBlueprint(state,actor,blueprintMatch[1])));
         return;
       }
       if (blueprintMatch && req.method === 'GET' && !blueprintMatch[2]) {
-        json(res,200,structuredClone(ownedBlueprint(state,actor,blueprintMatch[1])));
+        json(res,200,blueprintV1View(ownedBlueprint(state,actor,blueprintMatch[1])));
         return;
       }
       if (req.url === '/catalog' && req.method === 'GET') {
@@ -211,7 +228,7 @@ export async function createWorldServer({dataPath, users, host = '127.0.0.1', po
       }
       const routes = {'/command':'POST','/schema':'POST','/preview':'POST','/action':'POST'};
       const projectWrite=req.method==='POST'&&(req.url==='/projects'||(projectMatch&&['apply','cancel'].includes(projectMatch[2])));
-      const blueprintWrite=req.method==='POST'&&(req.url==='/blueprints'||(blueprintMatch&&['preview','apply'].includes(blueprintMatch[2])));
+      const blueprintWrite=req.method==='POST'&&(req.url==='/blueprints'||(blueprintMatch&&['preview','apply','versions'].includes(blueprintMatch[2])));
       if (routes[req.url] !== req.method && !projectWrite && !blueprintWrite) throw new WorldError('not_found','Unknown endpoint.',404);
       if (!req.headers['content-type']?.startsWith('application/json')) throw new WorldError('invalid_content_type','Use application/json.',415);
       let bytes=0, chunks=[];
@@ -226,6 +243,11 @@ export async function createWorldServer({dataPath, users, host = '127.0.0.1', po
       const result = await enqueue(async()=>{
         if (req.url === '/blueprints') {
           const snapshot=state,catalog=await currentCatalog(snapshot),update=createWorldBlueprint(snapshot,actor,input,catalog);
+          await save(update.state);state=update.state;return blueprintV1View(update.result);
+        }
+        if (blueprintMatch && blueprintMatch[2]==='versions') {
+          const current=ownedBlueprint(state,actor,blueprintMatch[1]),snapshot=state,catalog=await currentCatalog(snapshot);
+          const update=createWorldBlueprintVersion(snapshot,actor,current,input,catalog);
           await save(update.state);state=update.state;return update.result;
         }
         if (blueprintMatch && blueprintMatch[2]==='preview') {
@@ -246,7 +268,8 @@ export async function createWorldServer({dataPath, users, host = '127.0.0.1', po
           const snapshot=state,catalog=await currentCatalog(snapshot),update=applyBlueprintPlacement(snapshot,actor,current,input,catalog);
           const next=update.state,blueprint=next.blueprints.find(item=>item.id===current.id);
           // Persist the receipt with the group so a restart can replay the same IDs.
-          blueprint.placements.push({operationId:input.operationId,fingerprint,revision:update.result.revision,objectIds:[...update.result.objectIds]});
+          blueprint.placements.push({blueprintVersion:input.blueprintVersion,operationId:input.operationId,fingerprint,revision:update.result.revision,objectIds:[...update.result.objectIds]});
+          blueprint.verificationEvidence.push(update.evidence);
           const saved=validateWorld(next);
           await save(saved,'build_group');state=saved;
           return update.result;
