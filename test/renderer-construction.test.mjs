@@ -1516,9 +1516,9 @@ test('private blueprints preview locally, Cancel writes nothing, and lost Apply 
   const directory=await mkdtemp(path.join(tmpdir(),'tus-blueprint-')),dataPath=path.join(directory,'world.json');
   const actor={id:'alice',role:'builder'},token='test-only-alice-token',bobToken='test-only-bob-token';
   let initial=applyCommand(emptyWorld(),actor,{type:'build',objectType:'button',position:{x:0,y:.25,z:0},size:{x:.5,y:.5,z:.25},color:'#445566'}).state;
-  initial=applyCommand(initial,actor,{type:'build',objectType:'lamp',position:{x:3,y:1,z:0},size:{x:.5,y:2,z:.5},color:'#667788'}).state;
-  const sourceButton=initial.objects.find(item=>item.type==='button'),sourceLamp=initial.objects.find(item=>item.type==='lamp');
-  initial=applyCommand(initial,actor,{type:'update',id:sourceButton.id,targetId:sourceLamp.id,expected:{targetId:null}}).state;
+  initial=applyCommand(initial,actor,{type:'build',objectType:'door',position:{x:3,y:1.5,z:0},size:{x:2,y:3,z:.5},color:'#667788'}).state;
+  const sourceButton=initial.objects.find(item=>item.type==='button'),sourceDoor=initial.objects.find(item=>item.type==='door');
+  initial=applyCommand(initial,actor,{type:'update',id:sourceButton.id,targetId:sourceDoor.id,expected:{targetId:null}}).state;
   await writeFile(dataPath,JSON.stringify(initial));
   const app=await createWorldServer({dataPath,users:{[token]:actor,[bobToken]:{id:'bob',role:'builder'}},port:0});
   t.after(async()=>{if(app?.listening)await app.shutdown();await rm(directory,{recursive:true,force:true});});
@@ -1555,7 +1555,7 @@ test('private blueprints preview locally, Cancel writes nothing, and lost Apply 
   await h.run('saveSelectedPersonalBlueprint()');
   assert.match(h.element('personal-blueprint-message').textContent,/links outside the selected group/);
   assert.deepEqual((await api('/blueprints')).value.blueprints,[],'an external link is refused without a partial blueprint');
-  h.context.selectedIds.add(sourceLamp.id);await h.run('renderPersonalBlueprints()');
+  h.context.selectedIds.add(sourceDoor.id);await h.run('renderPersonalBlueprints()');
   await h.run('saveSelectedPersonalBlueprint()');
   const saved=(await api('/blueprints')).value.blueprints;
   assert.equal(saved.length,1);assert.equal(saved[0].members.length,2);assert.ok(saved[0].members[0].link);
@@ -1582,8 +1582,8 @@ test('private blueprints preview locally, Cancel writes nothing, and lost Apply 
   assert.deepEqual(applyBodies[1],applyBodies[0]);
   const placed=(await api('/state')).value.objects.slice(baseObjectCount);
   assert.equal(placed.length,2,'idempotent replay creates no duplicate objects');
-  const placedButton=placed.find(item=>item.type==='button'),placedLamp=placed.find(item=>item.type==='lamp');
-  assert.equal(placedButton.targetId,placedLamp.id,'the server remaps the internal link within the copied group');
+  const placedButton=placed.find(item=>item.type==='button'),placedDoor=placed.find(item=>item.type==='door');
+  assert.equal(placedButton.targetId,placedDoor.id,'the server remaps the internal link within the copied group');
   assert.equal((await api('/blueprints')).value.blueprints[0].placements.length,1);
   assert.deepEqual((await api('/blueprints','GET',undefined,bobToken)).value.blueprints,[],'blueprint lists stay private to the authenticated player');
   activeToken=bobToken;h2.context.worldConnectionGeneration++;
