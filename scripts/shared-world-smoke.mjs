@@ -460,7 +460,7 @@ async function selectForCleanup(client, object, snapshot) {
   const page = client.page;
   const point = await projectPoint(page, object.position);
   const inspectPoint = () => page.evaluate(({ x, y, minimumRevision }) => {
-    const revision = Number(/^REV (\\d+)$/.exec(document.querySelector('#revision')?.textContent || '')?.[1]);
+    const revision = Number((document.querySelector('#revision')?.textContent || '').split(' ')[1]);
     const target = document.elementFromPoint(x, y);
     const canvas = document.querySelector('#viewport canvas');
     const panelKind = element => element.id === 'personal-blueprints' ? 'blueprints' :
@@ -474,10 +474,8 @@ async function selectForCleanup(client, object, snapshot) {
   }, { x: point.x, y: point.y, minimumRevision: snapshot.revision });
   let before = null, after = null, clickAttempted = false;
   try {
-    await page.waitForFunction(minimumRevision => {
-      const revision = Number(/^REV (\\d+)$/.exec(document.querySelector('#revision')?.textContent || '')?.[1]);
-      return Number.isSafeInteger(revision) && revision >= minimumRevision;
-    }, snapshot.revision, { timeout: 10000 });
+    await page.waitForFunction(revision => Number(document.querySelector('#revision').textContent.split(' ')[1]) >= revision,
+      snapshot.revision, { timeout: 10000 });
     before = await inspectPoint();
     for (let remaining = await page.locator('details[open] > summary:visible').count(); remaining > 0; remaining--) {
       const openSummaries = page.locator('details[open] > summary:visible');
