@@ -1761,10 +1761,10 @@ function renderPersonalBlueprints(){
   $('personal-blueprint-refresh').disabled=!context||personalBlueprintLoading||personalBlueprintBusy;
   for(const id of ['personal-blueprint-anchor-x','personal-blueprint-anchor-y','personal-blueprint-anchor-z','personal-blueprint-rotation'])$(id).disabled=!canPlace||personalBlueprintBusy;
   $('personal-blueprint-preview').disabled=!canPlace||!selected||blocked||personalBlueprintBusy||personalBlueprintLoading;
-  $('personal-blueprint-apply').disabled=!personalBlueprintPreview||blocked||personalBlueprintBusy;
+  $('personal-blueprint-apply').disabled=!canPlace||!personalBlueprintPreview||blocked||personalBlueprintBusy;
   $('personal-blueprint-cancel').disabled=!personalBlueprintPreview||personalBlueprintBusy;
   $('personal-blueprint-resume').hidden=!pending;
-  $('personal-blueprint-resume').disabled=!context||personalBlueprintBusy||Boolean(pending?.invalid);
+  $('personal-blueprint-resume').disabled=!canPlace||personalBlueprintBusy||Boolean(pending?.invalid);
   let message=personalBlueprintMessage;
   if(pending?.invalid)message+=' Recovery data is unavailable; inspect the world before another placement.';
   else if(pending)message+=' A placement outcome is unresolved; resume the same operation before starting another.';
@@ -1901,17 +1901,21 @@ function validPersonalBlueprintReceipt(result,pending){
     result.operationId===pending.body.operationId&&Number.isSafeInteger(result.revision)&&result.revision>=0&&Array.isArray(result.objectIds)&&
     result.objectIds.length===pending.memberCount&&new Set(result.objectIds).size===pending.memberCount&&result.objectIds.every(id=>personalProjectIdPattern.test(id));
 }
-async function submitPendingPersonalBlueprint(pending){
+async function submitPendingPersonalBlueprint(pending,resuming=false){
   const ownerId=personalBlueprintOwnerId,worldId=personalBlueprintWorldId,generation=worldConnectionGeneration;
-  if(!ownerId||!worldId||pending?.invalid||!validPendingPersonalBlueprint(pending,worldId)||personalBlueprintBusy)return false;
+  if(!ownerId||!worldId||!['builder','admin'].includes(personalBlueprintRole)||worldState?.me?.id!==ownerId||
+     worldState?.worldId!==worldId||pending?.invalid||!validPendingPersonalBlueprint(pending,worldId)||personalBlueprintBusy)return false;
   personalBlueprintBusy=true;personalBlueprintMessage='Submitting one placement operation…';renderPersonalBlueprints();
   try{
     const result=await request('/blueprints/'+pending.blueprintId+'/apply','POST',pending.body);
     if(!personalBlueprintContextIsCurrent(ownerId,worldId,generation))return false;
     if(result?.blueprintRefused){
-      if(result.error!=='conflict')clearPendingPersonalBlueprint(ownerId,worldId);
+      if(resuming)personalBlueprintMessage='The previous placement is still unconfirmed. Recovery was kept; inspect the world before trying again.';
+      else{
+        if(result.error!=='conflict')clearPendingPersonalBlueprint(ownerId,worldId);
+        personalBlueprintMessage=result.error==='conflict'?'The operation ID conflicts with another request. Inspect the world before starting a placement.':personalBlueprintRefusalMessage(result.error);
+      }
       clearPersonalBlueprintPreview();
-      personalBlueprintMessage=result.error==='conflict'?'The operation ID conflicts with another request. Inspect the world before starting a placement.':personalBlueprintRefusalMessage(result.error);
       return false;
     }
     if(!validPersonalBlueprintReceipt(result,pending))throw new Error('invalid placement receipt');
@@ -1928,7 +1932,8 @@ async function submitPendingPersonalBlueprint(pending){
 }
 async function applyPersonalBlueprintPlacement(){
   const preview=personalBlueprintPreview,pending=readPendingPersonalBlueprint();
-  if(!preview||pending||personalBlueprintBusy)return false;
+  if(!preview||pending||personalBlueprintBusy||!['builder','admin'].includes(personalBlueprintRole)||
+     worldState?.me?.id!==preview.ownerId||worldState?.worldId!==preview.worldId)return false;
   if(!personalBlueprintContextIsCurrent(preview.ownerId,preview.worldId,preview.generation)||worldState?.catalogVersion!==preview.catalogVersion){
     clearPersonalBlueprintPreview('The world or catalog changed. Preview the placement again.');return false;
   }
@@ -1940,7 +1945,7 @@ async function applyPersonalBlueprintPlacement(){
 async function resumePendingPersonalBlueprint(){
   const pending=readPendingPersonalBlueprint();
   if(!pending||pending.invalid)return false;
-  return submitPendingPersonalBlueprint(pending);
+  return submitPendingPersonalBlueprint(pending,true);
 }
 function cancelPersonalBlueprintPlacement(){
   clearPersonalBlueprintPreview('Preview cancelled. No world change was sent.');

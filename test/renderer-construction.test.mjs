@@ -1528,8 +1528,11 @@ test('private blueprints preview locally, Cancel writes nothing, and lost Apply 
     const response=await fetch(url+path,{method,headers:headersFor(auth),body:method==='POST'?JSON.stringify(body):undefined,redirect:'error'});
     return {status:response.status,value:await response.json()};
   }
-  let activeToken=token,loseApply=true,applyPosts=0;const applyBodies=[];
+  let activeToken=token,loseApply=true,refuseNextApply=false,applyPosts=0;const applyBodies=[];
   const request=async(path,method='GET',body)=>{
+    if(method==='POST'&&path.endsWith('/apply')&&refuseNextApply){
+      refuseNextApply=false;applyPosts++;applyBodies.push(structuredClone(body));return {blueprintRefused:true,error:'forbidden'};
+    }
     const response=await fetch(url+path,{method,headers:headersFor(activeToken),body:method==='POST'?JSON.stringify(body):undefined,redirect:'error'});
     const value=await response.json();
     if(!response.ok&&response.status>=400&&response.status<500)return {blueprintRefused:true,error:value.error};
@@ -1577,9 +1580,19 @@ test('private blueprints preview locally, Cancel writes nothing, and lost Apply 
   await h2.run('syncPersonalBlueprintContext(worldState)');
   assert.equal(applyPosts,1,'reload does not replay an unresolved placement automatically');
   assert.equal(h2.element('personal-blueprint-resume').hidden,false);
+  const viewerState={...initialState,me:{...initialState.me,role:'viewer'}};
+  h2.context.worldState=viewerState;await h2.run('syncPersonalBlueprintContext(worldState)');
+  assert.equal(h2.element('personal-blueprint-resume').disabled,true);
   await h2.element('personal-blueprint-resume').listeners.click();
-  assert.equal(applyPosts,2,'only the explicit Resume sends the same operation again');
-  assert.deepEqual(applyBodies[1],applyBodies[0]);
+  assert.equal(applyPosts,1,'a viewer cannot resume even through the direct handler');
+  assert.deepEqual(JSON.parse(storageValues.get(pendingKey)),pending);
+  h2.context.worldState=initialState;await h2.run('syncPersonalBlueprintContext(worldState)');
+  refuseNextApply=true;await h2.element('personal-blueprint-resume').listeners.click();
+  assert.equal(applyPosts,2);assert.match(h2.element('personal-blueprint-message').textContent,/Recovery was kept/);
+  assert.deepEqual(JSON.parse(storageValues.get(pendingKey)),pending,'a refused retry cannot erase an unknown prior outcome');
+  await h2.element('personal-blueprint-resume').listeners.click();
+  assert.equal(applyPosts,3,'only explicit retries submit the same operation again');
+  assert.deepEqual(applyBodies[1],applyBodies[0]);assert.deepEqual(applyBodies[2],applyBodies[0]);
   const placed=(await api('/state')).value.objects.slice(baseObjectCount);
   assert.equal(placed.length,2,'idempotent replay creates no duplicate objects');
   const placedButton=placed.find(item=>item.type==='button'),placedDoor=placed.find(item=>item.type==='door');
