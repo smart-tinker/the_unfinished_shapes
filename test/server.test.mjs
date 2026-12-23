@@ -155,7 +155,7 @@ test('legacy default catalog migrates before listen and custom catalogs stay unc
  const customPath=path.join(dir,'custom.json');await writeFile(customPath,JSON.stringify(custom));
  const customApp=await createWorldServer({dataPath:customPath,users,port:0});
  t.after(async()=>{if(customApp.listening)await customApp.shutdown();});
- assert.deepEqual(JSON.parse(await readFile(customPath,'utf8')),custom);
+ assert.deepEqual(JSON.parse(await readFile(customPath,'utf8')),{...custom,version:5,blueprints:[]});
 });
 
 test('catalog button rule preview is read-only and Apply is versioned, durable, and shared',async t=>{
