@@ -1294,6 +1294,8 @@ await withSmokeCleanup(async () => {
   assert.equal(waitingProject.progress.reason, 'required_object_missing');
   assert.equal(waitingProject.progress.criteria[0].status, 'waiting');
   assert.ok(waitingProject.progress.criteria[0].missingObjectIds.includes(projectBuilt.id));
+  const projectPanel = alice.page.locator('#personal-projects');
+  if (!await projectPanel.evaluate(panel => panel.open)) await alice.page.locator('#personal-projects > summary').click();
   await alice.page.locator('#personal-project-refresh').click();
   await alice.page.waitForFunction(() => {
     const progress = document.querySelector('#personal-project-progress').textContent;
