@@ -31,6 +31,7 @@ test('construction palette exposes stairs, ramps, direction and preview/apply co
  assert.match(html,/id="build-preview"/);
  assert.match(html,/id="build-apply"/);
  assert.match(html,/id="build-cancel"/);
+  assert.match(html,/details id="personal-blueprints"/);assert.match(html,/id="personal-blueprint-form"/);assert.match(html,/id="personal-blueprint-resume"/);
  assert.match(html,/details id="personal-projects" class="activity-panel" open/);
  assert.match(html,/<label for="build-project-criterion">Apply to a personal project criterion \(optional\)<\/label>/);
  assert.match(html,/<select id="build-project-criterion" aria-describedby="build-project-help">/);
@@ -1509,4 +1510,87 @@ test('agent lamp-rule proposal reaches one exact UI Apply while cancel and stale
   assert.deepEqual(bridgeDecisions,[]);
   assert.deepEqual(modelCalls,['world_state','world_catalog','world_schema','world_action','world_state','world_catalog','world_schema','world_action','world_state','world_catalog','world_schema','world_action']);
  }finally{session.clear();await new Promise(resolve=>server.close(resolve));await rm(dir,{recursive:true,force:true});}
+});
+
+test('private blueprints preview locally, Cancel writes nothing, and lost Apply resumes the same operation',async t=>{
+  const directory=await mkdtemp(path.join(tmpdir(),'tus-blueprint-')),dataPath=path.join(directory,'world.json');
+  const actor={id:'alice',role:'builder'},token='test-only-alice-token',bobToken='test-only-bob-token';
+  let initial=applyCommand(emptyWorld(),actor,{type:'build',objectType:'button',position:{x:0,y:.25,z:0},size:{x:.5,y:.5,z:.25},color:'#445566'}).state;
+  initial=applyCommand(initial,actor,{type:'build',objectType:'lamp',position:{x:3,y:1,z:0},size:{x:.5,y:2,z:.5},color:'#667788'}).state;
+  const sourceButton=initial.objects.find(item=>item.type==='button'),sourceLamp=initial.objects.find(item=>item.type==='lamp');
+  initial=applyCommand(initial,actor,{type:'update',id:sourceButton.id,targetId:sourceLamp.id,expected:{targetId:null}}).state;
+  await writeFile(dataPath,JSON.stringify(initial));
+  const app=await createWorldServer({dataPath,users:{[token]:actor,[bobToken]:{id:'bob',role:'builder'}},port:0});
+  t.after(async()=>{if(app?.listening)await app.shutdown();await rm(directory,{recursive:true,force:true});});
+  await app.start();
+  const url='http://127.0.0.1:'+app.address().port,headersFor=value=>({Authorization:'Bearer '+value,'Content-Type':'application/json'});
+  async function api(path,method='GET',body,auth=token){
+    const response=await fetch(url+path,{method,headers:headersFor(auth),body:method==='POST'?JSON.stringify(body):undefined,redirect:'error'});
+    return {status:response.status,value:await response.json()};
+  }
+  let activeToken=token,loseApply=true,applyPosts=0;const applyBodies=[];
+  const request=async(path,method='GET',body)=>{
+    const response=await fetch(url+path,{method,headers:headersFor(activeToken),body:method==='POST'?JSON.stringify(body):undefined,redirect:'error'});
+    const value=await response.json();
+    if(!response.ok&&response.status>=400&&response.status<500)return {blueprintRefused:true,error:value.error};
+    assert.equal(response.ok,true);
+    if(method==='POST'&&path.endsWith('/apply')){applyPosts++;applyBodies.push(structuredClone(body));if(loseApply){loseApply=false;throw new Error('synthetic lost response');}}
+    return value;
+  };
+  const initialState=(await api('/state')).value,baseObjectCount=initialState.objects.length;
+  const storageValues=new Map(),storage={getItem:key=>storageValues.get(key)??null,setItem:(key,value)=>storageValues.set(key,value),removeItem:key=>storageValues.delete(key)};
+  function configured(){
+    const h=prepareProjectRenderer(rendererHarness(),{storage,request,worldId:initialState.worldId,ownerId:'alice'});
+    const added=[],removed=[];
+    h.context.worldState=initialState;h.context.role='builder';h.context.meId='alice';
+    h.context.objectData=new Map(initialState.objects.map(object=>[object.id,object]));
+    h.context.selectedIds=new Set();h.context.scene={add:mesh=>added.push(mesh),remove:mesh=>removed.push(mesh)};
+    return {h,added,removed};
+  }
+  assert.deepEqual((await api('/blueprints')).value.blueprints,[]);
+  assert.deepEqual((await api('/blueprints','GET',undefined,bobToken)).value.blueprints,[]);
+  const first=configured(),h=first.h;
+  await h.run('syncPersonalBlueprintContext(worldState)');
+  h.context.selectedIds.add(sourceButton.id);await h.run('renderPersonalBlueprints()');
+  await h.run('saveSelectedPersonalBlueprint()');
+  assert.match(h.element('personal-blueprint-message').textContent,/links outside the selected group/);
+  assert.deepEqual((await api('/blueprints')).value.blueprints,[],'an external link is refused without a partial blueprint');
+  h.context.selectedIds.add(sourceLamp.id);await h.run('renderPersonalBlueprints()');
+  await h.run('saveSelectedPersonalBlueprint()');
+  const saved=(await api('/blueprints')).value.blueprints;
+  assert.equal(saved.length,1);assert.equal(saved[0].members.length,2);assert.ok(saved[0].members[0].link);
+  h.element('personal-blueprint-anchor-x').value='10';h.element('personal-blueprint-anchor-y').value='1';h.element('personal-blueprint-anchor-z').value='10';
+  h.element('personal-blueprint-rotation').value='90';
+  await h.element('personal-blueprint-form').listeners.submit({preventDefault(){}});
+  assert.equal(first.added.length,2,'the server preview is visible locally before Apply');
+  const preview=h.context.personalBlueprintPreview;assert.equal(preview.apply.rotation,90);assert.equal(preview.apply.anchor.x,10);
+  const beforeCancel=(await api('/state')).value.objects.length;
+  await h.element('personal-blueprint-cancel').listeners.click();
+  assert.equal(applyPosts,0,'Cancel never sends Apply');assert.equal((await api('/state')).value.objects.length,beforeCancel);
+  await h.element('personal-blueprint-form').listeners.submit({preventDefault(){}});
+  await h.element('personal-blueprint-apply').listeners.click();
+  assert.equal(applyPosts,1);assert.match(h.element('personal-blueprint-message').textContent,/outcome is unknown/);
+  const pendingKey='tus.personal-blueprint-pending:'+encodeURIComponent('alice')+':'+encodeURIComponent(initialState.worldId);
+  const pending=JSON.parse(storageValues.get(pendingKey));assert.equal(pending.memberCount,2);
+  assert.equal((await api('/state')).value.objects.length,baseObjectCount+2,'the first request applied the group once');
+  const restarted=configured(),h2=restarted.h;
+  await h2.run('syncPersonalBlueprintContext(worldState)');
+  assert.equal(applyPosts,1,'reload does not replay an unresolved placement automatically');
+  assert.equal(h2.element('personal-blueprint-resume').hidden,false);
+  await h2.element('personal-blueprint-resume').listeners.click();
+  assert.equal(applyPosts,2,'only the explicit Resume sends the same operation again');
+  assert.deepEqual(applyBodies[1],applyBodies[0]);
+  const placed=(await api('/state')).value.objects.slice(baseObjectCount);
+  assert.equal(placed.length,2,'idempotent replay creates no duplicate objects');
+  const placedButton=placed.find(item=>item.type==='button'),placedLamp=placed.find(item=>item.type==='lamp');
+  assert.equal(placedButton.targetId,placedLamp.id,'the server remaps the internal link within the copied group');
+  assert.equal((await api('/blueprints')).value.blueprints[0].placements.length,1);
+  assert.deepEqual((await api('/blueprints','GET',undefined,bobToken)).value.blueprints,[],'blueprint lists stay private to the authenticated player');
+  activeToken=bobToken;h2.context.worldConnectionGeneration++;
+  const bobState=(await api('/state','GET',undefined,bobToken)).value;
+  await h2.run('syncPersonalBlueprintContext('+JSON.stringify(bobState)+')');
+  assert.equal(h2.element('personal-blueprint-select').children.length,1,'a player switch clears the previous player list');
+  h2.context.role='admin';h2.context.meId='bob';h2.context.selectedIds=new Set([sourceButton.id]);
+  await h2.run('renderPersonalBlueprints()');await h2.run('saveSelectedPersonalBlueprint()');
+  assert.equal(h2.element('personal-blueprint-save').disabled,true,'admin cannot capture another player’s source objects');
 });
