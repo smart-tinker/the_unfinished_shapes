@@ -43,14 +43,36 @@ export function vector(value, size = false) {
 function exactKeys(value, keys) { return value && typeof value === 'object' && !Array.isArray(value) && Object.keys(value).length === keys.length && keys.every(key => Object.hasOwn(value, key)); }
 const defaultLighting = () => ({version:0,ambientIntensity:2.6,sunIntensity:3.1});
 const inRange = (value,min,max) => typeof value === 'number' && Number.isFinite(value) && value >= min && value <= max;
+const maxButtonRuleDurationSeconds = 86_400;
+function validButtonRule(rule) {
+  return exactKeys(rule,['lampId','durationSeconds','enabled']) && typeof rule.lampId === 'string' && /^[a-zA-Z0-9_-]{1,128}$/.test(rule.lampId) &&
+    Number.isSafeInteger(rule.durationSeconds) && rule.durationSeconds >= 1 && rule.durationSeconds <= maxButtonRuleDurationSeconds && typeof rule.enabled === 'boolean';
+}
+function sameButtonRule(left,right) {
+  const a=left??null,b=right??null;
+  return a===null?b===null:b!==null && a.lampId===b.lampId && a.durationSeconds===b.durationSeconds && a.enabled===b.enabled;
+}
+const buttonRunReasons = ['duration_elapsed','stopped_by_owner','stopped_by_admin','button_changed','lamp_missing','lamp_changed','lamp_version_exhausted'];
+function validButtonRun(run) {
+  return exactKeys(run,['id','buttonVersion','sourceLampVersion','lampId','lampVersion','dueAt','status','reason']) &&
+    typeof run.id === 'string' && worldIdPattern.test(run.id) &&
+    Number.isSafeInteger(run.buttonVersion) && run.buttonVersion >= 0 &&
+    Number.isSafeInteger(run.sourceLampVersion) && run.sourceLampVersion >= 0 &&
+    typeof run.lampId === 'string' && /^[a-zA-Z0-9_-]{1,128}$/.test(run.lampId) &&
+    Number.isSafeInteger(run.lampVersion) && run.lampVersion >= 0 &&
+    Number.isSafeInteger(run.dueAt) && run.dueAt >= 0 &&
+    ['running','completed','stopped','stale'].includes(run.status) &&
+    (run.reason === null || buttonRunReasons.includes(run.reason));
+}
 function validateLighting(value) {
   if (!exactKeys(value,['version','ambientIntensity','sunIntensity']) || !Number.isSafeInteger(value.version) || value.version < 0 ||
       !inRange(value.ambientIntensity,0,4) || !inRange(value.sunIntensity,0,5)) fail('invalid_state','Invalid saved world lighting.',500);
 }
-export function emptyWorld() { return { version: 3, worldId: randomUUID(), catalogVersion: 1, catalog: defaultCatalog(), revision: 0, lighting:defaultLighting(), objects: [], players: [], projects: [] }; }
+export function emptyWorld() { return { version: 4, worldId: randomUUID(), catalogVersion: 1, catalog: defaultCatalog(), revision: 0, lighting:defaultLighting(), objects: [], players: [], projects: [] }; }
 export function migrateWorld(state) {
   if (state?.version === 1) return migrateWorld(validateWorld({...state,version:2,worldId:randomUUID(),catalogVersion:1,catalog:defaultCatalog()}));
-  if (state?.version === 2) return validateWorld({...validateWorld(state),version:3,projects:[]});
+  if (state?.version === 2) return migrateWorld({...validateWorld(state),version:3,projects:[]});
+  if (state?.version === 3) return validateWorld({...validateWorld(state),version:4});
   return validateWorld(state);
 }
 function validLandmarkLabel(value, max, multiline = false) {
@@ -80,8 +102,8 @@ function validateProject(project, worldId, worldRevision) {
   }
 }
 export function validateWorld(state) {
-  if (!state || ![1,2,3].includes(state.version) || (state.version >= 2 && (typeof state.worldId !== 'string' || !worldIdPattern.test(state.worldId) || !Number.isSafeInteger(state.catalogVersion) || state.catalogVersion < 1 || !validCatalog(state.catalog))) ||
-      (state.version === 3 && (!Array.isArray(state.projects) || state.projects.length > 1000)) ||
+  if (!state || ![1,2,3,4].includes(state.version) || (state.version >= 2 && (typeof state.worldId !== 'string' || !worldIdPattern.test(state.worldId) || !Number.isSafeInteger(state.catalogVersion) || state.catalogVersion < 1 || !validCatalog(state.catalog))) ||
+      (state.version >= 3 && (!Array.isArray(state.projects) || state.projects.length > 1000)) ||
       !Number.isSafeInteger(state.revision) || state.revision < 0 || !Array.isArray(state.objects) || state.objects.length > 5000 || !Array.isArray(state.players) || state.players.length > 1000) fail('invalid_state', 'Invalid saved world. Refusing to overwrite it.', 500);
   state = structuredClone(state);
   if (!Object.hasOwn(state,'lighting')) state.lighting = defaultLighting();
@@ -121,6 +143,9 @@ export function validateWorld(state) {
       if (!Number.isSafeInteger(o.version) || o.version < 0) fail('invalid_state','Invalid saved object version.',500);
       if (!Object.hasOwn(o,'usePolicy')) o.usePolicy = 'owner_admin';
       if (!['owner_admin','all_players'].includes(o.usePolicy)) fail('invalid_state','Invalid saved use policy.',500);
+      if (Object.hasOwn(o,'rule') && o.rule !== null && !validButtonRule(o.rule)) fail('invalid_state','Invalid saved button rule.',500);
+      if (Object.hasOwn(o,'lastRun') && o.lastRun !== null && !validButtonRun(o.lastRun)) fail('invalid_state','Invalid saved button run.',500);
+      if (o.rule && o.targetId !== null) fail('invalid_state','A programmed button cannot also have a legacy target.',500);
     }
     for (const [key, value] of Object.entries(physicsDefaults[o.type])) {
       if (!Object.hasOwn(o, key)) o[key] = ['door','gate'].includes(o.type) && key === 'blocksMovement' ? o.state !== 'open' : value;
@@ -137,7 +162,7 @@ export function validateWorld(state) {
     if (!Object.hasOwn(p, 'velocityY')) { p.position.y = 0; p.velocityY = 0; }
     else if (typeof p.velocityY !== 'number' || !Number.isFinite(p.velocityY) || Math.abs(p.velocityY) > 20) fail('invalid_state', 'Invalid saved player movement.', 500);
   }
-  if (state.version === 3) {
+  if (state.version >= 3) {
     const projectIds = new Set();
     for (const project of state.projects) {
       validateProject(project,state.worldId,state.revision);
@@ -304,8 +329,8 @@ export function applyCommand(state, actor, command, deltaSeconds = 0.25, context
       const object = next.objects.find(o => o.id === command.id);
       if (!object) fail('not_found','Object not found.',404);
       const lamp=object.type==='lamp',button=object.type==='button',interactive=['door','gate','button','lamp'].includes(object.type);
-      const editable = ['position','size','color',...(interactive?[]:['blocksMovement','supportsPlayer']),...(object.type==='sign'?['text']:[]),...(object.type==='beacon'?['name']:[]),...(interactive?['usePolicy']:[]),...(lamp?['intensity','range']:[]),...(button?['targetId','targetState']:[])];
-      const configFields = ['usePolicy',...(lamp?['intensity','range']:[]),...(button?['targetId','targetState']:[])];
+      const editable = ['position','size','color',...(interactive?[]:['blocksMovement','supportsPlayer']),...(object.type==='sign'?['text']:[]),...(object.type==='beacon'?['name']:[]),...(interactive?['usePolicy']:[]),...(lamp?['intensity','range']:[]),...(button?['targetId','targetState','rule']:[])];
+      const configFields = ['usePolicy',...(lamp?['intensity','range']:[]),...(button?['targetId','targetState','rule']:[])];
       const updateFields = Object.keys(command).filter(key => !['type','id','expected'].includes(key));
       const ownerConfigOnly = interactive && object.ownerId === actor.id && updateFields.length > 0 && updateFields.every(key => configFields.includes(key));
       if (actor.role !== 'admin' && !(object.ownerId === actor.id && (actor.role === 'builder' || ownerConfigOnly))) fail('forbidden','Only the owner or an admin may edit this object.',403);
@@ -341,6 +366,9 @@ export function applyCommand(state, actor, command, deltaSeconds = 0.25, context
           } else if (key === 'targetState') {
             if (!['open','closed'].includes(expected[key])) fail('invalid_command','Expected button state is invalid.');
             matches = expected[key] === object[key];
+          } else if (key === 'rule') {
+            if (expected[key] !== null && !validButtonRule(expected[key])) fail('invalid_command','Expected button rule is invalid.');
+            matches = sameButtonRule(expected[key],object.rule);
           } else {
             const previous = vector(expected[key],key === 'size');
             matches = ['x','y','z'].every(axis => previous[axis] === object[key][axis]);
@@ -356,7 +384,16 @@ export function applyCommand(state, actor, command, deltaSeconds = 0.25, context
         if (!next.objects.some(item => item.id === command.targetId && ['door','gate'].includes(item.type))) fail('invalid_target','A button must link to an existing door or gate.',409);
       }
       if (Object.hasOwn(command,'targetState') && !['open','closed'].includes(command.targetState)) fail('invalid_command','Button target state must be open or closed.');
-      const before = interactive ? {position:{...object.position},size:{...object.size},color:object.color,usePolicy:object.usePolicy,intensity:object.intensity,range:object.range,targetId:object.targetId,targetState:object.targetState} : null;
+      if (Object.hasOwn(command,'rule') && command.rule !== null) {
+        if (!validButtonRule(command.rule)) fail('invalid_command','A button rule needs a lamp ID, an integer duration of 1–86400 seconds, and enabled.');
+        const lampTarget=next.objects.find(item=>item.id===command.rule.lampId && item.type==='lamp');
+        if (!lampTarget) fail('invalid_target','A button rule must reference an existing lamp.',409);
+        if (!canUse(actor,lampTarget)) fail('forbidden','You do not have permission to configure the target lamp.',403);
+      }
+      const nextTargetId=Object.hasOwn(command,'targetId')?command.targetId:object.targetId;
+      const nextRule=Object.hasOwn(command,'rule')?command.rule:(object.rule??null);
+      if (button && nextRule && nextTargetId !== null) fail('invalid_command','A button can use either its legacy door/gate target or a lamp rule.');
+      const before = interactive ? {position:{...object.position},size:{...object.size},color:object.color,usePolicy:object.usePolicy,intensity:object.intensity,range:object.range,targetId:object.targetId,targetState:object.targetState,rule:object.rule??null} : null;
       if (Object.hasOwn(command,'position')) object.position = vector(command.position);
       if (Object.hasOwn(command,'size')) {
         const size = vector(command.size,true);
@@ -377,9 +414,9 @@ export function applyCommand(state, actor, command, deltaSeconds = 0.25, context
         if (!editable.includes(key) || !validLandmarkLabel(command[key],key==='text'?240:48,key==='text')) fail('invalid_landmark_label','Landmark text or name is invalid.');
         object[key] = command[key];
       }
-      for (const key of ['usePolicy','targetId','targetState','intensity','range']) if (Object.hasOwn(command,key)) object[key] = command[key];
-      const versionedFields=lamp?['position','size','color','usePolicy','intensity','range']:['position','size','usePolicy',...(button?['targetId','targetState']:[])];
-      if (interactive && versionedFields.some(key => Object.hasOwn(command,key) && JSON.stringify(object[key]) !== JSON.stringify(before[key]))) {
+      for (const key of ['usePolicy','targetId','targetState','intensity','range','rule']) if (Object.hasOwn(command,key)) object[key] = command[key];
+      const versionedFields=lamp?['position','size','color','usePolicy','intensity','range']:['position','size','usePolicy',...(button?['targetId','targetState','rule']:[])];
+      if (interactive && versionedFields.some(key => Object.hasOwn(command,key) && (key==='rule'?!sameButtonRule(object.rule,before.rule):JSON.stringify(object[key]) !== JSON.stringify(before[key])))) {
         if (object.version >= Number.MAX_SAFE_INTEGER) fail('revision_exhausted','Object version limit reached.',409);
         object.version++;
       }
@@ -421,7 +458,33 @@ export function applyCommand(state, actor, command, deltaSeconds = 0.25, context
       if (!button || button.type !== 'button') fail('not_found','Button not found.',404);
       if (!canUse(actor,button)) fail('forbidden','You do not have permission to use this button.',403);
       requireUseRange(next,actor,button);
+      const previousRun=button.lastRun;
+      if (previousRun && previousRun.buttonVersion === command.expectedVersion && previousRun.sourceLampVersion === command.expectedTargetVersion) {
+        changed=false;result={button,object:next.objects.find(o=>o.id===previousRun.lampId)??null,run:previousRun};break;
+      }
       if (command.expectedVersion !== button.version) fail('conflict','The button changed since it was read. Refresh before using it.',409);
+      if (button.rule) {
+        if (!button.rule.enabled) fail('rule_stopped','This button rule is stopped.',409);
+        const lamp=next.objects.find(o=>o.id===button.rule.lampId);
+        if (!lamp || lamp.type!=='lamp') fail('not_found','The button rule lamp no longer exists.',404);
+        if (!canUse(actor,lamp)) fail('forbidden','You do not have permission to use the target lamp.',403);
+        if (previousRun?.status==='running') {
+          if (previousRun.buttonVersion!==button.version || previousRun.lampId!==button.rule.lampId) fail('conflict','The button rule changed while a run is active.',409);
+          if (command.expectedTargetVersion !== previousRun.sourceLampVersion && command.expectedTargetVersion !== lamp.version) fail('conflict','The lamp changed since the active run began.',409);
+          changed=false;result={button,object:lamp,run:previousRun};break;
+        }
+        if (lamp.version !== command.expectedTargetVersion) fail('conflict','The lamp changed since it was read. Refresh before using the button.',409);
+        const now=Number.isSafeInteger(context?.now)?context.now:Date.now();
+        const dueAt=now+button.rule.durationSeconds*1000;
+        if (!Number.isSafeInteger(dueAt)) fail('invalid_rule','The timer deadline is outside the supported range.');
+        if (!lamp.on) {
+          if (lamp.version>=Number.MAX_SAFE_INTEGER) fail('revision_exhausted','Lamp version limit reached.',409);
+          lamp.on=true;lamp.version++;
+        }
+        button.lastRun={id:randomUUID(),buttonVersion:button.version,sourceLampVersion:command.expectedTargetVersion,
+          lampId:lamp.id,lampVersion:lamp.version,dueAt,status:'running',reason:null};
+        result={button,object:lamp,run:button.lastRun};break;
+      }
       if (!button.targetId) fail('invalid_target','The button has no configured target.',409);
       const object = next.objects.find(o => o.id === button.targetId);
       if (!object || !['door','gate'].includes(object.type)) fail('not_found','The button target no longer exists.',404);
@@ -435,13 +498,42 @@ export function applyCommand(state, actor, command, deltaSeconds = 0.25, context
       }
       result = {object,button}; break;
     }
+    case 'stop_rule': {
+      if (!exactKeys(command,['type','id','expectedVersion']) || typeof command.id!=='string' || !/^[a-zA-Z0-9_-]{1,128}$/.test(command.id) ||
+          !Number.isSafeInteger(command.expectedVersion) || command.expectedVersion<0) fail('invalid_command','stop_rule requires a button ID and current version.');
+      const button=next.objects.find(o=>o.id===command.id && o.type==='button');
+      if (!button) fail('not_found','Button not found.',404);
+      if (actor.role!=='admin' && actor.id!==button.ownerId) fail('forbidden','Only the button owner or an admin may stop its rule.',403);
+      if (!button.rule) fail('invalid_target','The button has no lamp rule.',409);
+      const replayStop=command.expectedVersion===button.lastRun?.buttonVersion && !button.rule.enabled && button.lastRun?.status==='stopped';
+      if (replayStop) { changed=false;result={button,object:next.objects.find(o=>o.id===button.lastRun.lampId)??null,run:button.lastRun};break; }
+      if (command.expectedVersion!==button.version) fail('conflict','The button changed since it was read. Refresh before stopping the rule.',409);
+      const disableRule=button.rule.enabled;
+      const run=button.lastRun;
+      if (!disableRule && run?.status!=='running') { changed=false;result={button,object:null,run:run??null};break; }
+      if (disableRule) {
+        if (button.version>=Number.MAX_SAFE_INTEGER) fail('revision_exhausted','Button version limit reached.',409);
+        button.rule.enabled=false;button.version++;
+      }
+      let lamp=null;
+      if (run?.status==='running') {
+        lamp=next.objects.find(o=>o.id===run.lampId)??null;
+        if (lamp?.type==='lamp' && lamp.version===run.lampVersion && lamp.on) {
+          if (lamp.version>=Number.MAX_SAFE_INTEGER) fail('revision_exhausted','Lamp version limit reached.',409);
+          lamp.on=false;lamp.version++;run.status='stopped';run.reason=actor.role==='admin'?'stopped_by_admin':'stopped_by_owner';
+        } else {
+          run.status='stale';run.reason=!lamp||lamp.type!=='lamp'?'lamp_missing':lamp.version>=Number.MAX_SAFE_INTEGER?'lamp_version_exhausted':'lamp_changed';
+        }
+      }
+      result={button,object:lamp,run:run??null};break;
+    }
     case 'remove': {
       const index = next.objects.findIndex(o => o.id === command.id);
       if (index < 0) fail('not_found','Object not found.',404);
       if (actor.role !== 'admin' && (actor.role !== 'builder' || next.objects[index].ownerId !== actor.id)) fail('forbidden','Only the owner or an admin may remove this object.',403);
       next.objects.splice(index,1); break;
     }
-    default: fail('invalid_command','Supported commands: move, move_group, build, build_group, update, set_lighting, set_state, use, remove.');
+    default: fail('invalid_command','Supported commands: move, move_group, build, build_group, update, set_lighting, set_state, use, stop_rule, remove.');
   }
   if (!changed) return {state:next,result:{revision:state.revision,...result}};
   if (state.revision >= Number.MAX_SAFE_INTEGER) fail('revision_exhausted','World revision limit reached.',409);
