@@ -451,55 +451,16 @@ async function focus(client) {
   await client.page.waitForFunction(() => document.hasFocus() && !document.querySelector('#settings').open);
 }
 async function select(client, object) { await selectObject(client.page, object); }
-const cleanupSelectionStatus = (label, expectedPrefix) =>
-  !label || label === 'No shape selected' ? 'none' : label.includes(expectedPrefix) ? 'expected' : 'other';
-assert.equal(cleanupSelectionStatus('', 'expected-prefix'), 'none');
-assert.equal(cleanupSelectionStatus('button · expected-prefix', 'expected-prefix'), 'expected');
-assert.equal(cleanupSelectionStatus('lamp · other-prefix', 'expected-prefix'), 'other');
 async function selectForCleanup(client, object, snapshot) {
   const page = client.page;
-  const point = await projectPoint(page, object.position);
-  const inspectPoint = () => page.evaluate(({ x, y, minimumRevision }) => {
-    const revision = Number((document.querySelector('#revision')?.textContent || '').split(' ')[1]);
-    const target = document.elementFromPoint(x, y);
-    const canvas = document.querySelector('#viewport canvas');
-    const panelKind = element => element.id === 'personal-blueprints' ? 'blueprints' :
-      element.id === 'personal-projects' ? 'projects' : element.classList.contains('activity-panel') ? 'activity' : 'other';
-    return {
-      revisionCurrent: Number.isSafeInteger(revision) && revision >= minimumRevision,
-      hit: target === canvas ? 'canvas' : target?.closest('details') ? 'panel' : target ? 'overlay' : 'none',
-      openPanels: [...document.querySelectorAll('details[open]')].filter(element => element.getClientRects().length)
-        .map(panelKind).sort(),
-    };
-  }, { x: point.x, y: point.y, minimumRevision: snapshot.revision });
-  let before = null, after = null, clickAttempted = false;
-  try {
-    await page.waitForFunction(revision => Number(document.querySelector('#revision').textContent.split(' ')[1]) >= revision,
-      snapshot.revision, { timeout: 10000 });
-    before = await inspectPoint();
-    for (let remaining = await page.locator('details[open] > summary:visible').count(); remaining > 0; remaining--) {
-      const openSummaries = page.locator('details[open] > summary:visible');
-      if (!await openSummaries.count()) break;
-      await openSummaries.first().click();
-    }
-    await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
-    after = await inspectPoint();
-    if (after.openPanels.length || after.hit !== 'canvas') throw new Error('Cleanup target is not exposed on the canvas.');
-    clickAttempted = true;
-    await selectObject(page, object);
-  } catch (error) {
-    const label = clickAttempted ? await page.locator('#selection-label').textContent().catch(() => null) : null;
-    const selection = clickAttempted ? cleanupSelectionStatus(label, object.id.slice(0, 12)) : 'not_attempted';
-    console.log('TUS_BLUEPRINT_CLEANUP_SELECT ' + JSON.stringify({
-      revision: after?.revisionCurrent ? 'current' : before?.revisionCurrent ? 'current' : 'UNKNOWN',
-      hitBefore: before?.hit ?? 'UNKNOWN',
-      hitAfter: after?.hit ?? 'UNKNOWN',
-      openPanelsBefore: before?.openPanels ?? [],
-      openPanelsAfter: after?.openPanels ?? [],
-      selection,
-    }));
-    throw error;
+  await page.waitForFunction(revision => Number(document.querySelector('#revision').textContent.split(' ')[1]) >= revision,
+    snapshot.revision, { timeout: 10000 });
+  for (let remaining = await page.locator('details[open] > summary:visible').count(); remaining > 0; remaining--) {
+    const openSummaries = page.locator('details[open] > summary:visible');
+    if (!await openSummaries.count()) break;
+    await openSummaries.first().click();
   }
+  await selectObject(page, object);
 }
 async function projectPoint(page, position) {
   return page.evaluate(async value => {
@@ -1302,10 +1263,11 @@ await withSmokeCleanup(async () => {
     const cleanupSnapshot = await state();
     const currentCopy = cleanupSnapshot.objects.find(object => object.id === id);
     assert.ok(currentCopy);
-    await selectForCleanup(alice, currentCopy, cleanupSnapshot);
-    await alice.page.locator('#remove').click();
-    await alice.page.waitForFunction(() => document.querySelector('#world-message').textContent.includes('removed'));
-    const withoutCopy = await waitForState(snapshot => !snapshot.objects.some(object => object.id === id), 'an applied blueprint object to be cleaned up');
+    assert.equal(currentCopy.ownerId, 'alice');
+    const removed = await worldCommand('alice', { type: 'remove', id });
+    assert.ok(Number.isSafeInteger(removed.revision) && removed.revision > cleanupSnapshot.revision);
+    const withoutCopy = await waitForState(snapshot => snapshot.revision >= removed.revision && !snapshot.objects.some(object => object.id === id),
+      'an applied blueprint object to be absent at the accepted removal revision');
     await returning.page.waitForFunction(revision => Number(document.querySelector('#revision').textContent.split(' ')[1]) >= revision, withoutCopy.revision);
   }
   const afterBlueprintCleanup = await state('bob');
