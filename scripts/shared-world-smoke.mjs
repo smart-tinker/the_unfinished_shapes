@@ -57,7 +57,9 @@ async function blueprintRead(id, blueprintId) {
 async function addGroupSelection(client, object) {
   await client.page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
   const point = await projectPoint(client.page, object.position);
-  await client.page.mouse.click(point.x, point.y, { modifiers: ['Control'] });
+  await client.page.keyboard.down('Control');
+  try { await client.page.mouse.click(point.x, point.y); }
+  finally { await client.page.keyboard.up('Control'); }
   await client.page.waitForFunction(() => document.querySelector('#selection-label').textContent.startsWith('2 shapes selected'));
 }
 const jumpTraceResults = new Set(['accepted', 'stale', 'rejected', 'request-failed']);
