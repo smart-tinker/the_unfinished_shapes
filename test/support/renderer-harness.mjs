@@ -48,11 +48,11 @@ export function rendererHarness() {
   }
   const context = vm.createContext({ console, structuredClone, JSON, Number, Object, Map, String, Boolean, PLAYER_BOUNDARY, SHAPE_DEFAULT_SIZES,
     selectedId: null, selectedIds: new Set(), selectionBoxes: new Map(), MAX_GROUP_SELECTION: 32,
-    settingsGeneration: 0, worldConnectionGeneration: 0, worldStateRequestSequence: 0,
+    settingsGeneration: 0, worldConnectionGeneration: 0, worldStateRequestSequence: 0, buttonRulePreview: null,
     pendingRemovals: new Map(), activeWorldPoll: null, bridge: null, agentControlState: null, agentControlBusy: false, localMovementVersion: 0, latestStateRevision: -1, syncPersonalProjectContext:()=>{}, clearPersonalProjectState:()=>{},
     boxSelectMode: false, boxCandidate: null, movePreview: null, dragCandidate: null,
     worldLightingPreview: null, lampLights: new Map(), previewLampLights: new Map(), updateWorldLighting: () => {}, updateLightingControls: () => {}, updateRemoveButton: () => {}, confirmPendingRemovals: () => {},
-    agentBuildPreview: null, clearAgentBuildPreview: () => {}, updateAgentBuildPreviewControls: () => {}, poll: async () => {},
+    agentBuildPreview: null, clearAgentBuildPreview: () => {}, updateAgentBuildPreviewControls: () => {}, clearButtonLampRulePreview: () => {}, poll: async () => {},
     window,
     document: { createElement: tag => { const node = element(`generated-${++sequence}`); node.tagName = String(tag).toUpperCase(); if (tag === 'details') node.open = false; return node; }, activeElement: null, querySelector: () => null }, $: element,
   });

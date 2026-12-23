@@ -604,6 +604,7 @@ await withSmokeCleanup(async () => {
    await alice.page.waitForFunction(()=>document.querySelector('#world-message').textContent.includes('Shape added to the shared world.'));
    let lampState=await state();const lamp=lampState.objects.find(object=>object.type==='lamp');
    assert.ok(lamp);assert.equal(lamp.on,true);assert.equal(lamp.usePolicy,'owner_admin');
+   const originalLampUsePolicy=lamp.usePolicy;
    await Promise.all(clients.map(client=>client.page.waitForFunction(revision=>Number(document.querySelector('#revision').textContent.split(' ')[1])>=revision,lampState.revision)));
    await select(alice,lamp);
    await alice.page.locator('#edit-lamp-off').click();
@@ -615,6 +616,136 @@ await withSmokeCleanup(async () => {
    await alice.page.waitForFunction(()=>document.querySelector('#world-message').textContent.includes('applied'));
    lampState=await waitForState(snapshot=>snapshot.objects.find(object=>object.id===lamp.id)?.on===true,'lamp on state to persist');
    assert.equal(lampState.objects.find(object=>object.id===lamp.id).version,2);
+
+  for (const client of clients) assert.equal(await client.page.locator('#send').isDisabled(),true,'the shared-world demo must not start a Codex turn');
+  await select(alice,lamp);
+  await alice.page.locator('#edit-use-policy').selectOption('all_players');
+  await alice.page.locator('#edit-interaction-apply').click();
+  await alice.page.waitForFunction(()=>document.querySelector('#edit-message').textContent.includes('Changes saved on the server.'));
+  lampState=await waitForState(snapshot=>snapshot.objects.find(object=>object.id===lamp.id)?.usePolicy==='all_players','lamp access for both players to be saved');
+  await Promise.all(clients.map(client=>client.page.waitForFunction(revision=>Number(document.querySelector('#revision').textContent.split(' ')[1])>=revision,lampState.revision)));
+  assert.equal(await alice.page.locator('#edit-lamp-off').isDisabled(),false,'saving lamp access refreshes the selected action immediately');
+  await select(alice,lampState.objects.find(object=>object.id===lamp.id));
+  await alice.page.locator('#edit-lamp-off').click();
+  await alice.page.waitForFunction(()=>document.querySelector('#world-message').textContent.includes('Interactive action applied.'));
+  lampState=await waitForState(snapshot=>snapshot.objects.find(object=>object.id===lamp.id)?.on===false,'lamp off before the timer demo');
+  await Promise.all(clients.map(client=>client.page.waitForFunction(revision=>Number(document.querySelector('#revision').textContent.split(' ')[1])>=revision,lampState.revision)));
+
+  alice.graphics.phase('shared button lamp timer preview and use');
+  const beforeTimerButtonBuild=await state();
+  await alice.page.locator('[data-kind="button"]').click();
+  await alice.page.locator('#build-x').fill('0');
+  await alice.page.locator('#build-z').fill('2');
+  await alice.page.locator('#build-preview').click();
+  await alice.page.waitForFunction(()=>!document.querySelector('#build-project-target').hidden);
+  await alice.page.locator('#build-project-criterion').selectOption('');
+  assert.equal(await alice.page.locator('#build-apply').textContent(),'Apply to world');
+  const afterTimerButtonPreview=await state();
+  assert.equal(afterTimerButtonPreview.revision,beforeTimerButtonBuild.revision,'the button build preview is local');
+  assert.deepEqual(afterTimerButtonPreview.objects,beforeTimerButtonBuild.objects,'the button is absent before explicit Apply');
+  await alice.page.locator('#build-apply').click();
+  await alice.page.waitForFunction(()=>document.querySelector('#world-message').textContent.includes('Shape added to the shared world.'));
+  let timerButtonState=await waitForState(snapshot=>snapshot.objects.some(object=>object.type==='button'),'Alice button build to reach shared state');
+  let timerButton=timerButtonState.objects.find(object=>object.type==='button');
+  assert.ok(timerButton);
+  assert.equal(timerButton.ownerId,'alice');
+  assert.equal(timerButton.targetId??null,null);
+  assert.equal(timerButton.rule??null,null);
+  await Promise.all(clients.map(client=>client.page.waitForFunction(revision=>Number(document.querySelector('#revision').textContent.split(' ')[1])>=revision,timerButtonState.revision)));
+
+  await select(alice,timerButton);
+  await alice.page.locator('#edit-use-policy').selectOption('all_players');
+  await alice.page.locator('#edit-interaction-apply').click();
+  await alice.page.waitForFunction(()=>document.querySelector('#edit-message').textContent.includes('Changes saved on the server.'));
+  timerButtonState=await waitForState(snapshot=>snapshot.objects.find(object=>object.id===timerButton.id)?.usePolicy==='all_players','button access for both players to be saved');
+  await Promise.all(clients.map(client=>client.page.waitForFunction(revision=>Number(document.querySelector('#revision').textContent.split(' ')[1])>=revision,timerButtonState.revision)));
+  timerButton=timerButtonState.objects.find(object=>object.id===timerButton.id);
+  await select(alice,timerButton);
+  const beforeTimerRulePreview=await state();
+  await alice.page.locator('#edit-button-rule-lamp').selectOption(lamp.id);
+  await alice.page.locator('#edit-button-rule-duration').fill('10');
+  await alice.page.locator('#edit-button-rule-preview').click();
+  await alice.page.waitForFunction(()=>document.querySelector('#edit-button-rule-preview-status').textContent.includes('Local preview only'));
+  const previewButtonVersion=beforeTimerRulePreview.objects.find(object=>object.id===timerButton.id).version;
+  const previewLampVersion=beforeTimerRulePreview.objects.find(object=>object.id===lamp.id).version;
+  assert.equal(await alice.page.locator('#edit-button-rule-preview-status').textContent(),`Local preview only: the button will turn the selected lamp on for 10 seconds. Apply uses button version ${previewButtonVersion} and lamp version ${previewLampVersion}; the shared world is unchanged.`);
+  assert.equal(await alice.page.locator('#edit-button-rule-apply').isVisible(),true);
+  const afterTimerRulePreview=await state();
+  assert.equal(afterTimerRulePreview.revision,beforeTimerRulePreview.revision,'the lamp timer preview does not change the shared revision');
+  assert.deepEqual(afterTimerRulePreview.objects,beforeTimerRulePreview.objects,'the timer rule is absent before explicit Apply');
+  assert.equal(afterTimerRulePreview.objects.find(object=>object.id===timerButton.id)?.rule??null,null);
+  await alice.page.locator('#edit-button-rule-apply').click();
+  await alice.page.waitForFunction(()=>document.querySelector('#edit-button-rule-preview-status').textContent==='Lamp timer rule saved.');
+  timerButtonState=await waitForState(snapshot=>{
+    const button=snapshot.objects.find(object=>object.id===timerButton.id);
+    return button?.rule?.enabled===true&&button.rule.lampId===lamp.id&&button.rule.durationSeconds===10;
+  },'the versioned lamp timer rule to be saved');
+  timerButton=timerButtonState.objects.find(object=>object.id===timerButton.id);
+  assert.equal(timerButton.lastRun??null,null,'configuring a timer does not start it');
+  await Promise.all(clients.map(client=>client.page.waitForFunction(revision=>Number(document.querySelector('#revision').textContent.split(' ')[1])>=revision,timerButtonState.revision)));
+
+  const timerLamp=timerButtonState.objects.find(object=>object.id===lamp.id);
+  await Promise.all([select(alice,timerLamp),select(bob,timerButton)]);
+  assert.equal(await bob.page.locator('#edit-use-button').isDisabled(),false,'Bob can use the explicitly shared button and lamp');
+  await bob.page.locator('#edit-use-button').click();
+  await bob.page.waitForFunction(()=>document.querySelector('#world-message').textContent.includes('Interactive action applied.'));
+  const runningTimerState=await waitForState(snapshot=>{
+    const button=snapshot.objects.find(object=>object.id===timerButton.id);
+    const object=snapshot.objects.find(item=>item.id===lamp.id);
+    return button?.lastRun?.status==='running'&&object?.on===true;
+  },'Bob button use to turn on the shared lamp');
+  const runningButton=runningTimerState.objects.find(object=>object.id===timerButton.id);
+  assert.equal(runningButton.lastRun.reason,null);
+  await Promise.all(clients.map(client=>client.page.waitForFunction(revision=>Number(document.querySelector('#revision').textContent.split(' ')[1])>=revision,runningTimerState.revision)));
+  await bob.page.waitForFunction(()=>document.querySelector('#edit-button-rule-status').textContent==='Lamp timer running.');
+  await Promise.all([select(alice,timerLamp),select(bob,timerLamp)]);
+  await Promise.all(clients.map(client=>client.page.waitForFunction(revision=>{
+    const displayed=Number(document.querySelector('#revision').textContent.split(' ')[1]);
+    return displayed>=revision&&document.querySelector('#edit-lamp-on').disabled&&!document.querySelector('#edit-lamp-off').disabled;
+  },runningTimerState.revision)));
+  const [aliceRunning,bobRunning]=await Promise.all([state('alice'),state('bob')]);
+  for(const snapshot of [aliceRunning,bobRunning]){
+    assert.equal(snapshot.objects.find(object=>object.id===lamp.id)?.on,true,'both player credentials read the activated shared lamp');
+    assert.equal(snapshot.objects.find(object=>object.id===timerButton.id)?.lastRun?.status,'running');
+  }
+
+  const completedTimerState=await waitForState(snapshot=>{
+    const button=snapshot.objects.find(object=>object.id===timerButton.id);
+    const object=snapshot.objects.find(item=>item.id===lamp.id);
+    return button?.lastRun?.status==='completed'&&object?.on===false;
+  },'the 10-second button timer to turn off the shared lamp',15000);
+  assert.equal(completedTimerState.objects.find(object=>object.id===timerButton.id)?.lastRun?.reason,'duration_elapsed');
+  await Promise.all(clients.map(client=>client.page.waitForFunction(revision=>Number(document.querySelector('#revision').textContent.split(' ')[1])>=revision,completedTimerState.revision)));
+  await Promise.all([select(alice,completedTimerState.objects.find(object=>object.id===lamp.id)),select(bob,completedTimerState.objects.find(object=>object.id===lamp.id))]);
+  await Promise.all(clients.map(client=>client.page.waitForFunction(revision=>{
+    const displayed=Number(document.querySelector('#revision').textContent.split(' ')[1]);
+    return displayed>=revision&&!document.querySelector('#edit-lamp-on').disabled&&document.querySelector('#edit-lamp-off').disabled;
+  },completedTimerState.revision)));
+  await select(bob,completedTimerState.objects.find(object=>object.id===timerButton.id));
+  await bob.page.waitForFunction(()=>document.querySelector('#edit-button-rule-status').textContent==='Last lamp timer completed.');
+  const [aliceCompleted,bobCompleted]=await Promise.all([state('alice'),state('bob')]);
+  for(const snapshot of [aliceCompleted,bobCompleted]){
+    assert.equal(snapshot.objects.find(object=>object.id===lamp.id)?.on,false,'both player credentials read the timed-off shared lamp');
+    assert.equal(snapshot.objects.find(object=>object.id===timerButton.id)?.lastRun?.status,'completed');
+  }
+
+  await select(alice,completedTimerState.objects.find(object=>object.id===timerButton.id));
+  await alice.page.locator('#remove').click();
+  await alice.page.waitForFunction(()=>document.querySelector('#world-message').textContent.includes('removed'));
+  const afterTimerButtonRemoval=await waitForState(snapshot=>!snapshot.objects.some(object=>object.id===timerButton.id),'the smoke button to be removed');
+  await Promise.all(clients.map(client=>client.page.waitForFunction(revision=>Number(document.querySelector('#revision').textContent.split(' ')[1])>=revision,afterTimerButtonRemoval.revision)));
+  assert.equal(afterTimerButtonRemoval.objects.some(object=>object.id===timerButton.id),false);
+  await select(alice,afterTimerButtonRemoval.objects.find(object=>object.id===lamp.id));
+  await alice.page.locator('#edit-use-policy').selectOption(originalLampUsePolicy);
+  await alice.page.locator('#edit-interaction-apply').click();
+  await alice.page.waitForFunction(()=>document.querySelector('#edit-message').textContent.includes('Changes saved on the server.'));
+  lampState=await waitForState(snapshot=>snapshot.objects.find(object=>object.id===lamp.id)?.usePolicy===originalLampUsePolicy,'the original lamp access policy to be restored');
+  await Promise.all(clients.map(client=>client.page.waitForFunction(revision=>Number(document.querySelector('#revision').textContent.split(' ')[1])>=revision,lampState.revision)));
+  assert.equal(await alice.page.locator('#edit-lamp-on').isDisabled(),false,'the selected lamp action remains available after access is restored');
+  await alice.page.locator('#edit-lamp-on').click();
+  await alice.page.waitForFunction(()=>document.querySelector('#world-message').textContent.includes('Interactive action applied.'));
+  lampState=await waitForState(snapshot=>snapshot.objects.find(object=>object.id===lamp.id)?.on===true,'lamp on state to be restored for the existing restart gate');
+  await Promise.all(clients.map(client=>client.page.waitForFunction(revision=>Number(document.querySelector('#revision').textContent.split(' ')[1])>=revision,lampState.revision)));
 
   alice.graphics.phase('collision and jump onto a walkable top');
   await focus(alice);

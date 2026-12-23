@@ -915,7 +915,7 @@ test('a catalog preview whose apply payload differs from the visible design is r
 test('interactive object palette and inspector controls are present in the client',()=>{
  const html=readFileSync(new URL('../src/index.html',import.meta.url),'utf8');
  for(const kind of ['door','gate','button'])assert.match(html,new RegExp('data-kind="'+kind+'"'));
- for(const id of ['edit-use-policy','edit-target-id','edit-target-state','interactive-actions','edit-open','edit-close','edit-use-button'])assert.match(html,new RegExp('id="'+id+'"'));
+ for(const id of ['edit-use-policy','edit-target-id','edit-target-state','interactive-actions','edit-open','edit-close','edit-use-button','edit-button-rule-lamp','edit-button-rule-duration','edit-button-rule-preview','edit-button-rule-apply','edit-button-rule-cancel','edit-stop-button-rule','edit-button-rule-status','edit-button-rule-preview-status'])assert.match(html,new RegExp('id="'+id+'"'));
 });
 
 test('interactive palette designs use safe default dimensions',()=>{
@@ -951,8 +951,10 @@ test('inspector exposes each object policy and retains a missing button target',
  const door={id:'door-1',type:'door',ownerId:'alice',color:'#886644',position:{x:0,y:1.5,z:0},size:{x:1,y:3,z:.25},blocksMovement:true,supportsPlayer:false,state:'closed',usePolicy:'all_players',version:4};
  const button={id:'button-1',type:'button',ownerId:'alice',color:'#886644',position:{x:1,y:.25,z:0},size:{x:.5,y:.5,z:.25},blocksMovement:false,supportsPlayer:false,targetId:'removed-door',targetState:'open',usePolicy:'owner_admin',version:2};
  const target={...door,id:'gate-1',type:'gate'};
- h.context.role='admin';h.context.meId='alice';h.context.editing=false;h.context.worldState={objects:[door,target,button]};
- h.load('function fillInspector(object)','function updateMovePreviewFromInspector()');
+ const freeButton={...button,id:'free-button',targetId:null,version:5};
+ const lamp={id:'lamp-1',type:'lamp',ownerId:'alice',color:'#ffe3a1',position:{x:2,y:.5,z:0},size:{x:.5,y:.5,z:.5},blocksMovement:false,supportsPlayer:false,on:false,intensity:1,range:8,usePolicy:'owner_admin',version:7};
+ h.context.role='admin';h.context.meId='alice';h.context.editing=false;h.context.buttonRulePreview=null;h.context.worldState={worldId:'world-1',objects:[door,target,button,freeButton,lamp]};
+ h.load('function clearButtonLampRulePreview(','function updateMovePreviewFromInspector()');
  h.context.current=door;h.run('fillInspector(current)');
  assert.equal(h.element('edit-use-policy').value,'all_players');
  assert.equal(h.element('interactive-actions').hidden,false);
@@ -961,16 +963,118 @@ test('inspector exposes each object policy and retains a missing button target',
  assert.equal(h.element('edit-target-id').value,'removed-door');
  assert.ok(h.element('edit-target-id').children.some(option=>option.value==='removed-door'&&/missing/i.test(option.textContent)));
  assert.equal(h.element('edit-use-button').hidden,false);
+ h.context.current=freeButton;h.run('fillInspector(current)');
+ assert.equal(h.element('edit-button-rule-row').hidden,false);
+ assert.equal(h.element('edit-button-legacy-row').hidden,false);
+ assert.equal(h.element('edit-button-rule-duration').value,'');
+ assert.equal(h.element('edit-button-rule-lamp').children.some(option=>option.value==='lamp-1'),true);
+ assert.equal(h.element('edit-use-button').disabled,true);
+ const programmed={...freeButton,rule:{lampId:'lamp-1',durationSeconds:10,enabled:true},lastRun:{status:'running'}};
+ h.context.current=programmed;h.run('fillInspector(current)');
+ assert.equal(h.element('edit-button-legacy-row').hidden,true);
+ assert.equal(h.element('edit-button-rule-status').textContent,'Lamp timer running.');
+ assert.equal(h.element('edit-use-button').disabled,false);
+ assert.equal(h.element('edit-stop-button-rule').disabled,false);
+ h.context.role='viewer';h.context.meId='bob';h.run('fillInspector(current)');
+ assert.equal(h.element('edit-stop-button-rule').disabled,true);
+ assert.equal(h.element('edit-use-button').disabled,true);
 });
  
+test('button lamp timer preview stays local and applies once with both current versions',async()=>{
+ const h=rendererHarness(),sent=[];
+ const button={id:'button-1',type:'button',ownerId:'alice',color:'#886644',position:{x:1,y:.25,z:0},size:{x:.5,y:.5,z:.25},blocksMovement:false,supportsPlayer:false,targetId:null,targetState:'open',usePolicy:'owner_admin',version:4};
+ const lamp={id:'lamp-1',type:'lamp',ownerId:'alice',color:'#ffe3a1',position:{x:2,y:.5,z:0},size:{x:.5,y:.5,z:.5},blocksMovement:false,supportsPlayer:false,on:false,intensity:1,range:8,usePolicy:'owner_admin',version:9};
+ h.context.role='viewer';h.context.meId='alice';h.context.editing=false;h.context.inspectorDirty=false;h.context.buttonRulePreview=null;
+ h.context.settingsGeneration=0;h.context.worldConnectionGeneration=0;h.context.worldState={worldId:'world-1',objects:[button,lamp]};
+ h.context.objectData=new Map([[button.id,button],[lamp.id,lamp]]);h.context.inspectorBase=button;h.context.selectedId=button.id;h.context.selectedIds=new Set([button.id]);
+ h.context.request=async(path,method,body)=>{sent.push(JSON.parse(JSON.stringify(body)));return {object:{...button,rule:body.rule,version:button.version+1}};};
+ h.context.poll=async()=>{};h.context.feedback=()=>{};h.context.document.querySelectorAll=()=>[];
+ h.load('function clearButtonLampRulePreview(','function updateMovePreviewFromInspector()');
+ h.run('fillInspector(inspectorBase)');
+ h.load('async function command(body)','for (const button of document.querySelectorAll(');
+ h.element('edit-button-rule-lamp').value=lamp.id;h.element('edit-button-rule-duration').value='10';
+ await h.element('edit-button-rule-preview').listeners.click();
+ assert.equal(sent.length,0,'preview must not change shared state');
+ assert.match(h.element('edit-button-rule-preview-status').textContent,/Local preview only: the button will turn the selected lamp on for 10 seconds/);
+ assert.match(h.element('edit-button-rule-preview-status').textContent,/button version 4 and lamp version 9/);
+ assert.equal(h.element('edit-button-rule-apply').hidden,false);
+ await h.element('edit-button-rule-apply').listeners.click();
+ assert.equal(sent.length,1);
+ assert.deepEqual(sent[0],{type:'update',id:'button-1',rule:{lampId:'lamp-1',durationSeconds:10,enabled:true},expectedVersion:4,expectedTargetVersion:9,expected:{rule:null}});
+ assert.equal(h.context.objectData.get('button-1').rule.enabled,true);
+ assert.equal(h.element('edit-button-rule-preview-status').textContent,'Lamp timer rule saved.');
+});
+
+test('button timer preview does not discard other unapplied inspector edits',async()=>{
+ const h=rendererHarness(),sent=[];
+ const button={id:'button-1',type:'button',ownerId:'alice',color:'#886644',position:{x:1,y:.25,z:0},size:{x:.5,y:.5,z:.25},targetId:null,targetState:'open',usePolicy:'owner_admin',version:2};
+ const lamp={id:'lamp-1',type:'lamp',ownerId:'alice',usePolicy:'owner_admin',version:3};
+ h.context.role='viewer';h.context.meId='alice';h.context.editing=false;h.context.buttonRulePreview=null;h.context.settingsGeneration=0;h.context.worldConnectionGeneration=0;
+ h.context.worldState={worldId:'world-1',objects:[button,lamp]};h.context.objectData=new Map([[button.id,button],[lamp.id,lamp]]);
+ h.context.inspectorBase=button;h.context.selectedId=button.id;h.context.selectedIds=new Set([button.id]);
+ h.context.request=async(path,method,body)=>{sent.push(body);return {object:button};};h.context.poll=async()=>{};h.context.feedback=()=>{};h.context.document.querySelectorAll=()=>[];
+ h.load('function clearButtonLampRulePreview(','function updateMovePreviewFromInspector()');h.run('fillInspector(inspectorBase)');
+ h.load('async function command(body)','for (const button of document.querySelectorAll(');
+ h.element('edit-use-policy').value='all_players';h.element('edit-button-rule-lamp').value=lamp.id;h.element('edit-button-rule-duration').value='10';
+ await h.element('edit-button-rule-preview').listeners.click();
+ assert.equal(sent.length,0);
+ assert.equal(h.element('edit-button-rule-apply').hidden,true);
+ assert.match(h.element('edit-button-rule-preview-status').textContent,/Apply or reset the other button edits/);
+});
+
+test('button lamp timer refuses stale target or changed world before posting',async()=>{
+ for(const change of [
+  h=>{const lamp=h.context.objectData.get('lamp-1');h.context.objectData.set('lamp-1',{...lamp,version:lamp.version+1});},
+  h=>{h.context.worldConnectionGeneration++;},
+ ]){
+  const h=rendererHarness(),sent=[];
+  const button={id:'button-1',type:'button',ownerId:'alice',position:{x:1,y:.25,z:0},size:{x:.5,y:.5,z:.25},color:'#886644',blocksMovement:false,supportsPlayer:false,targetId:null,targetState:'open',usePolicy:'owner_admin',version:2};
+  const lamp={id:'lamp-1',type:'lamp',ownerId:'alice',usePolicy:'owner_admin',version:3};
+  h.context.role='viewer';h.context.meId='alice';h.context.editing=false;h.context.buttonRulePreview=null;h.context.settingsGeneration=0;h.context.worldConnectionGeneration=0;
+  h.context.worldState={worldId:'world-1',objects:[button,lamp]};h.context.objectData=new Map([[button.id,button],[lamp.id,lamp]]);
+  h.context.inspectorBase=button;h.context.selectedId=button.id;h.context.selectedIds=new Set([button.id]);
+  h.context.request=async(path,method,body)=>{sent.push(body);return {object:button};};h.context.poll=async()=>{};h.context.feedback=()=>{};h.context.document.querySelectorAll=()=>[];
+  h.load('function clearButtonLampRulePreview(','function updateMovePreviewFromInspector()');h.run('fillInspector(inspectorBase)');
+  h.load('async function command(body)','for (const button of document.querySelectorAll(');
+  h.element('edit-button-rule-lamp').value=lamp.id;h.element('edit-button-rule-duration').value='10';
+  await h.element('edit-button-rule-preview').listeners.click();change(h);
+  await h.element('edit-button-rule-apply').listeners.click();
+  assert.equal(sent.length,0);
+  assert.equal(h.context.buttonRulePreview,null);
+ }
+});
+
+test('rule button Use sends the lamp version and Stop uses the current button version',async()=>{
+ const h=rendererHarness(),sent=[];
+ const button={id:'button-1',type:'button',ownerId:'alice',targetId:null,targetState:'open',usePolicy:'all_players',
+  rule:{lampId:'lamp-1',durationSeconds:30,enabled:true},version:6};
+ const lamp={id:'lamp-1',type:'lamp',ownerId:'alice',usePolicy:'all_players',on:false,version:8};
+ h.context.role='viewer';h.context.meId='alice';h.context.editing=false;h.context.settingsGeneration=0;h.context.worldConnectionGeneration=0;
+ h.context.worldState={worldId:'world-1',objects:[button,lamp]};h.context.objectData=new Map([[button.id,button],[lamp.id,lamp]]);
+ h.context.inspectorBase=button;h.context.fillInspector=()=>{};h.context.selectedId=button.id;h.context.selectedIds=new Set([button.id]);
+ h.context.request=async(path,method,body)=>{sent.push(JSON.parse(JSON.stringify(body)));
+  if(body.type==='use')return {button,object:lamp,run:{status:'running'}};
+  return {button:{...button,rule:{...button.rule,enabled:false},version:button.version+1},object:lamp,run:{status:'stopped'}};
+ };
+ h.context.poll=async()=>{};h.context.feedback=()=>{};h.context.document.querySelectorAll=()=>[];
+ h.load('async function command(body)','for (const button of document.querySelectorAll(');
+ await h.element('edit-use-button').listeners.click();
+ await h.element('edit-stop-button-rule').listeners.click();
+ assert.deepEqual(sent,[
+  {type:'use',id:'button-1',expectedVersion:6,expectedTargetVersion:8},
+  {type:'stop_rule',id:'button-1',expectedVersion:6},
+ ]);
+ assert.equal(h.context.objectData.get('button-1').rule.enabled,false);
+});
+
 test('viewer owner can manage interactive access without editing object geometry',()=>{
  const html=readFileSync(new URL('../src/index.html',import.meta.url),'utf8');
  assert.match(html,/<fieldset id="edit-interaction-fields"/);
  assert.match(html,/id="edit-interaction-apply"/);
  const h=rendererHarness();
  const door={id:'door-1',type:'door',ownerId:'alice',color:'#886644',position:{x:0,y:1.5,z:0},size:{x:1,y:3,z:.25},blocksMovement:true,supportsPlayer:false,state:'closed',usePolicy:'owner_admin',version:0};
- h.context.role='viewer';h.context.meId='alice';h.context.editing=false;h.context.worldState={objects:[door]};
- h.load('function fillInspector(object)','function updateMovePreviewFromInspector()');
+ h.context.role='viewer';h.context.meId='alice';h.context.editing=false;h.context.buttonRulePreview=null;h.context.worldState={worldId:'world-1',objects:[door]};
+ h.load('function clearButtonLampRulePreview(','function updateMovePreviewFromInspector()');
  h.context.current=door;h.run('fillInspector(current)');
  assert.equal(h.element('edit-fields').disabled,true);
  assert.equal(h.element('edit-interaction-fields').hidden,false);
@@ -1044,6 +1148,22 @@ test('inspector submits access and button links with exact current values',async
  assert.deepEqual(viewerPolicy.expected,{usePolicy:'owner_admin'});
 });
 
+
+test('saving lamp access refreshes its selected action after the edit lock clears',async()=>{
+ const h=rendererHarness(),sent=[];
+ const lamp={id:'lamp-1',type:'lamp',ownerId:'alice',color:'#ffe3a1',position:{x:2,y:.5,z:0},size:{x:.5,y:.5,z:.5},blocksMovement:false,supportsPlayer:false,on:true,intensity:1,range:8,usePolicy:'owner_admin',version:1};
+ h.context.role='viewer';h.context.meId='alice';h.context.editing=false;h.context.inspectorDirty=false;h.context.inspectorBase=structuredClone(lamp);
+ h.context.selectedId=lamp.id;h.context.selectedIds=new Set([lamp.id]);h.context.objectData=new Map([[lamp.id,structuredClone(lamp)]]);
+ h.context.worldState={objects:[lamp]};h.context.settingsGeneration=0;h.context.buttonLampRuleStatus=()=>'';
+ h.context.command=async body=>{sent.push(structuredClone(body));return {object:{...lamp,usePolicy:body.usePolicy,version:lamp.version+1}};};
+ h.context.clearMovePreview=()=>{};h.context.feedback=()=>{};
+ h.load('function fillInspector(object)','function updateMovePreviewFromInspector()');
+ h.run('fillInspector(inspectorBase)');h.element('edit-use-policy').value='all_players';
+ h.load("$('edit-form').addEventListener('submit'",'function setFullscreenState(');
+ await h.element('edit-form').listeners.submit({preventDefault(){}});
+ assert.deepEqual(sent,[{type:'update',id:lamp.id,usePolicy:'all_players',expected:{usePolicy:'owner_admin'}}]);
+ assert.equal(h.element('edit-lamp-off').disabled,false);
+});
 
 test('lamp and lighting controls are exposed in the client',()=>{
  const html=readFileSync(new URL('../src/index.html',import.meta.url),'utf8');
