@@ -1729,12 +1729,11 @@ test('agent blueprint preview uses the Personal Blueprints Apply and durable Res
  assert.equal(saved.status,200);const blueprint=saved.value,session=createGameToolSession({url,token}),storageValues=new Map(),storage={getItem:key=>storageValues.get(key)??null,setItem:(key,value)=>storageValues.set(key,value),removeItem:key=>storageValues.delete(key)};
  let loseFirstApply=true,applyPosts=0,releaseCancel;const cancelGate=new Promise(resolve=>{releaseCancel=resolve;}),applyBodies=[],decisions=[];
  const request=async(pathname,method='GET',body)=>{
+   const isApply=method==='POST'&&pathname.endsWith('/apply');
+   if(isApply){applyPosts++;applyBodies.push(structuredClone(body));}
    const response=await fetch(url+pathname,{method,headers:{Authorization:'Bearer '+token,'Content-Type':'application/json'},body:method==='POST'?JSON.stringify(body):undefined,redirect:'error'});
    const value=await response.json();assert.equal(response.ok,true);
-   if(method==='POST'&&pathname.endsWith('/apply')){
-     applyPosts++;applyBodies.push(structuredClone(body));
-     if(loseFirstApply){loseFirstApply=false;throw new Error('synthetic lost response');}
-   }
+   if(isApply&&loseFirstApply){loseFirstApply=false;throw new Error('synthetic lost response');}
    return value;
  };
  const bridge={decideBuildPreview(id,decision,threadId){decisions.push([id,decision,threadId]);return decision==='cancel'?cancelGate.then(()=>session.decide(id,decision,threadId)):Promise.resolve(session.decide(id,decision,threadId));}};
