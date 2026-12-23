@@ -1847,12 +1847,14 @@ function showPersonalBlueprintPreview(value,blueprint,ownerId,worldId,generation
 }
 async function saveSelectedPersonalBlueprint(){
   const ids=[...selectedIds],ownerId=personalBlueprintOwnerId,worldId=personalBlueprintWorldId,generation=worldConnectionGeneration;
-  const objects=ids.map(id=>objectData.get(id));
+  const state=worldState,objects=ids.map(id=>objectData.get(id));
   if(personalBlueprintBusy||personalBlueprintLoading||!ownerId||!worldId||!['builder','admin'].includes(personalBlueprintRole)||
-     ids.length<1||ids.length>32||objects.length!==ids.length||objects.some(object=>object?.ownerId!==ownerId))return false;
+     state?.me?.id!==ownerId||state?.worldId!==worldId||!Number.isSafeInteger(state?.catalogVersion)||state.catalogVersion<1||
+     !Number.isSafeInteger(state?.revision)||state.revision<0||ids.length<1||ids.length>32||
+     objects.length!==ids.length||objects.some(object=>object?.ownerId!==ownerId))return false;
   personalBlueprintBusy=true;personalBlueprintMessage='Saving the selected group privately…';renderPersonalBlueprints();
   try{
-    const result=await request('/blueprints','POST',{objectIds:ids});
+    const result=await request('/blueprints','POST',{worldId,catalogVersion:state.catalogVersion,expectedRevision:state.revision,objectIds:ids});
     if(!personalBlueprintContextIsCurrent(ownerId,worldId,generation))return false;
     if(result?.blueprintRefused){personalBlueprintMessage=personalBlueprintRefusalMessage(result.error);return false;}
     if(!validPersonalBlueprint(result,ownerId,worldId))throw new Error('invalid blueprint response');
