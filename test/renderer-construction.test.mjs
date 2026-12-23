@@ -8,6 +8,8 @@ import path from 'node:path';
 import {createWorldServer} from '../src/server.mjs';
 import {createGameToolSession} from '../src/game-tools.mjs';
 import {applyCommand,emptyWorld} from '../src/world.mjs';
+import {runInNewContext} from 'node:vm';
+import {toolResult} from '../src/codex.mjs';
 
 function prepareProjectRenderer(h,{storage,request,bridge,worldId,ownerId,includeProjects=true}={}) {
  h.context.localStorage=storage||{getItem:()=>null,setItem(){},removeItem(){}};
@@ -1785,4 +1787,33 @@ test('agent blueprint preview uses the Personal Blueprints Apply and durable Res
  assert.equal(applyPosts,2);assert.deepEqual(applyBodies[1],exactBody,'Resume sends the exact stored operation ID and payload');
  assert.equal((await api('/state')).value.objects.length,before+1,'server receipt replay does not duplicate the blueprint group');
  session.clear();
+});
+
+
+test('main dispatch keeps blueprint geometry in the renderer and sends only status to Codex',async()=>{
+ const main=readFileSync(new URL('../src/main.mjs',import.meta.url),'utf8');
+ const start=main.indexOf("    bridge.on('event',async event=>{");
+ const end=main.indexOf("\n    bridge.on('error'",start);
+ assert.ok(start>=0&&end>start,'the real main-process event dispatcher is present');
+ const geometry=[{objectType:'block',position:{x:42,y:2,z:17},size:{x:2,y:2,z:2},color:'#123456'}];
+ const blueprintResult=toolResult(true,{action:'preview',previewId:'preview-1',blueprintId:'11111111-1111-4111-8111-111111111111',
+   blueprintVersion:2,worldId:'22222222-2222-4222-8222-222222222222',catalogVersion:7,anchor:{x:40,y:0,z:15},rotation:90,objects:geometry});
+ const ordinaryResult=toolResult(true,{previewId:'ordinary-1',objects:geometry});
+ const session={execute:async event=>event.name==='world_blueprint'?blueprintResult:ordinaryResult};
+ const sent=[],responded=[],order=[];let listener;
+ const bridge={on:(name,callback)=>{assert.equal(name,'event');listener=callback;},
+   respond:(id,result)=>{order.push('respond');responded.push({id,result});}};
+ const win={webContents:{send:(channel,event)=>{order.push('send');sent.push({channel,event});}}};
+ runInNewContext(main.slice(start,end),{bridge,currentBridge:bridge,session,win,toolResult});
+ await listener({type:'tool',id:1,name:'world_blueprint',arguments:{action:'preview'},threadId:'thread-1',turnId:'turn-1'});
+ assert.equal(sent[0].channel,'codex:event');
+ assert.deepEqual(JSON.parse(sent[0].event.result.contentItems[0].text),JSON.parse(blueprintResult.contentItems[0].text));
+ assert.deepEqual(JSON.parse(responded[0].result.contentItems[0].text),{
+   action:'preview',status:'awaiting_player_review_in_personal_blueprints_panel',
+ });
+ assert.deepEqual(order,['send','respond']);
+ await listener({type:'tool',id:2,name:'world_preview',arguments:{objects:geometry},threadId:'thread-1',turnId:'turn-1'});
+ assert.deepEqual(responded[1].result,ordinaryResult,'independent ordinary construction with the same geometry keeps its existing reply');
+ assert.deepEqual(sent[1].event.result,ordinaryResult);
+ assert.deepEqual(order,['send','respond','send','respond']);
 });
