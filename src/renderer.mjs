@@ -1884,7 +1884,7 @@ function validPersonalBlueprintPreview(result,blueprint,input){
 function showPersonalBlueprintPreview(value,blueprint,ownerId,worldId,generation){
   clearPersonalBlueprintPreview();
   const session={blueprintId:blueprint.id,blueprintVersion:blueprint.version,memberCount:blueprint.members.length,worldId,ownerId,generation,catalogVersion:value.preview.catalogVersion,
-    apply:value.apply||null,agentPreviewId:value.agentPreviewId||null,threadId:value.threadId||null,claiming:false,meshes:[],lampIds:[]};
+    anchor:value.preview.anchor,rotation:value.preview.rotation,apply:value.apply||null,agentPreviewId:value.agentPreviewId||null,threadId:value.threadId||null,claiming:false,meshes:[],lampIds:[]};
   personalBlueprintPreview=session;
   try{
     for(const item of value.preview.objects){
