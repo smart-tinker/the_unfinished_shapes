@@ -843,7 +843,7 @@ await withSmokeCleanup(async () => {
   const zeroDegreeCopy = await placeBlueprintCopy(0, 0, 0);
   let blueprintCopySnapshot;
   let blueprintEvidenceVersionOne;
-  const ninetyDegreeCopy = await placeBlueprintCopy(90, 2, -1);
+  const ninetyDegreeCopy = await placeBlueprintCopy(90, 0, -1);
   const blueprintEvidenceResponse = await blueprintRead('alice', personalBlueprintId);
   assert.equal(blueprintEvidenceResponse.status, 200);
   blueprintEvidenceVersionOne = structuredClone((await blueprintEvidenceResponse.json()).versions.find(version => version.version === 1).verificationEvidence);
