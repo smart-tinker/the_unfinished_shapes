@@ -4,11 +4,15 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createHash, randomUUID } from 'node:crypto';
 import { performance } from 'node:perf_hooks';
-import { applyCommand, applyWorldAction, applyWorldActions, applyBlueprintPlacement, createWorldBlueprint, createWorldBlueprintVersion, emptyWorld, migrateWorld, validateBlueprintPlacementInput, validateCatalog, validateWorld, worldCatalog, worldSchema, previewBlueprintPlacement, previewWorldAction, mechanics, WorldError } from './world.mjs';
+import { applyCommand, applyWorldAction, applyWorldActions, applyBlueprintPlacement, activateWorldCapability, createWorldBlueprint, createWorldBlueprintVersion, emptyWorld, migrateWorld, validateBlueprintPlacementInput, validateCatalog, validateWorld, worldActionVersion, worldActivationView, worldCatalog, worldSchema, previewBlueprintPlacement, previewWorldAction, mechanics, WorldError } from './world.mjs';
 
 const projectIdPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 function exactKeys(value,keys) { return value && typeof value === 'object' && !Array.isArray(value) && Object.keys(value).length === keys.length && keys.every(key=>Object.hasOwn(value,key)); }
-function publicWorld(state) { const {projects,blueprints,...world}=state; return world; }
+function publicWorld(state) { const {projects,blueprints,...world}=state; return {...world,activations:(world.activations??[]).map(worldActivationView)}; }
+function incompatibleActivation(state,activation,detail,status=500) {
+  return new WorldError('incompatible_activation',
+    `World ${state.worldId} requires ${activation.capabilityId}/${activation.action} action version ${activation.actionVersion} and catalog version ${activation.catalogVersion}; ${detail}.`,status);
+}
 function stableJSON(value) {
   if (Array.isArray(value)) return '['+value.map(stableJSON).join(',')+']';
   if (value && typeof value === 'object') return '{'+Object.keys(value).sort().map(key=>JSON.stringify(key)+':'+stableJSON(value[key])).join(',')+'}';
@@ -91,7 +95,7 @@ export async function createWorldServer({dataPath, users, host = '127.0.0.1', po
   try {
     const saved = JSON.parse(await readFile(dataPath,'utf8'));
     state = migrateWorld(saved);
-    persistStartup = saved.version !== 6 || state.catalogVersion !== saved.catalogVersion;
+    persistStartup = saved.version !== 7 || state.catalogVersion !== saved.catalogVersion;
   } catch (error) { if (error.code === 'ENOENT') { state = emptyWorld(); persistStartup = true; } else throw error; }
   let queue = Promise.resolve();
   const limits = new Map();
@@ -117,11 +121,25 @@ export async function createWorldServer({dataPath, users, host = '127.0.0.1', po
       }
     } catch(error) { await unlink(temporary).catch(()=>{}); throw error; }
   }
-  if (persistStartup) await save(state);
   async function currentCatalog(snapshot) {
     try { return validateCatalog(await catalogReader(structuredClone(publicWorld(snapshot)))); }
     catch { throw new WorldError('catalog_unavailable','World catalog is unavailable.',503); }
   }
+  if (state.activations.length) {
+    let catalog;
+    try { catalog=await currentCatalog(state); }
+    catch { throw incompatibleActivation(state,state.activations[0],'the installed catalog is unavailable on this server'); }
+    for (const activation of state.activations) {
+      if (activation.catalogVersion!==state.catalogVersion)
+        throw incompatibleActivation(state,activation,`the saved catalog is version ${state.catalogVersion}`);
+      const supportedVersion=worldActionVersion(activation.capabilityId,activation.action);
+      if (supportedVersion!==activation.actionVersion)
+        throw incompatibleActivation(state,activation,`this server supports action version ${supportedVersion??'none'}`);
+      if (!catalog.some(entry=>entry.id===activation.capabilityId && entry.actions.includes(activation.action)))
+        throw incompatibleActivation(state,activation,'the installed catalog does not provide this action');
+    }
+  }
+  if (persistStartup) await save(state);
   function enqueue(operation) {
     const pending = queue.then(operation);
     queue = pending.catch(()=>{});
@@ -197,7 +215,7 @@ export async function createWorldServer({dataPath, users, host = '127.0.0.1', po
       if (req.url === '/state' && req.method === 'GET') {
         for (const [id, seenAt] of presence) if (now - seenAt >= 10_000) presence.delete(id);
         presence.set(actor.id, now);
-        json(res,200,{...publicWorld(state),onlinePlayerIds:[...presence.keys()],mechanics,me:{id:actor.id,role:actor.role}});
+        json(res,200,{...publicWorld(state),catalog:worldCatalog(state).capabilities,onlinePlayerIds:[...presence.keys()],mechanics,me:{id:actor.id,role:actor.role}});
         return;
       }
       if (req.url === '/projects' && req.method === 'GET') {
@@ -226,7 +244,7 @@ export async function createWorldServer({dataPath, users, host = '127.0.0.1', po
         const catalog = await enqueue(async()=>{const snapshot=state;return worldCatalog(snapshot,await currentCatalog(snapshot));});
         json(res,200,catalog);return;
       }
-      const routes = {'/command':'POST','/schema':'POST','/preview':'POST','/action':'POST'};
+      const routes = {'/command':'POST','/schema':'POST','/preview':'POST','/action':'POST','/capabilities/activate':'POST'};
       const projectWrite=req.method==='POST'&&(req.url==='/projects'||(projectMatch&&['apply','cancel'].includes(projectMatch[2])));
       const blueprintWrite=req.method==='POST'&&(req.url==='/blueprints'||(blueprintMatch&&['preview','apply','versions'].includes(blueprintMatch[2])));
       if (routes[req.url] !== req.method && !projectWrite && !blueprintWrite) throw new WorldError('not_found','Unknown endpoint.',404);
@@ -343,6 +361,11 @@ export async function createWorldServer({dataPath, users, host = '127.0.0.1', po
           return update.result;
         }
         const snapshot=state,catalog=await currentCatalog(snapshot);
+        if (req.url === '/capabilities/activate') {
+          const update=activateWorldCapability(snapshot,actor,input,catalog);
+          if (update.state!==snapshot) { await save(update.state);state=update.state; }
+          return update.result;
+        }
         if (req.url === '/schema') return worldSchema(snapshot,input,catalog);
         if (req.url === '/preview') return previewWorldAction(snapshot,actor,input,catalog);
         const movedAt=Date.now();
@@ -363,6 +386,10 @@ export async function createWorldServer({dataPath, users, host = '127.0.0.1', po
   server.replaceCatalog = capabilities => enqueue(async()=>{
     const catalog=validateCatalog(capabilities);
     if (JSON.stringify(catalog) === JSON.stringify(state.catalog)) return worldCatalog(state,catalog);
+    if (state.activations.length) {
+      const activation=state.activations[0];
+      throw incompatibleActivation(state,activation,`catalog version ${state.catalogVersion+1} requires a new explicit activation`,409);
+    }
     if (state.catalogVersion >= Number.MAX_SAFE_INTEGER) throw new WorldError('catalog_version_exhausted','World catalog version limit reached.',409);
     const next=structuredClone(state);next.catalog=catalog;next.catalogVersion++;
     await save(next);state=next;return worldCatalog(next,catalog);
