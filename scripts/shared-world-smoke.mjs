@@ -861,14 +861,27 @@ await withSmokeCleanup(async () => {
   assert.equal((await state()).objects.find(object => object.id === sourceLamp.id)?.on, false);
 
   async function useBlueprintCopy(copy, otherCopy, label) {
-    await select(alice, copy.button);
-    await alice.page.waitForFunction(() => {
-      const button = document.querySelector('#edit-use-button');
-      return !button.hidden && !button.disabled;
+    const beforeUse = await state();
+    const button = beforeUse.objects.find(object => object.id === copy.button.id);
+    const lamp = beforeUse.objects.find(object => object.id === copy.lamp.id);
+    const player = beforeUse.players.find(item => item.id === 'alice');
+    assert.ok(button && lamp && player);
+    assert.equal(button.ownerId, 'alice');
+    assert.deepEqual(button.rule, { lampId: lamp.id, durationSeconds: 10, enabled: true });
+    assert.equal(lamp.on, false, label + ' copied lamp starts off');
+    assert.ok(Math.hypot(player.position.x - button.position.x, player.position.y - button.position.y, player.position.z - button.position.z) <= 3 + 1e-7,
+      'Alice is within server use range of the exact copied button');
+    // Exact-ID use exercises server permission and range checks without another canvas hit test.
+    const acceptedUse = await worldCommand('alice', {
+      type: 'use', id: button.id, expectedVersion: button.version, expectedTargetVersion: lamp.version,
     });
-    await alice.page.locator('#edit-use-button').click();
-    await alice.page.waitForFunction(() => document.querySelector('#world-message').textContent.includes('Interactive action applied.'));
-    const running = await waitForState(snapshot => snapshot.objects.find(object => object.id === copy.button.id)?.lastRun?.status === 'running' &&
+    assert.equal(acceptedUse.button.id, button.id);
+    assert.equal(acceptedUse.object.id, lamp.id);
+    assert.equal(acceptedUse.object.on, true);
+    assert.equal(acceptedUse.run.status, 'running');
+    assert.equal(acceptedUse.run.lampId, lamp.id);
+    const running = await waitForState(snapshot => snapshot.objects.find(object => object.id === copy.button.id)?.lastRun?.id === acceptedUse.run.id &&
+      snapshot.objects.find(object => object.id === copy.button.id)?.lastRun?.status === 'running' &&
       snapshot.objects.find(object => object.id === copy.lamp.id)?.on === true, label + ' button to turn on its linked lamp');
     assert.equal(running.objects.find(object => object.id === otherCopy.lamp.id)?.on, false, label + ' button leaves the other copy off');
     assert.equal(running.objects.find(object => object.id === sourceLamp.id)?.on, false, label + ' button leaves the source lamp off');
