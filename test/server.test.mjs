@@ -140,7 +140,7 @@ test('legacy default catalog migrates before listen and custom catalogs stay unc
   body:JSON.stringify({type:'build',objectType:'block',position:{x:2,y:1,z:0},size:{x:2,y:2,z:2}})});
  assert.equal(built.status,200);await app.shutdown();
  const saved=JSON.parse(await readFile(dataPath,'utf8')),identity=saved.worldId,revision=saved.revision,objects=saved.objects;
- saved.catalogVersion=1;saved.catalog=saved.catalog.map(({id})=>({id,actions:['build']}));
+ saved.version=4;delete saved.blueprints;saved.catalogVersion=1;saved.catalog=saved.catalog.map(({id})=>({id,actions:['build']}));
  await writeFile(dataPath,JSON.stringify(saved));
  app=await createWorldServer({dataPath,users,port:0});
  let migrated=JSON.parse(await readFile(dataPath,'utf8'));
