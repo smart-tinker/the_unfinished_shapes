@@ -70,7 +70,7 @@ function validateLighting(value) {
   if (!exactKeys(value,['version','ambientIntensity','sunIntensity']) || !Number.isSafeInteger(value.version) || value.version < 0 ||
       !inRange(value.ambientIntensity,0,4) || !inRange(value.sunIntensity,0,5)) fail('invalid_state','Invalid saved world lighting.',500);
 }
-export function emptyWorld() { return { version: 4, worldId: randomUUID(), catalogVersion: 1, catalog: defaultCatalog(), revision: 0, lighting:defaultLighting(), objects: [], players: [], projects: [] }; }
+export function emptyWorld() { return { version: 5, worldId: randomUUID(), catalogVersion: 1, catalog: defaultCatalog(), revision: 0, lighting:defaultLighting(), objects: [], players: [], projects: [], blueprints: [] }; }
 export function migrateWorld(state) {
   if (state?.version === 1) return migrateWorld(validateWorld({...state,version:2,worldId:randomUUID(),catalogVersion:1,catalog:defaultCatalog()}));
   if (state?.version === 2) return migrateWorld({...validateWorld(state),version:3,projects:[]});
@@ -81,7 +81,7 @@ export function migrateWorld(state) {
       migrated.catalog=defaultCatalog();
       migrated.catalogVersion++;
     }
-    return validateWorld(migrated);
+    return validateWorld({...migrated,version:5,blueprints:[]});
   }
   return validateWorld(state);
 }
@@ -112,8 +112,9 @@ function validateProject(project, worldId, worldRevision) {
   }
 }
 export function validateWorld(state) {
-  if (!state || ![1,2,3,4].includes(state.version) || (state.version >= 2 && (typeof state.worldId !== 'string' || !worldIdPattern.test(state.worldId) || !Number.isSafeInteger(state.catalogVersion) || state.catalogVersion < 1 || !validCatalog(state.catalog))) ||
+  if (!state || ![1,2,3,4,5].includes(state.version) || (state.version >= 2 && (typeof state.worldId !== 'string' || !worldIdPattern.test(state.worldId) || !Number.isSafeInteger(state.catalogVersion) || state.catalogVersion < 1 || !validCatalog(state.catalog))) ||
       (state.version >= 3 && (!Array.isArray(state.projects) || state.projects.length > 1000)) ||
+      (state.version >= 5 && (!Array.isArray(state.blueprints) || state.blueprints.length > 1000)) ||
       !Number.isSafeInteger(state.revision) || state.revision < 0 || !Array.isArray(state.objects) || state.objects.length > 5000 || !Array.isArray(state.players) || state.players.length > 1000) fail('invalid_state', 'Invalid saved world. Refusing to overwrite it.', 500);
   state = structuredClone(state);
   if (!Object.hasOwn(state,'lighting')) state.lighting = defaultLighting();
@@ -178,6 +179,14 @@ export function validateWorld(state) {
       validateProject(project,state.worldId,state.revision);
       if (projectIds.has(project.id)) fail('invalid_state','Duplicate saved project.',500);
       projectIds.add(project.id);
+    }
+  }
+  if (state.version >= 5) {
+    const blueprintIds = new Set();
+    for (const blueprint of state.blueprints) {
+      validateBlueprint(blueprint,state.worldId,state.revision);
+      if (blueprintIds.has(blueprint.id)) fail('invalid_state','Duplicate saved blueprint.',500);
+      blueprintIds.add(blueprint.id);
     }
   }
   return state;
@@ -292,6 +301,206 @@ export function applyWorldActions(state, actor, payload, catalog = state.catalog
   return applyCommand(state,actor,{type:'build_group',objects:commands.map(({objectType,position,size,color,direction,text,name}) =>
     ({objectType,position,size,color,...(direction === undefined ? {} : {direction}),...(text === undefined ? {} : {text}),...(name === undefined ? {} : {name})}))});
 }
+function blueprintRequirements(members) {
+  const capabilities = new Map();
+  const add = (id, action) => {
+    if (!capabilities.has(id)) capabilities.set(id, new Set());
+    capabilities.get(id).add(action);
+  };
+  for (const member of members) {
+    add(member.objectType,'build');
+    if (member.link?.kind === 'button_lamp_rule') add('button','configure_lamp_rule');
+  }
+  return [...capabilities].sort(([a],[b])=>a.localeCompare(b)).map(([id,actions])=>({id,actions:[...actions].sort()}));
+}
+function validBlueprintVector(value,min,max) {
+  return exactKeys(value,['x','y','z']) && ['x','y','z'].every(axis=>typeof value[axis]==='number'&&Number.isFinite(value[axis])&&value[axis]>=min&&value[axis]<=max);
+}
+function validBlueprintMember(member) {
+  if (!member || typeof member!=='object' || Array.isArray(member) || !mechanics.includes(member.objectType)) return false;
+  const directional=SHAPE_TYPES.includes(member.objectType),keys=['localId','objectType','position','size','color'];
+  if (directional) keys.push('direction');
+  if (member.objectType==='sign') keys.push('text');
+  if (member.objectType==='beacon') keys.push('name');
+  if (Object.hasOwn(member,'link')) keys.push('link');
+  return exactKeys(member,keys) && typeof member.localId==='string' && /^m(?:0|[1-9][0-9]?)$/.test(member.localId) &&
+    validBlueprintVector(member.position,-2000,2000) && validBlueprintVector(member.size,.25,50) &&
+    typeof member.color==='string' && /^#[a-f0-9]{6}$/i.test(member.color) &&
+    (!directional || (SHAPE_DIRECTIONS.includes(member.direction)&&shapeDimensionsValid(member.objectType,member.direction,member.size))) &&
+    (member.objectType!=='sign' || validLandmarkLabel(member.text,240,true)) &&
+    (member.objectType!=='beacon' || validLandmarkLabel(member.name,48)) &&
+    (!Object.hasOwn(member,'link') || (member.objectType==='button' &&
+      ((exactKeys(member.link,['kind','targetLocalId','targetState']) && member.link.kind==='button_target' &&
+        typeof member.link.targetLocalId==='string' && ['open','closed'].includes(member.link.targetState)) ||
+       (exactKeys(member.link,['kind','targetLocalId','durationSeconds','enabled']) && member.link.kind==='button_lamp_rule' &&
+        typeof member.link.targetLocalId==='string' && Number.isSafeInteger(member.link.durationSeconds) &&
+        member.link.durationSeconds>=1 && member.link.durationSeconds<=maxButtonRuleDurationSeconds && typeof member.link.enabled==='boolean'))));
+}
+function validateBlueprint(blueprint,worldId,worldRevision) {
+  const keys=['id','version','sourceWorldId','ownerId','sourceRevision','requiredCapabilities','members','placements'];
+  if (!exactKeys(blueprint,keys) || typeof blueprint.id!=='string' || !worldIdPattern.test(blueprint.id) ||
+      blueprint.version!==1 || blueprint.sourceWorldId!==worldId ||
+      typeof blueprint.ownerId!=='string' || !/^[a-zA-Z0-9_-]{1,64}$/.test(blueprint.ownerId) ||
+      !Number.isSafeInteger(blueprint.sourceRevision) || blueprint.sourceRevision<0 || blueprint.sourceRevision>worldRevision ||
+      !Array.isArray(blueprint.members) || blueprint.members.length<1 || blueprint.members.length>32 ||
+      !Array.isArray(blueprint.requiredCapabilities) || !Array.isArray(blueprint.placements) || blueprint.placements.length>1000)
+    fail('invalid_state','Invalid saved blueprint.',500);
+  const localIds=new Set();
+  for (const member of blueprint.members) {
+    if (!validBlueprintMember(member) || localIds.has(member.localId)) fail('invalid_state','Invalid saved blueprint member.',500);
+    localIds.add(member.localId);
+  }
+  for (const member of blueprint.members) if (member.link) {
+    const target=blueprint.members.find(item=>item.localId===member.link.targetLocalId);
+    const expected=member.link.kind==='button_lamp_rule'?'lamp':'door';
+    if (!target || (expected==='lamp' ? target.objectType!=='lamp' : !['door','gate'].includes(target.objectType)))
+      fail('invalid_state','Invalid saved blueprint link.',500);
+  }
+  if (JSON.stringify(blueprint.requiredCapabilities)!==JSON.stringify(blueprintRequirements(blueprint.members)))
+    fail('invalid_state','Invalid saved blueprint capabilities.',500);
+  const operationIds=new Set();
+  for (const placement of blueprint.placements) {
+    if (!exactKeys(placement,['operationId','fingerprint','revision','objectIds']) || typeof placement.operationId!=='string' ||
+        !worldIdPattern.test(placement.operationId) || operationIds.has(placement.operationId) ||
+        typeof placement.fingerprint!=='string' || !/^[a-f0-9]{64}$/.test(placement.fingerprint) ||
+        !Number.isSafeInteger(placement.revision) || placement.revision<1 || placement.revision>worldRevision ||
+        !Array.isArray(placement.objectIds) || placement.objectIds.length!==blueprint.members.length ||
+        placement.objectIds.some(id=>typeof id!=='string'||!worldIdPattern.test(id)) || new Set(placement.objectIds).size!==placement.objectIds.length)
+      fail('invalid_state','Invalid saved blueprint placement.',500);
+    operationIds.add(placement.operationId);
+  }
+}
+function requireBlueprintOwner(blueprint,actor) {
+  if (!blueprint || blueprint.ownerId!==actor.id) fail('not_found','Blueprint not found.',404);
+  if (actor.role==='viewer') fail('forbidden','Viewers cannot use blueprints.',403);
+}
+function requireBlueprintCapabilities(blueprint,catalog) {
+  for (const requirement of blueprint.requiredCapabilities) {
+    const capability=catalog.find(item=>item.id===requirement.id);
+    if (!capability || requirement.actions.some(action=>!capability.actions.includes(action)))
+      fail('unsupported_capability','The current catalog does not support this blueprint.',409);
+  }
+}
+function blueprintLinkFor(state,object,selected) {
+  if (object.rule) {
+    const target=selected.get(object.rule.lampId);
+    if (!target) {
+      if (state.objects.some(item=>item.id===object.rule.lampId)) fail('unsupported_external_link','Blueprints cannot include links outside the selected group.',409);
+      fail('invalid_target','The blueprint source lamp no longer exists.',409);
+    }
+    if (target.type!=='lamp') fail('invalid_target','A button lamp rule must target a lamp.',409);
+    return {kind:'button_lamp_rule',targetLocalId:target.localId,durationSeconds:object.rule.durationSeconds,enabled:object.rule.enabled};
+  }
+  if (object.targetId!==null) {
+    const target=selected.get(object.targetId);
+    if (!target) {
+      if (state.objects.some(item=>item.id===object.targetId)) fail('unsupported_external_link','Blueprints cannot include links outside the selected group.',409);
+      fail('invalid_target','The blueprint source target no longer exists.',409);
+    }
+    if (!['door','gate'].includes(target.type)) fail('invalid_target','A button target must be a door or gate.',409);
+    return {kind:'button_target',targetLocalId:target.localId,targetState:object.targetState};
+  }
+  return null;
+}
+function validateBlueprintCapture(state,actor,input) {
+  if (!exactKeys(input,['worldId','catalogVersion','expectedRevision','objectIds']) ||
+      typeof input.worldId!=='string' || !worldIdPattern.test(input.worldId) ||
+      !Number.isSafeInteger(input.catalogVersion) || input.catalogVersion<1 ||
+      !Number.isSafeInteger(input.expectedRevision) || input.expectedRevision<0 ||
+      !Array.isArray(input.objectIds) || input.objectIds.length<1 || input.objectIds.length>32 ||
+      input.objectIds.some(id=>typeof id!=='string'||id.length<1||id.length>128||/[\u0000-\u001f\u007f]/.test(id)) ||
+      new Set(input.objectIds).size!==input.objectIds.length)
+    actionError('Blueprint capture request must bind a world, catalog, revision, and 1–32 unique objects.');
+  if (actor.role==='viewer') fail('forbidden','Viewers cannot save blueprints.',403);
+  if (input.worldId!==state.worldId) fail('wrong_world','Request targets a different world.',409);
+  if (input.catalogVersion!==state.catalogVersion) fail('stale_version','The world catalog changed. Read it again before saving.',409);
+  if (input.expectedRevision!==state.revision) fail('stale_version','The world changed. Read it again before saving.',409);
+}
+export function createWorldBlueprint(state,actor,input,catalog=state.catalog) {
+  validateBlueprintCapture(state,actor,input);
+  if (state.blueprints.length>=1000) fail('blueprint_capacity','Blueprint capacity reached.',409);
+  const selectedObjects=input.objectIds.map(id=>state.objects.find(object=>object.id===id));
+  if (selectedObjects.some(object=>!object)) fail('not_found','A blueprint source object was not found.',404);
+  if (selectedObjects.some(object=>object.ownerId!==actor.id)) fail('forbidden','Blueprints can include only objects you own.',403);
+  const selected=new Map(selectedObjects.map((object,index)=>[object.id,{type:object.type,localId:`m${index}`}]));
+  const anchor=selectedObjects[0].position;
+  const members=selectedObjects.map((object,index)=>{
+    const member={localId:`m${index}`,objectType:object.type,
+      position:{x:object.position.x-anchor.x,y:object.position.y-anchor.y,z:object.position.z-anchor.z},
+      size:structuredClone(object.size),color:object.color,
+      ...(SHAPE_TYPES.includes(object.type)?{direction:object.direction}:{}),
+      ...(object.type==='sign'?{text:object.text}:{}),
+      ...(object.type==='beacon'?{name:object.name}:{})};
+    const link=object.type==='button'?blueprintLinkFor(state,object,selected):null;
+    if (link) member.link=link;
+    return member;
+  });
+  const blueprint={id:randomUUID(),version:1,sourceWorldId:state.worldId,ownerId:actor.id,sourceRevision:state.revision,
+    requiredCapabilities:blueprintRequirements(members),members,placements:[]};
+  requireBlueprintCapabilities(blueprint,catalog);
+  const next=structuredClone(state);next.blueprints.push(blueprint);
+  return {state:validateWorld(next),result:structuredClone(blueprint)};
+}
+export function validateBlueprintPlacementInput(input,withOperationId=false) {
+  const keys=['worldId','catalogVersion','blueprintVersion','anchor','rotation'];
+  if (withOperationId) keys.unshift('operationId');
+  if (!exactKeys(input,keys) ||
+      (withOperationId && (typeof input.operationId!=='string'||!worldIdPattern.test(input.operationId))) ||
+      typeof input.worldId!=='string' || !worldIdPattern.test(input.worldId) ||
+      !Number.isSafeInteger(input.catalogVersion) || input.catalogVersion<1 ||
+      !Number.isSafeInteger(input.blueprintVersion) || input.blueprintVersion<1 ||
+      !validBlueprintVector(input.anchor,-1000,1000) || ![0,90,180,270].includes(input.rotation))
+    actionError('Blueprint placement request is invalid.');
+  return structuredClone(input);
+}
+function blueprintPlacementDesigns(state,actor,blueprint,input,catalog,validateBuild=false) {
+  requireBlueprintOwner(blueprint,actor);
+  if (blueprint.sourceWorldId!==state.worldId || input.worldId!==state.worldId) fail('wrong_world','Blueprint targets a different world.',409);
+  if (input.catalogVersion!==state.catalogVersion || input.blueprintVersion!==blueprint.version)
+    fail('stale_version','The blueprint or world catalog changed. Read it again before applying.',409);
+  requireBlueprintCapabilities(blueprint,catalog);
+  const turns=input.rotation/90;
+  const objects=blueprint.members.map(member=>{
+    const {x,y,z}=member.position;
+    const rotated=turns===0?{x,z}:turns===1?{x:-z,z:x}:turns===2?{x:-x,z:-z}:{x:z,z:-x};
+    const position={x:input.anchor.x+rotated.x,y:input.anchor.y+y,z:input.anchor.z+rotated.z};
+    if (!validBlueprintVector(position,-1000,1000)) fail('invalid_blueprint_geometry','The rotated blueprint exceeds world bounds.',409);
+    const size=turns%2?{x:member.size.z,y:member.size.y,z:member.size.x}:structuredClone(member.size);
+    const direction=member.direction===undefined?undefined:SHAPE_DIRECTIONS[(SHAPE_DIRECTIONS.indexOf(member.direction)+turns)%4];
+    return {localId:member.localId,objectType:member.objectType,position,size,color:member.color,
+      ...(direction===undefined?{}:{direction}),...(member.text===undefined?{}:{text:member.text}),
+      ...(member.name===undefined?{}:{name:member.name}),...(member.link?{link:structuredClone(member.link)}:{})};
+  });
+  const actions=objects.map(({objectType,position,size,color,direction,text,name})=>({capabilityId:objectType,action:'build',
+    input:{position,size,color,...(direction===undefined?{}:{direction}),...(text===undefined?{}:{text}),...(name===undefined?{}:{name})}}));
+  if (validateBuild) applyWorldActions(state,actor,{worldId:state.worldId,catalogVersion:state.catalogVersion,actions},catalog);
+  return objects;
+}
+export function previewBlueprintPlacement(state,actor,blueprint,input,catalog=state.catalog) {
+  const request=validateBlueprintPlacementInput(input,false);
+  const objects=blueprintPlacementDesigns(state,actor,blueprint,request,catalog,true);
+  return {preview:{blueprintId:blueprint.id,blueprintVersion:blueprint.version,worldId:state.worldId,
+    catalogVersion:state.catalogVersion,anchor:structuredClone(request.anchor),rotation:request.rotation,objects},
+    apply:{operationId:randomUUID(),...request}};
+}
+export function applyBlueprintPlacement(state,actor,blueprint,input,catalog=state.catalog) {
+  const request=validateBlueprintPlacementInput(input,true);
+  const designs=blueprintPlacementDesigns(state,actor,blueprint,request,catalog,false);
+  const actions=designs.map(({objectType,position,size,color,direction,text,name})=>({capabilityId:objectType,action:'build',
+    input:{position,size,color,...(direction===undefined?{}:{direction}),...(text===undefined?{}:{text}),...(name===undefined?{}:{name})}}));
+  const update=applyWorldActions(state,actor,{worldId:state.worldId,catalogVersion:state.catalogVersion,actions},catalog);
+  const created=update.result.object?[update.result.object]:update.result.objects;
+  const ids=new Map(blueprint.members.map((member,index)=>[member.localId,created[index].id]));
+  for (let index=0;index<blueprint.members.length;index++) {
+    const member=blueprint.members[index];
+    if (!member.link) continue;
+    const button=created[index],targetId=ids.get(member.link.targetLocalId);
+    if (member.link.kind==='button_target') { button.targetId=targetId;button.targetState=member.link.targetState; }
+    else button.rule={lampId:targetId,durationSeconds:member.link.durationSeconds,enabled:member.link.enabled};
+  }
+  return {state:validateWorld(update.state),result:{blueprintId:blueprint.id,operationId:request.operationId,revision:update.result.revision,objectIds:created.map(object=>object.id)}};
+}
+
 function buildObject(actor, command, defaultsAllowed = true) {
   if (!mechanics.includes(command.objectType)) fail('new_mechanic_required','This mechanic is not implemented. Develop it in the repository and pass CI before deployment.',409);
   const directional = SHAPE_TYPES.includes(command.objectType);

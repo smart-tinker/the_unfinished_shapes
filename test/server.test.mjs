@@ -51,7 +51,7 @@ test('new world identity is saved before listen and survives restart before a ga
  t.after(()=>rm(dir,{recursive:true,force:true}));
  const app=await createWorldServer({dataPath,users,port:0});t.after(async()=>{if(app.listening)await app.shutdown();});
  const savedBeforeListen=JSON.parse(await readFile(dataPath,'utf8'));
- assert.equal(savedBeforeListen.version,4);assert.equal(savedBeforeListen.catalogVersion,1);assert.deepEqual(savedBeforeListen.projects,[]);
+ assert.equal(savedBeforeListen.version,5);assert.equal(savedBeforeListen.catalogVersion,1);assert.deepEqual(savedBeforeListen.projects,[]);assert.deepEqual(savedBeforeListen.blueprints,[]);
  const worldId=savedBeforeListen.worldId;
  await app.start();
  const state=await (await fetch('http://127.0.0.1:'+app.address().port+'/state',{headers:{Authorization:'Bearer '+token}})).json();
@@ -71,7 +71,7 @@ test('legacy world migration is persisted before listen and preserves saved obje
  await writeFile(dataPath,JSON.stringify(legacy));
  const app=await createWorldServer({dataPath,users,port:0});t.after(async()=>{if(app.listening)await app.shutdown();});
  const migrated=JSON.parse(await readFile(dataPath,'utf8')),worldId=migrated.worldId;
- assert.equal(migrated.version,4);assert.equal(migrated.catalogVersion,1);assert.equal(migrated.revision,7);assert.deepEqual(migrated.projects,[]);
+ assert.equal(migrated.version,5);assert.equal(migrated.catalogVersion,1);assert.equal(migrated.revision,7);assert.deepEqual(migrated.projects,[]);assert.deepEqual(migrated.blueprints,[]);
  assert.deepEqual(migrated.objects,legacy.objects);assert.deepEqual(migrated.players,legacy.players);assert.deepEqual(migrated.lighting,legacy.lighting);
  await app.start();await app.shutdown();
  const restarted=await createWorldServer({dataPath,users,port:0});await restarted.start();
@@ -87,7 +87,7 @@ test('version two migration is persisted before listen with identity and saved s
  const migratedServer=await createWorldServer({dataPath:f.dataPath,users,port:0});
  t.after(async()=>{if(migratedServer.listening)await migratedServer.shutdown();});
  const saved=JSON.parse(await readFile(f.dataPath,'utf8'));
- assert.equal(saved.version,4);assert.equal(saved.worldId,original.worldId);assert.equal(saved.revision,original.revision);
+ assert.equal(saved.version,5);assert.equal(saved.worldId,original.worldId);assert.equal(saved.revision,original.revision);assert.deepEqual(saved.blueprints,[]);
  assert.deepEqual(saved.objects,original.objects);assert.deepEqual(saved.projects,[]);
  await migratedServer.start();
  const projects=await (await fetch('http://127.0.0.1:'+migratedServer.address().port+'/projects',{headers:{Authorization:'Bearer '+token}})).json();
@@ -220,7 +220,7 @@ test('optional private site notes validate, survive restart, and leave legacy v3
  assert.equal(legacyResponse.status,200);
  const legacy=await legacyResponse.json();assert.equal(legacy.siteNotes,'');
  let disk=await readFile(f.dataPath,'utf8'),saved=JSON.parse(disk);
- assert.equal(saved.version,4);
+ assert.equal(saved.version,5);
  assert.equal(Object.hasOwn(saved.projects.find(item=>item.id===legacy.id),'siteNotes'),false);
  const blankResponse=await post('/projects',{goal:'Blank notes',criteria:['No notes'],siteNotes:' \n '});
  assert.equal(blankResponse.status,200);
@@ -372,7 +372,7 @@ test('project criteria follow explicitly linked Apply groups across restart and 
  await sendAndDropResponse(url,first,token,'/projects/'+created.id+'/apply');
  const appliedSave=JSON.parse(await readFile(f.dataPath,'utf8')),savedProject=appliedSave.projects[0],savedReceipt=savedProject.operations[0];
  const firstReceipt={projectId:created.id,operationId:first.operationId,revision:savedReceipt.revision,objectIds:savedReceipt.objectIds};
- assert.equal(appliedSave.version,4);assert.equal(appliedSave.revision,1);assert.equal(savedProject.revision,1);
+ assert.equal(appliedSave.version,5);assert.equal(appliedSave.revision,1);assert.equal(savedProject.revision,1);
  assert.equal(savedReceipt.criterionIndex,0);assert.equal(savedReceipt.revision,appliedSave.revision);assert.equal(savedReceipt.objectIds.length,3);
  await app.shutdown();
  app=await createWorldServer({dataPath:f.dataPath,users,port:0});await app.start();
@@ -399,7 +399,7 @@ test('project criteria follow explicitly linked Apply groups across restart and 
  const secondReceipt=await (await post('/projects/'+created.id+'/apply',second)).json();
  const secondSave=JSON.parse(await readFile(f.dataPath,'utf8')),secondRecord=secondSave.projects[0].operations[1];
  assert.deepEqual(secondReceipt,{projectId:created.id,operationId:second.operationId,revision:secondRecord.revision,objectIds:secondRecord.objectIds});
- assert.equal(secondReceipt.revision,secondSave.revision);assert.equal(secondSave.version,4);
+ assert.equal(secondReceipt.revision,secondSave.revision);assert.equal(secondSave.version,5);
  const complete=await (await read('/projects/'+created.id)).json();
  assert.equal(complete.progress.phase,'completed');
  assert.deepEqual(complete.progress.criteria.map(item=>item.status),['verified','verified']);
@@ -481,8 +481,9 @@ test('unavailable catalog fails closed without exposing provider details or chan
  const project=await created.json();
  const projectApply={operationId:'55555555-5555-4555-8555-555555555555',worldId:project.worldId,catalogVersion:1,
   actions:[{capabilityId:'block',action:'build',input:binding.input}]};
- const responses=[await fetch(url+'/catalog',{headers:{Authorization:'Bearer '+token}}),...await Promise.all(['/schema','/preview','/action','/projects/'+project.id+'/apply'].map(route=>{
-  const body=route==='/schema'?{worldId:binding.worldId,catalogVersion:binding.catalogVersion,capabilityId:binding.capabilityId,action:binding.action}:route.startsWith('/projects/')?projectApply:binding;
+ const responses=[await fetch(url+'/catalog',{headers:{Authorization:'Bearer '+token}}),...await Promise.all(['/schema','/preview','/action','/projects/'+project.id+'/apply','/blueprints'].map(route=>{
+  const body=route==='/schema'?{worldId:binding.worldId,catalogVersion:binding.catalogVersion,capabilityId:binding.capabilityId,action:binding.action}:
+   route.startsWith('/projects/')?projectApply:route==='/blueprints'?{worldId:binding.worldId,catalogVersion:1,expectedRevision:0,objectIds:['source-object']}:binding;
   return fetch(url+route,{method:'POST',headers,body:JSON.stringify(body)});
  }))];
  for(const response of responses){assert.equal(response.status,503);const result=await response.json();assert.equal(result.error,'catalog_unavailable');assert.equal(result.message,'World catalog is unavailable.');assert.equal(result.message.includes('private'),false);}
@@ -705,7 +706,7 @@ test('v3 migration preserves a legacy button target and keeps it outside the new
  const migrated=await createWorldServer({dataPath:f.dataPath,users,port:0});
  t.after(async()=>{if(migrated.listening)await migrated.shutdown();});
  const persisted=JSON.parse(await readFile(f.dataPath,'utf8'));
- assert.equal(persisted.version,4);
+ assert.equal(persisted.version,5);
  assert.deepEqual(persisted.objects.find(object=>object.id===button.id),savedButton);
  assert.equal(Object.hasOwn(persisted.objects.find(object=>object.id===button.id),'rule'),false);
  await migrated.start();
@@ -1133,4 +1134,141 @@ test('lamp state and changed world lighting are shared by clients and persist ac
   assert.equal(restored.objects.find(object=>object.id===lamp.id).on,false);
   assert.equal(reconnectedBob.objects.find(object=>object.id===lamp.id).on,false);
  } finally {await restarted.shutdown();}
+});
+
+test('private blueprint preview and two atomic placements survive lost response and restart',async t=>{
+ let catalogSawPrivateData=false;
+ const f=await fixture(t,{catalogReader:snapshot=>{
+  catalogSawPrivateData ||= Object.hasOwn(snapshot,'projects') || Object.hasOwn(snapshot,'blueprints');
+  return snapshot.catalog;
+ }});
+ let app=f.app,url=f.url;
+ const post=(route,body,auth=token)=>fetch(url+route,{method:'POST',headers:{Authorization:'Bearer '+auth,'Content-Type':'application/json'},body:JSON.stringify(body)});
+ const read=(route,auth=token)=>fetch(url+route,{headers:{Authorization:'Bearer '+auth}});
+ const built=await f.send({type:'build_group',objects:[
+  {objectType:'door',position:{x:0,y:0,z:0},size:{x:2,y:3,z:.25},color:'#123456'},
+  {objectType:'button',position:{x:1,y:0,z:0},size:{x:.5,y:.5,z:.25},color:'#123456'},
+  {objectType:'lamp',position:{x:1.5,y:1,z:0},size:{x:.5,y:2,z:.5},color:'#123456'},
+  {objectType:'button',position:{x:2,y:0,z:0},size:{x:.5,y:.5,z:.25},color:'#654321'},
+  {objectType:'stairs',direction:'north',position:{x:3,y:0,z:0},size:{x:4,y:2,z:8},color:'#abcdef'},
+ ]});
+ assert.equal(built.status,200);const sourceObjects=(await built.json()).objects;
+ const [door,targetButton,lamp,ruleButton]=sourceObjects;
+ const linked=await f.send({type:'update',id:targetButton.id,targetId:door.id,targetState:'closed',expected:{targetId:null,targetState:'open'}});
+ assert.equal(linked.status,200);
+ const catalogBefore=await (await read('/catalog')).json();
+ const configured=await post('/action',{worldId:catalogBefore.worldId,catalogVersion:catalogBefore.catalogVersion,capabilityId:'button',
+  action:'configure_lamp_rule',input:{buttonId:ruleButton.id,rule:{lampId:lamp.id,durationSeconds:30,enabled:true},
+   expectedVersion:0,expectedTargetVersion:0,expected:{rule:null}}});
+ assert.equal(configured.status,200);
+ const running=await f.send({type:'use',id:ruleButton.id,expectedVersion:1,expectedTargetVersion:0});
+ assert.equal(running.status,200);assert.equal((await running.json()).run.status,'running');
+ const catalog=await (await read('/catalog')).json(),world=await (await read('/state')).json();
+ const capture=await post('/blueprints',{worldId:catalog.worldId,catalogVersion:catalog.catalogVersion,expectedRevision:world.revision,
+  objectIds:sourceObjects.map(object=>object.id)});
+ assert.equal(capture.status,200);const blueprint=await capture.json();
+ assert.equal(blueprint.sourceWorldId,catalog.worldId);assert.equal(blueprint.ownerId,'alice');assert.equal(blueprint.version,1);
+ for(const object of sourceObjects) assert.equal(JSON.stringify(blueprint.members).includes(object.id),false);
+ assert.deepEqual((await (await read('/blueprints')).json()).blueprints.map(item=>item.id),[blueprint.id]);
+ assert.deepEqual((await (await read('/blueprints','test-only-bob-token')).json()).blueprints,[]);
+ assert.equal((await read('/blueprints/'+blueprint.id,'test-only-bob-token')).status,404);
+ const publicState=await (await read('/state','test-only-bob-token')).json();
+ assert.equal(Object.hasOwn(publicState,'blueprints'),false);
+ assert.equal(Object.hasOwn(await (await read('/catalog')).json(),'blueprints'),false);
+ const beforePreview=await readFile(f.dataPath,'utf8');
+ const firstPreviewResponse=await post('/blueprints/'+blueprint.id+'/preview',{
+  worldId:catalog.worldId,catalogVersion:catalog.catalogVersion,blueprintVersion:blueprint.version,anchor:{x:10,y:0,z:10},rotation:0});
+ assert.equal(firstPreviewResponse.status,200);const firstPreview=await firstPreviewResponse.json();
+ assert.equal(await readFile(f.dataPath,'utf8'),beforePreview);
+ assert.equal(firstPreview.preview.objects.length,5);assert.equal(firstPreview.apply.blueprintVersion,1);
+ const firstRoute='/blueprints/'+blueprint.id+'/apply';
+ await sendAndDropResponse(url,firstPreview.apply,token,firstRoute);
+ const appliedSave=JSON.parse(await readFile(f.dataPath,'utf8')),firstRecord=appliedSave.blueprints[0].placements[0];
+ assert.equal(appliedSave.revision,world.revision+1);assert.equal(firstRecord.objectIds.length,5);
+ const firstReceipt={blueprintId:blueprint.id,operationId:firstPreview.apply.operationId,revision:firstRecord.revision,objectIds:firstRecord.objectIds};
+ await app.shutdown();
+ app=await createWorldServer({dataPath:f.dataPath,users,port:0});await app.start();
+ t.after(async()=>{if(app.listening)await app.shutdown();});
+ url='http://127.0.0.1:'+app.address().port;
+ const replayResponse=await post(firstRoute,firstPreview.apply);assert.equal(replayResponse.status,200);
+ assert.deepEqual(await replayResponse.json(),firstReceipt);
+ assert.equal(JSON.parse(await readFile(f.dataPath,'utf8')).objects.length,sourceObjects.length+5);
+ const conflict=await post(firstRoute,{...firstPreview.apply,anchor:{x:11,y:0,z:10}});
+ assert.equal(conflict.status,409);assert.equal((await conflict.json()).error,'conflict');
+ const secondPreviewResponse=await post('/blueprints/'+blueprint.id+'/preview',{
+  worldId:catalog.worldId,catalogVersion:catalog.catalogVersion,blueprintVersion:blueprint.version,anchor:{x:20,y:0,z:20},rotation:90});
+ assert.equal(secondPreviewResponse.status,200);
+ const secondPreview=await secondPreviewResponse.json(),secondApply=await post('/blueprints/'+blueprint.id+'/apply',secondPreview.apply);
+ assert.equal(secondApply.status,200);const secondReceipt=await secondApply.json();
+ assert.equal(secondReceipt.revision,firstReceipt.revision+1);
+ assert.equal(new Set([...firstReceipt.objectIds,...secondReceipt.objectIds]).size,10);
+ const saved=JSON.parse(await readFile(f.dataPath,'utf8'));
+ for(const ids of [firstReceipt.objectIds,secondReceipt.objectIds]){
+  const group=ids.map(id=>saved.objects.find(object=>object.id===id));
+  assert.equal(group[1].ownerId,'alice');assert.equal(group[1].targetId,group[0].id);assert.equal(group[1].version,0);
+  assert.deepEqual(group[3].rule,{lampId:group[2].id,durationSeconds:30,enabled:true});
+  assert.equal(group[3].lastRun,undefined);assert.equal(group[3].version,0);
+  assert.equal(group[2].on,true);assert.equal(group[2].version,0);
+ }
+ const rotated=secondReceipt.objectIds.map(id=>saved.objects.find(object=>object.id===id));
+ assert.deepEqual(rotated[4].position,{x:20,y:0,z:23});assert.equal(rotated[4].direction,'east');
+ assert.deepEqual(rotated[4].size,{x:8,y:2,z:4});
+ const bob=await (await read('/state','test-only-bob-token')).json();
+ assert.equal(bob.objects.length,sourceObjects.length+10);assert.equal(bob.revision,secondReceipt.revision);
+ assert.equal(Object.hasOwn(bob,'blueprints'),false);
+ assert.deepEqual((await (await read('/blueprints','test-only-bob-token')).json()).blueprints,[]);
+ assert.equal((await read('/blueprints/'+blueprint.id,'test-only-bob-token')).status,404);
+ assert.equal(catalogSawPrivateData,false);
+});
+test('blueprint failures leave the saved world unchanged and capture enforces source ownership',async t=>{
+ const carolToken='test-only-carol-token',f=await fixture(t,{users:{...users,[carolToken]:{id:'carol',role:'builder'}}});
+ const post=(route,body,auth=token)=>fetch(f.url+route,{method:'POST',headers:{Authorization:'Bearer '+auth,'Content-Type':'application/json'},body:JSON.stringify(body)});
+ const read=(route,auth=token)=>fetch(f.url+route,{headers:{Authorization:'Bearer '+auth}});
+ const aliceBuilt=await f.send({type:'build_group',objects:[
+  {objectType:'block',position:{x:0,y:0,z:0},size:{x:2,y:2,z:2},color:'#123456'},
+  {objectType:'block',position:{x:2,y:0,z:0},size:{x:2,y:2,z:2},color:'#123456'},
+ ]});
+ const aliceObjects=(await aliceBuilt.json()).objects;
+ const carolBuild=await post('/command',{type:'build',objectType:'block',position:{x:5,y:0,z:0}},carolToken);
+ assert.equal(carolBuild.status,200);const carolObject=(await carolBuild.json()).object;
+ const catalog=await (await read('/catalog')).json(),state=await (await read('/state')).json();
+ const captureInput={worldId:catalog.worldId,catalogVersion:catalog.catalogVersion,expectedRevision:state.revision,objectIds:aliceObjects.map(object=>object.id)};
+ const beforeCapture=await readFile(f.dataPath,'utf8');
+ for(const [body,code,status] of [
+  [{...captureInput,worldId:'33333333-3333-4333-8333-333333333333'},'wrong_world',409],
+  [{...captureInput,expectedRevision:state.revision-1},'stale_version',409],
+  [{...captureInput,objectIds:[aliceObjects[0].id,carolObject.id]},'forbidden',403],
+  [{...captureInput,objectIds:[aliceObjects[0].id,'missing-object']},'not_found',404],
+ ]){
+  const refused=await post('/blueprints',body);assert.equal(refused.status,status);
+  assert.equal((await refused.json()).error,code);assert.equal(await readFile(f.dataPath,'utf8'),beforeCapture);
+ }
+ const created=await post('/blueprints',captureInput);assert.equal(created.status,200);const blueprint=await created.json();
+ const previewInput={worldId:catalog.worldId,catalogVersion:catalog.catalogVersion,blueprintVersion:blueprint.version,anchor:{x:10,y:0,z:10},rotation:0};
+ const beforePreview=await readFile(f.dataPath,'utf8');
+ for(const [body,code] of [
+  [{...previewInput,worldId:'33333333-3333-4333-8333-333333333333'},'wrong_world'],
+  [{...previewInput,catalogVersion:catalog.catalogVersion+1},'stale_version'],
+  [{...previewInput,blueprintVersion:blueprint.version+1},'stale_version'],
+  [{...previewInput,anchor:{x:1000,y:0,z:0}},'invalid_blueprint_geometry'],
+ ]){
+  const refused=await post('/blueprints/'+blueprint.id+'/preview',body);assert.equal(refused.status,409);
+  assert.equal((await refused.json()).error,code);assert.equal(await readFile(f.dataPath,'utf8'),beforePreview);
+ }
+ assert.equal((await post('/blueprints/'+blueprint.id+'/preview',previewInput,'test-only-bob-token')).status,404);
+ const preview=await (await post('/blueprints/'+blueprint.id+'/preview',previewInput)).json();
+ const beforeApply=await readFile(f.dataPath,'utf8');
+ for(const [body,code,status] of [
+  [{...preview.apply,worldId:'33333333-3333-4333-8333-333333333333'},'wrong_world',409],
+  [{...preview.apply,catalogVersion:catalog.catalogVersion+1},'stale_version',409],
+  [{...preview.apply,blueprintVersion:blueprint.version+1},'stale_version',409],
+ ]){
+  const refused=await post('/blueprints/'+blueprint.id+'/apply',body);assert.equal(refused.status,status);
+  assert.equal((await refused.json()).error,code);assert.equal(await readFile(f.dataPath,'utf8'),beforeApply);
+ }
+ const changed=await f.app.replaceCatalog([{id:'port',actions:['build']}]);
+ const noCapability={...previewInput,catalogVersion:changed.catalogVersion};
+ const unavailable=await post('/blueprints/'+blueprint.id+'/preview',noCapability);
+ assert.equal(unavailable.status,409);assert.equal((await unavailable.json()).error,'unsupported_capability');
+ assert.equal(JSON.parse(await readFile(f.dataPath,'utf8')).blueprints[0].placements.length,0);
 });
