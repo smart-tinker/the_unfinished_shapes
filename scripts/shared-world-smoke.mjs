@@ -50,6 +50,16 @@ async function projectRead(id, projectId) {
   const path = projectId ? '/projects/' + encodeURIComponent(projectId) : '/projects';
   return fetch(url + path, { headers: { Authorization: 'Bearer ' + tokens[id] }, signal: AbortSignal.timeout(5000) });
 }
+async function blueprintRead(id, blueprintId) {
+  const resource = blueprintId ? '/blueprints/' + encodeURIComponent(blueprintId) + '/versions' : '/blueprints';
+  return fetch(url + resource, { headers: { Authorization: 'Bearer ' + tokens[id] }, signal: AbortSignal.timeout(5000) });
+}
+async function addGroupSelection(client, object) {
+  await client.page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+  const point = await projectPoint(client.page, object.position);
+  await client.page.mouse.click(point.x, point.y, { modifiers: ['Control'] });
+  await client.page.waitForFunction(() => document.querySelector('#selection-label').textContent.startsWith('2 shapes selected'));
+}
 const jumpTraceResults = new Set(['accepted', 'stale', 'rejected', 'request-failed']);
 const traceNumber = value => Number.isFinite(value) ? value : null;
 const hasCompleteMoveResponse = response => Number.isSafeInteger(response?.serverRevision) &&
@@ -729,6 +739,206 @@ await withSmokeCleanup(async () => {
     assert.equal(snapshot.objects.find(object=>object.id===timerButton.id)?.lastRun?.status,'completed');
   }
 
+  alice.graphics.phase('personal blueprint linked copies, rotation, and restart');
+
+  const sourceButton = completedTimerState.objects.find(object => object.id === timerButton.id);
+  const sourceLamp = completedTimerState.objects.find(object => object.id === lamp.id);
+  assert.deepEqual(sourceButton.rule, { lampId: sourceLamp.id, durationSeconds: 10, enabled: true });
+  const blueprintPanel = alice.page.locator('#personal-blueprints');
+  if (!await blueprintPanel.evaluate(panel => panel.open)) await alice.page.locator('#personal-blueprints > summary').click();
+  await select(alice, sourceButton);
+  await addGroupSelection(alice, sourceLamp);
+  await alice.page.waitForFunction(() => !document.querySelector('#personal-blueprint-save').disabled);
+  await alice.page.locator('#personal-blueprint-save').click();
+  await alice.page.waitForFunction(() => document.querySelector('#personal-blueprint-message').textContent.includes('Blueprint saved privately on the server.'));
+  const savedBlueprintsResponse = await blueprintRead('alice');
+  assert.equal(savedBlueprintsResponse.status, 200);
+  const savedBlueprints = await savedBlueprintsResponse.json();
+  assert.equal(savedBlueprints.blueprints.length, 1);
+  const savedBlueprint = savedBlueprints.blueprints[0];
+  const blueprintVersionOneMembers = structuredClone(savedBlueprint.members);
+  const personalBlueprintId = savedBlueprint.id;
+  assert.equal(savedBlueprint.ownerId, 'alice');
+  assert.equal(savedBlueprint.version, 1);
+  const sourceButtonMember = savedBlueprint.members.find(member => member.objectType === 'button');
+  const sourceLampMember = savedBlueprint.members.find(member => member.objectType === 'lamp');
+  assert.ok(sourceButtonMember && sourceLampMember);
+  assert.deepEqual(sourceButtonMember.link, { kind: 'button_lamp_rule', targetLocalId: sourceLampMember.localId, durationSeconds: 10, enabled: true });
+  const initialVersionResponse = await blueprintRead('alice', personalBlueprintId);
+  assert.equal(initialVersionResponse.status, 200);
+  const initialVersions = await initialVersionResponse.json();
+  assert.equal(initialVersions.currentVersion, 1);
+  assert.deepEqual(initialVersions.versions.find(version => version.version === 1).verificationEvidence, []);
+
+  const bobBlueprintList = await blueprintRead('bob');
+  assert.equal(bobBlueprintList.status, 200);
+  assert.deepEqual((await bobBlueprintList.json()).blueprints, []);
+  assert.equal((await blueprintRead('bob', personalBlueprintId)).status, 404);
+  const bobBlueprintPanel = bob.page.locator('#personal-blueprints');
+  if (!await bobBlueprintPanel.evaluate(panel => panel.open)) await bob.page.locator('#personal-blueprints > summary').click();
+  await bob.page.locator('#personal-blueprint-refresh').click();
+  await bob.page.waitForFunction(() => document.querySelector('#personal-blueprint-count').textContent === '0 saved');
+
+  async function moveAliceTo(x) {
+    let moved;
+    for (let attempt = 0; attempt < 32; attempt++) {
+      const current = await state();
+      const position = current.players.find(player => player.id === 'alice').position;
+      if (position.x === x && position.y === 0 && position.z === 0) {
+        moved = { revision: current.revision, position };
+        break;
+      }
+      moved = await worldCommand('alice', { type: 'move', position: { x, y: 0, z: 0 } });
+      if (moved.position.x === x && moved.position.y === 0 && moved.position.z === 0) break;
+    }
+    assert.ok(moved && moved.position.x === x && moved.position.y === 0 && moved.position.z === 0, 'server movement reached the blueprint button interaction point');
+    await Promise.all(clients.map(client => client.page.waitForFunction(revision => Number(document.querySelector('#revision').textContent.split(' ')[1]) >= revision, moved.revision)));
+    return moved;
+  }
+
+  const blueprintPlacements = [];
+  async function placeBlueprintCopy(rotation, anchorX) {
+    await alice.page.locator('#personal-blueprint-version-select').selectOption('1');
+    await alice.page.locator('#personal-blueprint-anchor-x').fill(String(anchorX));
+    await alice.page.locator('#personal-blueprint-anchor-y').fill(String(sourceButton.position.y));
+    await alice.page.locator('#personal-blueprint-anchor-z').fill('0');
+    await alice.page.locator('#personal-blueprint-rotation').selectOption(String(rotation));
+    const beforePlacement = await state();
+    await alice.page.locator('#personal-blueprint-preview').click();
+    await alice.page.waitForFunction(() => document.querySelector('#personal-blueprint-message').textContent.includes('local preview only'));
+    const previewPlacement = await state();
+    assert.equal(previewPlacement.revision, beforePlacement.revision, 'blueprint preview does not change the shared revision');
+    assert.deepEqual(previewPlacement.objects, beforePlacement.objects, 'blueprint preview does not create shared objects');
+    await alice.page.locator('#personal-blueprint-apply').click();
+    await alice.page.waitForFunction(() => document.querySelector('#personal-blueprint-message').textContent.includes('complete group placement is confirmed'));
+    const placedState = await waitForState(snapshot => snapshot.revision > beforePlacement.revision && snapshot.objects.length === beforePlacement.objects.length + 2, 'the explicit blueprint Apply to add one complete group');
+    assert.equal(placedState.revision, beforePlacement.revision + 1, 'one atomic group Apply advances one world revision');
+    const created = placedState.objects.filter(object => !beforePlacement.objects.some(previous => previous.id === object.id));
+    assert.equal(created.length, 2);
+    const button = created.find(object => object.type === 'button');
+    const targetLamp = created.find(object => object.type === 'lamp');
+    assert.ok(button && targetLamp);
+    assert.notEqual(button.id, sourceButton.id);
+    assert.notEqual(targetLamp.id, sourceLamp.id);
+    assert.notEqual(button.id, targetLamp.id);
+    assert.equal(button.ownerId, 'alice');
+    assert.equal(targetLamp.ownerId, 'alice');
+    assert.equal(button.targetId, null);
+    assert.deepEqual(button.rule, { lampId: targetLamp.id, durationSeconds: 10, enabled: true });
+    assert.deepEqual(button.position, { x: anchorX, y: sourceButton.position.y, z: 0 });
+    const sourceDx = sourceLamp.position.x - sourceButton.position.x;
+    const sourceDz = sourceLamp.position.z - sourceButton.position.z;
+    const expectedOffset = rotation === 0 ? { x: sourceDx, z: sourceDz } : { x: -sourceDz, z: sourceDx };
+    assert.deepEqual(targetLamp.position, {
+      x: anchorX + expectedOffset.x,
+      y: sourceButton.position.y + sourceLamp.position.y - sourceButton.position.y,
+      z: expectedOffset.z,
+    }, 'placement preserves the internal link and applies the selected rotation');
+    await Promise.all(clients.map(client => client.page.waitForFunction(revision => Number(document.querySelector('#revision').textContent.split(' ')[1]) >= revision, placedState.revision)));
+    const bobPlacement = await state('bob');
+    for (const object of created) assert.deepEqual(bobPlacement.objects.find(item => item.id === object.id), object, 'Bob sees the same applied group objects');
+    const versionResponse = await blueprintRead('alice', personalBlueprintId);
+    assert.equal(versionResponse.status, 200);
+    const versionRecord = await versionResponse.json();
+    const versionOne = versionRecord.versions.find(version => version.version === 1);
+    assert.equal(versionRecord.currentVersion, 1);
+    assert.equal(versionOne.verificationEvidence.length, blueprintPlacements.length + 1);
+    const evidence = versionOne.verificationEvidence.at(-1);
+    assert.equal(evidence.revision, placedState.revision);
+    assert.deepEqual([...evidence.objectIds].sort(), created.map(object => object.id).sort());
+    const placement = { rotation, anchorX, revision: placedState.revision, objectIds: evidence.objectIds, button, lamp: targetLamp };
+    blueprintPlacements.push(placement);
+    return placement;
+  }
+
+  const zeroDegreeCopy = await placeBlueprintCopy(0, -6);
+  let blueprintCopySnapshot;
+  let blueprintEvidenceVersionOne;
+  const ninetyDegreeCopy = await placeBlueprintCopy(90, 6);
+  const blueprintEvidenceResponse = await blueprintRead('alice', personalBlueprintId);
+  assert.equal(blueprintEvidenceResponse.status, 200);
+  blueprintEvidenceVersionOne = structuredClone((await blueprintEvidenceResponse.json()).versions.find(version => version.version === 1).verificationEvidence);
+  assert.equal(blueprintEvidenceVersionOne.length, 2);
+  const blueprintCopies = [zeroDegreeCopy, ninetyDegreeCopy];
+  const blueprintCopyIds = blueprintCopies.flatMap(copy => [copy.button.id, copy.lamp.id]);
+  assert.equal(new Set(blueprintCopyIds).size, 4, 'each placement has independent object IDs');
+  for (const copy of blueprintCopies) {
+    await select(alice, copy.lamp);
+    await alice.page.waitForFunction(() => !document.querySelector('#edit-lamp-off').disabled);
+    await alice.page.locator('#edit-lamp-off').click();
+    const lampOff = await waitForState(snapshot => snapshot.objects.find(object => object.id === copy.lamp.id)?.on === false, 'a copied lamp to be switched off before its button test');
+    await Promise.all(clients.map(client => client.page.waitForFunction(revision => Number(document.querySelector('#revision').textContent.split(' ')[1]) >= revision, lampOff.revision)));
+  }
+  assert.equal((await state()).objects.find(object => object.id === sourceLamp.id)?.on, false);
+
+  async function useBlueprintCopy(copy, otherCopy, label) {
+    await moveAliceTo(copy.button.position.x);
+    await select(alice, copy.button);
+    await alice.page.waitForFunction(() => {
+      const button = document.querySelector('#edit-use-button');
+      return !button.hidden && !button.disabled;
+    });
+    await alice.page.locator('#edit-use-button').click();
+    await alice.page.waitForFunction(() => document.querySelector('#world-message').textContent.includes('Interactive action applied.'));
+    const running = await waitForState(snapshot => snapshot.objects.find(object => object.id === copy.button.id)?.lastRun?.status === 'running' &&
+      snapshot.objects.find(object => object.id === copy.lamp.id)?.on === true, label + ' button to turn on its linked lamp');
+    assert.equal(running.objects.find(object => object.id === otherCopy.lamp.id)?.on, false, label + ' button leaves the other copy off');
+    assert.equal(running.objects.find(object => object.id === sourceLamp.id)?.on, false, label + ' button leaves the source lamp off');
+    await Promise.all(clients.map(client => client.page.waitForFunction(revision => Number(document.querySelector('#revision').textContent.split(' ')[1]) >= revision, running.revision)));
+    const bobRunning = await state('bob');
+    assert.equal(bobRunning.objects.find(object => object.id === copy.lamp.id)?.on, true, 'Bob sees the activated ' + label + ' copy');
+    assert.equal(bobRunning.objects.find(object => object.id === otherCopy.lamp.id)?.on, false, 'Bob sees the other copy remain off');
+    const completed = await waitForState(snapshot => snapshot.objects.find(object => object.id === copy.button.id)?.lastRun?.status === 'completed' &&
+      snapshot.objects.find(object => object.id === copy.lamp.id)?.on === false, label + ' copy timer to complete', 15000);
+    assert.equal(completed.objects.find(object => object.id === copy.button.id)?.lastRun?.reason, 'duration_elapsed');
+    assert.equal(completed.objects.find(object => object.id === otherCopy.lamp.id)?.on, false);
+    assert.equal(completed.objects.find(object => object.id === sourceLamp.id)?.on, false);
+    await Promise.all(clients.map(client => client.page.waitForFunction(revision => Number(document.querySelector('#revision').textContent.split(' ')[1]) >= revision, completed.revision)));
+    const bobCompleted = await state('bob');
+    assert.equal(bobCompleted.objects.find(object => object.id === copy.lamp.id)?.on, false, 'Bob sees the copied timer finish');
+  }
+  await useBlueprintCopy(zeroDegreeCopy, ninetyDegreeCopy, '0 degree');
+  await useBlueprintCopy(ninetyDegreeCopy, zeroDegreeCopy, '90 degree');
+  const completedBlueprintCopies = await state();
+  blueprintCopySnapshot = blueprintCopyIds.map(id => {
+    const object = completedBlueprintCopies.objects.find(item => item.id === id);
+    assert.ok(object);
+    return structuredClone(object);
+  });
+  const updatedSourceButton = timerButtonState.objects.find(object => object.id === timerButton.id);
+  await select(alice, updatedSourceButton);
+  await alice.page.locator('#edit-button-rule-lamp').selectOption(lamp.id);
+  await alice.page.locator('#edit-button-rule-duration').fill('20');
+  const beforeBlueprintVersionTwoRule = await state();
+  await alice.page.locator('#edit-button-rule-preview').click();
+  await alice.page.waitForFunction(() => document.querySelector('#edit-button-rule-preview-status').textContent.includes('Local preview only'));
+  const afterBlueprintVersionTwoRulePreview = await state();
+  assert.equal(afterBlueprintVersionTwoRulePreview.revision, beforeBlueprintVersionTwoRule.revision, 'the version 2 source-rule preview is local');
+  assert.deepEqual(afterBlueprintVersionTwoRulePreview.objects, beforeBlueprintVersionTwoRule.objects, 'the version 2 source-rule preview does not mutate the world');
+  await alice.page.locator('#edit-button-rule-apply').click();
+  await alice.page.waitForFunction(() => document.querySelector('#edit-button-rule-preview-status').textContent === 'Lamp timer rule saved.');
+  timerButtonState = await waitForState(snapshot => snapshot.objects.find(object => object.id === timerButton.id)?.rule?.durationSeconds === 20,
+    'the source lamp rule to change for blueprint version 2');
+  timerButton = timerButtonState.objects.find(object => object.id === timerButton.id);
+  await Promise.all(clients.map(client => client.page.waitForFunction(revision => Number(document.querySelector('#revision').textContent.split(' ')[1]) >= revision, timerButtonState.revision)));
+  await addGroupSelection(alice, timerButtonState.objects.find(object => object.id === lamp.id));
+  await alice.page.waitForFunction(() => !document.querySelector('#personal-blueprint-save').disabled);
+  await alice.page.locator('#personal-blueprint-save').click();
+  await alice.page.waitForFunction(() => document.querySelector('#personal-blueprint-message').textContent.includes('New blueprint version saved privately on the server.'));
+  const savedVersionTwoResponse = await blueprintRead('alice', personalBlueprintId);
+  assert.equal(savedVersionTwoResponse.status, 200);
+  const savedVersionTwo = await savedVersionTwoResponse.json();
+  assert.equal(savedVersionTwo.currentVersion, 2);
+  const savedVersionOne = savedVersionTwo.versions.find(version => version.version === 1);
+  const savedVersionTwoRecord = savedVersionTwo.versions.find(version => version.version === 2);
+  assert.deepEqual(savedVersionOne.members, blueprintVersionOneMembers, 'saving version 2 leaves the immutable version 1 design unchanged');
+  assert.deepEqual(savedVersionOne.verificationEvidence, blueprintEvidenceVersionOne);
+  assert.equal(savedVersionTwoRecord.members.find(member => member.objectType === 'button').link.durationSeconds, 20);
+  assert.deepEqual(savedVersionTwoRecord.verificationEvidence, []);
+  const afterVersionTwoState = await state();
+  assert.deepEqual(blueprintCopyIds.map(id => afterVersionTwoState.objects.find(object => object.id === id)), blueprintCopySnapshot,
+    'saving version 2 leaves the existing version 1 copies unchanged');
+  await moveAliceTo(2);
   await select(alice,completedTimerState.objects.find(object=>object.id===timerButton.id));
   await alice.page.locator('#remove').click();
   await alice.page.waitForFunction(()=>document.querySelector('#world-message').textContent.includes('removed'));
@@ -988,6 +1198,25 @@ await withSmokeCleanup(async () => {
   assert.equal(restored.objects.find(object=>object.id===lamp.id).on,true,'lamp state persists across server restart');
   assert.deepEqual(restored.players.find(player => player.id === 'alice').position, beforeRestart.players.find(player => player.id === 'alice').position, 'server restart preserves the last accepted player position');
   assert.deepEqual(restored.players.map(p => p.id).sort(), ['alice', 'bob']);
+  const restoredBlueprintObjects = blueprintCopyIds.map(id => restored.objects.find(object => object.id === id));
+  assert.ok(restoredBlueprintObjects.every(Boolean), 'restart restores every copied blueprint object ID');
+  assert.deepEqual(restoredBlueprintObjects, blueprintCopySnapshot, 'restart preserves both copies and their internal links');
+  assert.deepEqual(blueprintEvidenceVersionOne.flatMap(item => item.objectIds).sort(), blueprintCopyIds.slice().sort());
+  const restoredBlueprintResponse = await blueprintRead('alice', personalBlueprintId);
+  assert.equal(restoredBlueprintResponse.status, 200);
+  const restoredBlueprint = await restoredBlueprintResponse.json();
+  assert.equal(restoredBlueprint.currentVersion, 2);
+  assert.deepEqual(restoredBlueprint.versions.find(version => version.version === 1).verificationEvidence, blueprintEvidenceVersionOne);
+  assert.deepEqual(restoredBlueprint.versions.find(version => version.version === 2).verificationEvidence, []);
+  await alice.page.locator('#personal-blueprint-refresh').click();
+  await alice.page.waitForFunction(id => document.querySelector('#personal-blueprint-select').value === id, personalBlueprintId);
+  await alice.page.waitForFunction(() => Array.from(document.querySelector('#personal-blueprint-version-select').options).some(option => option.value === '1'));
+  await alice.page.locator('#personal-blueprint-version-select').selectOption('1');
+  await alice.page.waitForFunction(() => document.querySelector('#personal-blueprint-verification').textContent === 'Version 1: 2 server-confirmed placements.');
+  const restoredBobBlueprints = await blueprintRead('bob');
+  assert.equal(restoredBobBlueprints.status, 200);
+  assert.deepEqual((await restoredBobBlueprints.json()).blueprints, []);
+  assert.equal((await blueprintRead('bob', personalBlueprintId)).status, 404);
   const restoredProjectResponse = await projectRead('alice', project.id);
   assert.equal(restoredProjectResponse.status, 200);
   const restoredProject = await restoredProjectResponse.json();
@@ -1015,6 +1244,23 @@ await withSmokeCleanup(async () => {
   await select(returning, restored.objects[0]);
   assert.equal(await returning.page.locator('#edit-size-x').inputValue(), '5');
 
+  const returningCopyButton = restoredBlueprintObjects.find(object => object.type === 'button');
+  await select(returning, returningCopyButton);
+  assert.equal(await returning.page.locator('#remove').isDisabled(), true, 'Bob sees but cannot remove Alice blueprint objects');
+  alice.graphics.phase('remove the applied blueprint copies');
+  for (const id of blueprintCopyIds) {
+    const currentCopy = (await state()).objects.find(object => object.id === id);
+    assert.ok(currentCopy);
+    await select(alice, currentCopy);
+    await alice.page.locator('#remove').click();
+    await alice.page.waitForFunction(() => document.querySelector('#world-message').textContent.includes('removed'));
+    const withoutCopy = await waitForState(snapshot => !snapshot.objects.some(object => object.id === id), 'an applied blueprint object to be cleaned up');
+    await returning.page.waitForFunction(revision => Number(document.querySelector('#revision').textContent.split(' ')[1]) >= revision, withoutCopy.revision);
+  }
+  const afterBlueprintCleanup = await state('bob');
+  assert.equal(afterBlueprintCleanup.objects.length, beforeRestart.objects.length - blueprintCopyIds.length,
+    'blueprint cleanup restores the original count-sensitive smoke fixture');
+  assert.ok(blueprintCopyIds.every(id => !afterBlueprintCleanup.objects.some(object => object.id === id)));
   alice.graphics.phase('remove linked project build');
   await select(alice, projectBuilt);
   await select(returning, projectBuilt);
