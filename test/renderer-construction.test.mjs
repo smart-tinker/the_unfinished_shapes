@@ -1601,7 +1601,9 @@ test('private blueprints preview locally, Cancel writes nothing, and lost Apply 
   assert.equal((await api('/blueprints')).value.blueprints[0].placements.length,1);
   assert.deepEqual((await api('/blueprints','GET',undefined,bobToken)).value.blueprints,[],'blueprint lists stay private to the authenticated player');
   assert.equal((await api('/blueprints/'+saved[0].id+'/versions','GET',undefined,bobToken)).status,404,'version records stay private too');
-  const sourceExtra=(await (await f.send({type:'build',objectType:'block',position:{x:6,y:0,z:0}})).json()).object;
+  const extraBuild=await api('/command','POST',{type:'build',objectType:'block',position:{x:6,y:0,z:0}});
+  assert.equal(extraBuild.status,200);
+  const sourceExtra=extraBuild.value.object;
   const beforeVersionSave=(await api('/state')).value;h2.context.worldState=beforeVersionSave;
   h2.context.objectData=new Map(beforeVersionSave.objects.map(object=>[object.id,object]));h2.context.selectedIds=new Set([sourceButton.id,sourceDoor.id,sourceExtra.id]);
   h2.element('personal-blueprint-select').value=saved[0].id;await h2.element('personal-blueprint-select').listeners.change();
