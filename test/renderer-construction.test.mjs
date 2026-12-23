@@ -111,7 +111,7 @@ test('a saved project can be previewed and explicitly started as a native Goal i
  h.context.agentControlState=null;h.context.agentControlRead=0;h.context.agentControlLoading=false;h.context.agentControlBusy=false;h.context.goalMessageContextId=null;
  h.context.request=async(path,method='GET',body)=>{requests.push({path,method,body});return {projects:[structuredClone(project)]};};
  h.context.bridge={
-  readAgentControls:async threadId=>{bridgeCalls.push({method:'read',threadId});return {connected:true,threadId,goalSupported:true,goal:null,threadStatus:'idle',turnId:null,pendingApprovals:0,models:[]};},
+  readAgentControls:async threadId=>{bridgeCalls.push({method:'read',threadId});return {connected:true,threadId,goalSupported:true,goal,threadStatus:'idle',turnId:null,pendingApprovals:0,models:[]};},
   createAgentGoal:async(threadId,value)=>{bridgeCalls.push({method:'goal',threadId,value});goal={threadId,objective:value.objective.trim()+'\n\nCompletion criteria: '+value.completionCriteria.trim(),status:'active'};return goal;}
  };
  h.load('function populateAgentEfforts(', 'async function refreshAgentControls(');
@@ -202,8 +202,9 @@ test('a changed live project snapshot blocks Start even when project revision is
  assert.notEqual(rechecked.snapshot,displayedSnapshot.snapshot,'a live object deletion changes the exact preview snapshot even when revision is unchanged');
  assert.match(rechecked.stepText[0],/waiting/);
  h.element('personal-project-goal-confirm-start').checked=true;h.element('personal-project-goal-confirm-start').listeners.change();
- assert.equal(h.element('personal-project-goal-start').disabled,true);
+ const projectReadsBeforeStart=requests.filter(call=>call.path==='/projects').length;
  await h.element('personal-project-goal-start').listeners.click();
+ assert.equal(requests.filter(call=>call.path==='/projects').length,projectReadsBeforeStart+1);
  assert.equal(bridgeCalls.some(call=>call.method==='goal'),false);
  assert.equal(h.element('personal-project-status').textContent,'active');
  assert.match(h.element('personal-project-waiting').textContent,/required object from a linked group is missing/i);
@@ -265,7 +266,12 @@ test('cancelled project, switched world or conversation, and an existing Goal ca
  await changedWorld.h.element('personal-project-goal-prepare').listeners.click();
  await changedWorld.h.run("syncPersonalProjectContext({worldId:'world-b',me:{id:'bob'}})");
  assert.equal(changedWorld.bridgeCalls.some(call=>call.method==='goal'),false);
- assert.doesNotMatch(changedWorld.h.text(),/Build a plaza|The entry stays open/);
+ assert.equal(changedWorld.h.element('personal-project-detail').hidden,true);
+ assert.equal(changedWorld.h.element('personal-project-goal-preview').hidden,true);
+ assert.equal(changedWorld.h.element('personal-project-goal-display').textContent,'');
+ assert.equal(changedWorld.h.element('personal-project-site-notes-display').textContent,'');
+ assert.equal(changedWorld.h.element('personal-project-criteria-display').children.length,0);
+ assert.equal(changedWorld.h.element('personal-project-goal-objective-preview').textContent,'');
 });
 
 test('project creation rejects too many criteria and site notes before sending',async()=>{
