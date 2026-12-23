@@ -131,6 +131,86 @@ test('world catalog schema and preview are read-only; Apply rechecks identity, v
  const restored=await (await fetch('http://127.0.0.1:'+restarted.address().port+'/state',{headers:{Authorization:'Bearer '+token}})).json();
  assert.equal(restored.worldId,alice.worldId);assert.equal(restored.revision,1);assert.deepEqual(restored.objects,[applied.object]);
 });
+test('legacy default catalog migrates before listen and custom catalogs stay unchanged',async t=>{
+ const dir=await mkdtemp(path.join(tmpdir(),'shapes-catalog-migration-')),dataPath=path.join(dir,'world.json');
+ let app=await createWorldServer({dataPath,users,port:0});await app.start();
+ t.after(async()=>{if(app?.listening)await app.shutdown();await rm(dir,{recursive:true,force:true});});
+ const url=`http://127.0.0.1:${app.address().port}`;
+ const built=await fetch(url+'/command',{method:'POST',headers:{Authorization:`Bearer ${token}`,'Content-Type':'application/json'},
+  body:JSON.stringify({type:'build',objectType:'block',position:{x:2,y:1,z:0},size:{x:2,y:2,z:2}})});
+ assert.equal(built.status,200);await app.shutdown();
+ const saved=JSON.parse(await readFile(dataPath,'utf8')),identity=saved.worldId,revision=saved.revision,objects=saved.objects;
+ saved.catalogVersion=1;saved.catalog=saved.catalog.map(({id})=>({id,actions:['build']}));
+ await writeFile(dataPath,JSON.stringify(saved));
+ app=await createWorldServer({dataPath,users,port:0});
+ let migrated=JSON.parse(await readFile(dataPath,'utf8'));
+ assert.equal(migrated.worldId,identity);assert.equal(migrated.catalogVersion,2);
+ assert.equal(migrated.revision,revision);assert.deepEqual(migrated.objects,objects);
+ assert.ok(migrated.catalog.find(entry=>entry.id==='button').actions.includes('configure_lamp_rule'));
+ await app.start();
+ const state=await (await fetch(`http://127.0.0.1:${app.address().port}/state`,{headers:{Authorization:`Bearer ${token}`}})).json();
+ assert.equal(state.worldId,identity);assert.equal(state.revision,revision);assert.deepEqual(state.objects,objects);
+ await app.shutdown();app=null;
+ const custom={...saved,catalogVersion:12,catalog:[{id:'button',actions:['build']},{id:'lamp',actions:['build']}]};
+ const customPath=path.join(dir,'custom.json');await writeFile(customPath,JSON.stringify(custom));
+ const customApp=await createWorldServer({dataPath:customPath,users,port:0});
+ t.after(async()=>{if(customApp.listening)await customApp.shutdown();});
+ assert.deepEqual(JSON.parse(await readFile(customPath,'utf8')),custom);
+});
+
+test('catalog button rule preview is read-only and Apply is versioned, durable, and shared',async t=>{
+ const clock=managedClock(),samples=[],f=await fixture(t,{clock,onPersistenceSample:sample=>samples.push(sample)});
+ let app=f.app,url=f.url;
+ const read=(route,auth=token)=>fetch(url+route,{headers:{Authorization:`Bearer ${auth}`}}),
+  post=(route,body,auth=token)=>fetch(url+route,{method:'POST',headers:{Authorization:`Bearer ${auth}`,'Content-Type':'application/json'},body:JSON.stringify(body)});
+ const lamp=(await (await f.send({type:'build',objectType:'lamp',position:{x:1.5,y:.5,z:0},size:{x:.5,y:.5,z:.5}})).json()).object;
+ await f.send({type:'set_state',id:lamp.id,state:'off',expectedVersion:lamp.version});
+ const sharedLamp=(await (await f.send({type:'update',id:lamp.id,usePolicy:'all_players',expected:{usePolicy:'owner_admin'}})).json()).object;
+ const button=(await (await f.send({type:'build',objectType:'button',position:{x:1,y:.25,z:0},size:{x:.5,y:.5,z:.25}})).json()).object;
+ const sharedButton=(await (await f.send({type:'update',id:button.id,usePolicy:'all_players',expected:{usePolicy:'owner_admin'}})).json()).object;
+ const catalog=await (await read('/catalog')).json();
+ assert.ok(catalog.capabilities.find(entry=>entry.id==='button').actions.includes('configure_lamp_rule'));
+ const binding={worldId:catalog.worldId,catalogVersion:catalog.catalogVersion,capabilityId:'button',action:'configure_lamp_rule'};
+ const schema=await (await post('/schema',binding)).json();
+ assert.deepEqual(schema.inputSchema.required,['buttonId','rule','expectedVersion','expectedTargetVersion','expected']);
+ const action={...binding,input:{buttonId:sharedButton.id,rule:{lampId:sharedLamp.id,durationSeconds:10,enabled:true},
+  expectedVersion:sharedButton.version,expectedTargetVersion:sharedLamp.version,expected:{rule:null}}};
+ const before=JSON.parse(await readFile(f.dataPath,'utf8'));
+ const previewResponse=await post('/preview',action);assert.equal(previewResponse.status,200);
+ const preview=await previewResponse.json();
+ assert.deepEqual(preview.preview,{kind:'button_lamp_rule',buttonId:sharedButton.id,rule:action.input.rule});
+ assert.deepEqual(preview.apply,action);assert.deepEqual(JSON.parse(await readFile(f.dataPath,'utf8')),before);
+ for(const [payload,auth,status,error] of [
+  [{...preview.apply,worldId:'00000000-0000-4000-8000-000000000000'},token,409,'wrong_world'],
+  [{...preview.apply,catalogVersion:preview.apply.catalogVersion+1},token,409,'stale_version'],
+  [{...preview.apply,input:{...action.input,expectedVersion:action.input.expectedVersion+1}},token,409,'conflict'],
+  [{...preview.apply,input:{...action.input,expectedTargetVersion:action.input.expectedTargetVersion+1}},token,409,'conflict'],
+  [{...preview.apply,input:{...action.input,ownerId:'bob'}},token,400,'schema_mismatch'],
+  [preview.apply,'test-only-bob-token',403,'forbidden'],
+ ]) {
+  const response=await post('/action',payload,auth);assert.equal(response.status,status);assert.equal((await response.json()).error,error);
+ }
+ assert.deepEqual(JSON.parse(await readFile(f.dataPath,'utf8')),before,'failed or preview-only actions do not mutate saved state');
+ const appliedResponse=await post('/action',preview.apply);assert.equal(appliedResponse.status,200);
+ const applied=await appliedResponse.json();
+ assert.equal(applied.object.rule.lampId,lamp.id);assert.equal(applied.object.lastRun??null,null);
+ assert.equal(applied.revision,before.revision+1);assert.equal(samples.at(-1).commandType,'update');
+ const persisted=JSON.parse(await readFile(f.dataPath,'utf8'));
+ assert.deepEqual(persisted.objects.find(object=>object.id===button.id),applied.object);
+ await app.shutdown();app=await createWorldServer({dataPath:f.dataPath,users,port:0,clock});await app.start();url=`http://127.0.0.1:${app.address().port}`;
+ t.after(async()=>{if(app.listening)await app.shutdown();});
+ const restored=await (await read('/state')).json(),bob=await (await read('/state','test-only-bob-token')).json();
+ const restoredButton=restored.objects.find(object=>object.id===button.id),restoredLamp=restored.objects.find(object=>object.id===lamp.id);
+ assert.deepEqual(restoredButton.rule,action.input.rule);assert.deepEqual(bob.objects.find(object=>object.id===button.id).rule,action.input.rule);
+ const use=await post('/command',{type:'use',id:restoredButton.id,expectedVersion:restoredButton.version,expectedTargetVersion:restoredLamp.version},'test-only-bob-token');
+ assert.equal(use.status,200);const running=await use.json();assert.equal(running.run.status,'running');
+ const [aliceRunning,bobRunning]=await Promise.all([(await read('/state')).json(),(await read('/state','test-only-bob-token')).json()]);
+ for(const snapshot of [aliceRunning,bobRunning]){assert.equal(snapshot.objects.find(object=>object.id===lamp.id).on,true);assert.equal(snapshot.objects.find(object=>object.id===button.id).lastRun.status,'running');}
+ await clock.advance(10_000);
+ const [aliceDone,bobDone]=await Promise.all([(await read('/state')).json(),(await read('/state','test-only-bob-token')).json()]);
+ for(const snapshot of [aliceDone,bobDone]){assert.equal(snapshot.objects.find(object=>object.id===lamp.id).on,false);assert.equal(snapshot.objects.find(object=>object.id===button.id).lastRun.status,'completed');}
+});
+
 test('optional private site notes validate, survive restart, and leave legacy v3 reads untouched',async t=>{
  const f=await fixture(t);let app=f.app,url=f.url;
  t.after(async()=>{if(app.listening)await app.shutdown();});

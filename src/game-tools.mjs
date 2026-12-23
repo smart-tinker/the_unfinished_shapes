@@ -154,6 +154,7 @@ export async function executeGameTool(event,{url,token,connectionId}) {
   const command=event.arguments?.command;
   if(event.name==='world_command'&&command?.type==='set_lighting')return toolResult(false,{error:'World lighting changes must use the in-game local preview and explicit Apply.'});
   if(event.name==='world_command'&&['build','build_group'].includes(command?.type))return toolResult(false,{error:'Agent construction must use the catalog preview and player Apply, or the atomic world_preview/world_apply group flow.'});
+  if(event.name==='world_command'&&command?.type==='update'&&Object.hasOwn(command,'rule'))return toolResult(false,{error:'Button lamp rules must use the catalog preview and player Apply.'});
   // Flat tool schemas cannot express conditional requirements; never drop edit guards.
   if(event.name==='world_command'&&command?.type==='update'&&(!command.expected||typeof command.expected!=='object'||Array.isArray(command.expected)||!Object.keys(command.expected).length))return toolResult(false,{error:'Update requires expected original values from world_state for the edited fields. Refresh before editing.'});
   const body=event.name==='world_command'?command:event.arguments;

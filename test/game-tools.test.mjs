@@ -64,12 +64,14 @@ test('catalog-bound single construction remains a preview until its exact server
  } finally {await new Promise(r=>server.close(r));await rm(dir,{recursive:true,force:true});}
 });
 
-test('agent update requires expected values before any network request',async(t)=>{
+test('agent update requires expected values and blocks direct button rules before any network request',async(t)=>{
  const fetch=t.mock.method(globalThis,'fetch',async()=>{throw new Error('Network must not be reached.');});
  for(const expected of [undefined,null,[],{},'old']) {
   const result=await executeGameTool({name:'world_command',arguments:{command:{type:'update',id:'one',color:'#ffffff',expected}}},{url:'http://127.0.0.1:1',token:'unused'});
   assert.equal(result.success,false);assert.match(result.contentItems[0].text,/Update requires expected/);
  }
+ const ruleResult=await executeGameTool({name:'world_command',arguments:{command:{type:'update',id:'button',rule:{lampId:'lamp',durationSeconds:10,enabled:true},expectedVersion:1,expectedTargetVersion:2,expected:{rule:null}}}},{url:'http://127.0.0.1:1',token:'unused'});
+ assert.equal(ruleResult.success,false);assert.match(ruleResult.contentItems[0].text,/Button lamp rules must use the catalog preview and player Apply/);
  assert.equal(fetch.mock.callCount(),0);
 });
 
