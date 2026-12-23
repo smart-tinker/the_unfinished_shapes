@@ -56,10 +56,12 @@ function validateProjectApply(input,criterionCount) {
     throw new WorldError('schema_mismatch','Project Apply request is invalid.');
 }
 
-export async function createWorldServer({dataPath, users, host = '127.0.0.1', port = 4174, onPersistenceSample, catalogReader = state => state.catalog} = {}) {
+const defaultClock = {now:()=>Date.now(),setTimeout:(callback,delay)=>globalThis.setTimeout(callback,delay),clearTimeout:handle=>globalThis.clearTimeout(handle)};
+export async function createWorldServer({dataPath, users, host = '127.0.0.1', port = 4174, onPersistenceSample, catalogReader = state => state.catalog, clock = defaultClock} = {}) {
   if (!dataPath || typeof dataPath !== 'string') throw new Error('dataPath is required.');
   if (onPersistenceSample !== undefined && typeof onPersistenceSample !== 'function') throw new Error('onPersistenceSample must be a function.');
   if (typeof catalogReader !== 'function') throw new Error('catalogReader must be a function.');
+  if (!clock || typeof clock.now!=='function' || typeof clock.setTimeout!=='function' || typeof clock.clearTimeout!=='function') throw new Error('clock must provide now, setTimeout, and clearTimeout.');
   if (!users || typeof users !== 'object' || Array.isArray(users) || !Object.keys(users).length) throw new Error('Configure at least one user token.');
   const identities = new Set();
   for (const [token,user] of Object.entries(users)) {
@@ -71,13 +73,14 @@ export async function createWorldServer({dataPath, users, host = '127.0.0.1', po
   try {
     const saved = JSON.parse(await readFile(dataPath,'utf8'));
     state = migrateWorld(saved);
-    persistStartup = saved.version !== 3;
+    persistStartup = saved.version !== 4;
   } catch (error) { if (error.code === 'ENOENT') { state = emptyWorld(); persistStartup = true; } else throw error; }
   let queue = Promise.resolve();
   const limits = new Map();
   const presence = new Map();
   // shortcut: gravity advances on move requests only; add a server tick if falling must continue while disconnected or during server downtime.
   const movementTimes = new Map();
+  const ruleTimers = new Map();
   async function save(next, commandType) {
     await mkdir(path.dirname(dataPath),{recursive:true});
     const temporary = `${dataPath}.${randomUUID()}.tmp`;
@@ -105,6 +108,58 @@ export async function createWorldServer({dataPath, users, host = '127.0.0.1', po
     const pending = queue.then(operation);
     queue = pending.catch(()=>{});
     return pending;
+  }
+  function clearRuleTimer(buttonId) {
+    const scheduled=ruleTimers.get(buttonId);
+    if (scheduled) { clock.clearTimeout(scheduled.handle); ruleTimers.delete(buttonId); }
+  }
+  function scheduleRuleTimer(buttonId, retryDelay = null) {
+    const button=state.objects.find(object=>object.id===buttonId && object.type==='button');
+    const run=button?.lastRun;
+    if (!run || run.status!=='running') { clearRuleTimer(buttonId); return; }
+    const existing=ruleTimers.get(buttonId);
+    if (existing?.runId===run.id && existing.dueAt===run.dueAt) return;
+    clearRuleTimer(buttonId);
+    const remaining=Math.max(0,run.dueAt-clock.now());
+    const delay=Math.min(retryDelay===null?remaining:retryDelay,2_147_483_647);
+    const handle=clock.setTimeout(()=>{
+      const scheduled=ruleTimers.get(buttonId);
+      if (!scheduled || scheduled.runId!==run.id) return;
+      ruleTimers.delete(buttonId);
+      return processScheduledRun(buttonId,run.id).then(
+        ()=>scheduleRuleTimer(buttonId),
+        error=>{if(error.code!=='revision_exhausted')scheduleRuleTimer(buttonId,1000);},
+      );
+    },delay);
+    ruleTimers.set(buttonId,{runId:run.id,dueAt:run.dueAt,handle});
+  }
+  function syncRuleTimers() {
+    for (const object of state.objects) if (object.type==='button') scheduleRuleTimer(object.id);
+    for (const buttonId of ruleTimers.keys()) if (!state.objects.some(object=>object.id===buttonId && object.type==='button')) clearRuleTimer(buttonId);
+  }
+  async function processScheduledRun(buttonId,runId) {
+    return enqueue(async()=>{
+      const currentButton=state.objects.find(object=>object.id===buttonId && object.type==='button');
+      const currentRun=currentButton?.lastRun;
+      if (!currentRun || currentRun.id!==runId || currentRun.status!=='running' || currentRun.dueAt>clock.now()) return;
+      const next=structuredClone(state),button=next.objects.find(object=>object.id===buttonId && object.type==='button'),run=button.lastRun;
+      let reason=null;
+      if (button.version!==run.buttonVersion || !button.rule || !button.rule.enabled || button.rule.lampId!==run.lampId) reason='button_changed';
+      const lamp=next.objects.find(object=>object.id===run.lampId);
+      if (!reason && (!lamp || lamp.type!=='lamp')) reason='lamp_missing';
+      if (!reason && (lamp.version!==run.lampVersion || !lamp.on)) reason='lamp_changed';
+      if (!reason && lamp.version>=Number.MAX_SAFE_INTEGER) reason='lamp_version_exhausted';
+      if (state.revision>=Number.MAX_SAFE_INTEGER) {
+        const error=new Error('World revision limit reached while completing a button timer.');
+        error.code='revision_exhausted';
+        throw error;
+      }
+      if (reason) { run.status='stale'; run.reason=reason; }
+      else { lamp.on=false; lamp.version++; run.status='completed'; run.reason='duration_elapsed'; }
+      next.revision++;
+      await save(next);
+      state=next;
+    });
   }
   function json(res,status,value) { res.writeHead(status,{'Content-Type':'application/json','Cache-Control':'no-store'}); res.end(JSON.stringify(value)); }
   const server = http.createServer(async (req,res) => {
@@ -213,9 +268,11 @@ export async function createWorldServer({dataPath, users, host = '127.0.0.1', po
           const deltaSeconds=input?.type==='move'&&previousMove!==undefined ? Math.min(.25,Math.max(0,(movedAt-previousMove)/1000)) : 0;
           for (const [id,seenAt] of presence) if (movedAt-seenAt>=10_000) presence.delete(id);
           presence.set(actor.id,movedAt);
-          const update = applyCommand(state,actor,input,deltaSeconds,{onlinePlayerIds:[...presence.keys()]});
+          const update = applyCommand(state,actor,input,deltaSeconds,{onlinePlayerIds:[...presence.keys()],now:clock.now()});
           await save(update.state,input.type);
           state=update.state;
+          if (input?.type==='remove') clearRuleTimer(input.id);
+          else if (['use','stop_rule','update'].includes(input?.type) && state.objects.some(object=>object.id===input.id && object.type==='button')) scheduleRuleTimer(input.id);
           if(input?.type==='move')movementTimes.set(actor.id,movedAt);
           presence.set(actor.id,Date.now());
           return update.result;
@@ -247,10 +304,13 @@ export async function createWorldServer({dataPath, users, host = '127.0.0.1', po
   server.requestTimeout=10000;
   server.headersTimeout=10000;
   server.start = async () => {
+    for (const object of [...state.objects]) if (object.type==='button' && object.lastRun?.status==='running' && object.lastRun.dueAt<=clock.now()) await processScheduledRun(object.id,object.lastRun.id);
     await new Promise((resolve,reject)=>{ server.once('error',reject); server.listen(port,host,()=>{server.off('error',reject);resolve();}); });
+    syncRuleTimers();
     return server.address();
   };
   server.shutdown = async () => {
+    for (const buttonId of [...ruleTimers.keys()]) clearRuleTimer(buttonId);
     await new Promise((resolve,reject)=>server.close(error=>error?reject(error):resolve()));
     await queue;
   };
