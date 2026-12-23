@@ -412,6 +412,8 @@ test('manual project Apply reconciles a lost response on cancellation and allows
  assert.equal(values.has('tus.personal-project-apply:'+encodeURIComponent('alice')+':'+encodeURIComponent(state.worldId)),false,'the authoritative cancellation reconciles the one pending operation');
  assert.equal(h.element('personal-project-status').textContent,'cancelled');
  assert.match(h.element('personal-project-message').textContent,/previously submitted project Apply is confirmed/i);
+ h.element('build-project-criterion').value='';h.element('build-project-criterion').listeners.change();
+ assert.equal(h.element('build-apply').textContent,'Apply to world','the cancelled criterion is no longer a build target');
  assert.equal(h.element('build-apply').disabled,false,'the same local preview can proceed as an ordinary build after cancellation');
  await h.element('build-apply').listeners.click();
  assert.equal(h.context.commands.length,1,'clearing only the project pending record allows a later ordinary build');
