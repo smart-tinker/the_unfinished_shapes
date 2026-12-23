@@ -1608,12 +1608,12 @@ test('private blueprints preview locally, Cancel writes nothing, and lost Apply 
   h2.context.objectData=new Map(beforeVersionSave.objects.map(object=>[object.id,object]));h2.context.selectedIds=new Set([sourceButton.id,sourceDoor.id,sourceExtra.id]);
   h2.element('personal-blueprint-select').value=saved[0].id;await h2.element('personal-blueprint-select').listeners.change();
   assert.equal(h2.element('personal-blueprint-version-select').value,'1');
-  assert.match(h2.element('personal-blueprint-verification').textContent,/version 1: 1 server-confirmed placement/);
+  assert.match(h2.element('personal-blueprint-verification').textContent,/Version 1: 1 server-confirmed placement/);
   assert.equal(await h2.run('saveSelectedPersonalBlueprint()'),true);
   const versionsAfterSave=(await api('/blueprints/'+saved[0].id+'/versions')).value;
   assert.equal(versionsAfterSave.currentVersion,2);assert.deepEqual(versionsAfterSave.versions.map(item=>item.members.length),[2,3]);
   h2.element('personal-blueprint-version-select').value='1';await h2.element('personal-blueprint-version-select').listeners.change();
-  assert.match(h2.element('personal-blueprint-verification').textContent,/version 1: 1 server-confirmed placement/);
+  assert.match(h2.element('personal-blueprint-verification').textContent,/Version 1: 1 server-confirmed placement/);
   h2.element('personal-blueprint-version-select').value='2';await h2.element('personal-blueprint-version-select').listeners.change();
   assert.equal(h2.element('personal-blueprint-version-select').value,'2');
   assert.match(h2.element('personal-blueprint-verification').textContent,/No server-confirmed placements for version 2/);
@@ -1638,15 +1638,15 @@ test('private blueprints preview locally, Cancel writes nothing, and lost Apply 
   assert.equal(applyPosts,4,'renderer restart does not replay the unresolved v2 Apply automatically');
   h3.element('personal-blueprint-select').value=saved[0].id;await h3.element('personal-blueprint-select').listeners.change();
   assert.equal(h3.element('personal-blueprint-version-select').value,'2');
-  assert.match(h3.element('personal-blueprint-verification').textContent,/version 2: 1 server-confirmed placement/);
-  assert.doesNotMatch(h3.element('personal-blueprint-verification').textContent,/version 1/,'the selected version never displays another version’s evidence');
+  assert.match(h3.element('personal-blueprint-verification').textContent,/Version 2: 1 server-confirmed placement/);
+  assert.doesNotMatch(h3.element('personal-blueprint-verification').textContent,/Version 1/,'the selected version never displays another version’s evidence');
   await h3.element('personal-blueprint-resume').listeners.click();
   assert.equal(applyPosts,5);assert.deepEqual(applyBodies[4],version2ApplyBody,'recovery resends the exact v2 body and operation ID');
   const afterV2Resume=(await api('/state')).value;assert.equal(afterV2Resume.objects.length,afterServerRestart.objects.length,'restart replay creates no duplicate group');
   const version2Copies=version2Evidence.objectIds.map(id=>afterV2Resume.objects.find(object=>object.id===id));
   assert.equal(version2Copies.find(item=>item.type==='button').targetId,version2Copies.find(item=>item.type==='door').id,
     'the copied v2 button remains linked to the copied v2 door after server restart');
-  assert.match(h3.element('personal-blueprint-verification').textContent,/version 2: 1 server-confirmed placement/);
+  assert.match(h3.element('personal-blueprint-verification').textContent,/Version 2: 1 server-confirmed placement/);
   activeToken=bobToken;h2.context.worldConnectionGeneration++;
   const bobState=(await api('/state','GET',undefined,bobToken)).value;
   await h2.run('syncPersonalBlueprintContext('+JSON.stringify(bobState)+')');
