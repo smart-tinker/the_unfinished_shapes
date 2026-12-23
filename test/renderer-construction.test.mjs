@@ -1803,17 +1803,18 @@ test('main dispatch keeps blueprint geometry in the renderer and sends only stat
  const sent=[],responded=[],order=[];let listener;
  const bridge={on:(name,callback)=>{assert.equal(name,'event');listener=callback;},
    respond:(id,result)=>{order.push('respond');responded.push({id,result});}};
- const win={webContents:{send:(channel,event)=>{order.push('send');sent.push({channel,event});}}};
+ const win={webContents:{send:(channel,event)=>{order.push(event.type);sent.push({channel,event});}}};
  runInNewContext(main.slice(start,end),{bridge,currentBridge:bridge,session,win,toolResult});
+ const rendererResults=()=>sent.filter(item=>item.event.type==='tool-result');
  await listener({type:'tool',id:1,name:'world_blueprint',arguments:{action:'preview'},threadId:'thread-1',turnId:'turn-1'});
- assert.equal(sent[0].channel,'codex:event');
- assert.deepEqual(JSON.parse(sent[0].event.result.contentItems[0].text),JSON.parse(blueprintResult.contentItems[0].text));
+ assert.deepEqual(JSON.parse(rendererResults()[0].event.result.contentItems[0].text),JSON.parse(blueprintResult.contentItems[0].text));
  assert.deepEqual(JSON.parse(responded[0].result.contentItems[0].text),{
    action:'preview',status:'awaiting_player_review_in_personal_blueprints_panel',
  });
- assert.deepEqual(order,['send','respond']);
+ assert.deepEqual(order,['tool-start','tool-result','respond']);
  await listener({type:'tool',id:2,name:'world_preview',arguments:{objects:geometry},threadId:'thread-1',turnId:'turn-1'});
+ assert.equal(rendererResults().length,2);
  assert.deepEqual(responded[1].result,ordinaryResult,'independent ordinary construction with the same geometry keeps its existing reply');
- assert.deepEqual(sent[1].event.result,ordinaryResult);
- assert.deepEqual(order,['send','respond','send','respond']);
+ assert.deepEqual(rendererResults()[1].event.result,ordinaryResult);
+ assert.deepEqual(order,['tool-start','tool-result','respond','tool-start','tool-result','respond']);
 });
