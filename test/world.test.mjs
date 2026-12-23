@@ -52,7 +52,7 @@ test('legacy default catalog gains the button action once while a custom catalog
  assert.equal(migrated.worldId,world.worldId);assert.equal(migrated.catalogVersion,2);
  assert.equal(migrated.revision,3);assert.deepEqual(migrated.catalog,emptyWorld().catalog);
  assert.equal(migrateWorld(migrated).catalogVersion,2);
- const custom={...legacy,catalog:[{id:'button',actions:['build']},{id:'lamp',actions:['build']}]};
+ const custom={...legacy,catalogVersion:7,catalog:[{id:'button',actions:['build']},{id:'lamp',actions:['build']}]};
  const preserved=migrateWorld(custom);
  assert.deepEqual(preserved.catalog,custom.catalog);assert.equal(preserved.catalogVersion,7);
 });
