@@ -855,7 +855,7 @@ test('overdue lamp timer is saved before listening and is not applied again afte
  const configured=await f.send({type:'update',id:button.id,usePolicy:'all_players',
   rule:{lampId:lamp.id,durationSeconds:10,enabled:true},expected:{usePolicy:'owner_admin',rule:null}});
  const configuredButton=(await configured.json()).object;
- const press=await f.send({type:'use',id:button.id,expectedVersion:configuredButton.version,expectedTargetVersion:lamp.version},'test-only-bob-token');
+ const press=await f.send({type:'use',id:button.id,expectedVersion:configuredButton.version,expectedTargetVersion:lamp.version});
  assert.equal(press.status,200);
  const activeRun=(await press.json()).run;
  await f.app.shutdown();
