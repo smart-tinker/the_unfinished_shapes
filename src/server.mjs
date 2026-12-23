@@ -73,7 +73,7 @@ export async function createWorldServer({dataPath, users, host = '127.0.0.1', po
   try {
     const saved = JSON.parse(await readFile(dataPath,'utf8'));
     state = migrateWorld(saved);
-    persistStartup = saved.version !== 4;
+    persistStartup = saved.version !== 4 || state.catalogVersion !== saved.catalogVersion;
   } catch (error) { if (error.code === 'ENOENT') { state = emptyWorld(); persistStartup = true; } else throw error; }
   let queue = Promise.resolve();
   const limits = new Map();
@@ -284,8 +284,9 @@ export async function createWorldServer({dataPath, users, host = '127.0.0.1', po
         for (const [id,seenAt] of presence) if (movedAt-seenAt>=10_000) presence.delete(id);
         presence.set(actor.id,movedAt);
         const update=applyWorldAction(snapshot,actor,input,catalog);
-        await save(update.state,'build');
+        await save(update.state,input.action==='configure_lamp_rule'?'update':'build');
         state=update.state;
+        if (input.action==='configure_lamp_rule') scheduleRuleTimer(input.input.buttonId);
         presence.set(actor.id,Date.now());
         return update.result;
       });

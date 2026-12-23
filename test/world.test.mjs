@@ -45,6 +45,42 @@ test('catalog schemas and previews preserve mechanic-specific fields and do not 
  assert.throws(()=>previewWorldAction(world,builder,{...action,input:{...action.input,ownerId:'bob'}}),{code:'schema_mismatch'});
  assert.throws(()=>previewWorldAction(world,{id:'viewer',role:'viewer'},action),{code:'forbidden'});
 });
+test('legacy default catalog gains the button action once while a custom catalog is preserved',()=>{
+ const world=emptyWorld();world.catalogVersion=1;world.revision=3;
+ const legacy={...world,catalog:world.catalog.map(({id})=>({id,actions:['build']}))};
+ const migrated=migrateWorld(legacy);
+ assert.equal(migrated.worldId,world.worldId);assert.equal(migrated.catalogVersion,2);
+ assert.equal(migrated.revision,3);assert.deepEqual(migrated.catalog,emptyWorld().catalog);
+ assert.equal(migrateWorld(migrated).catalogVersion,2);
+ const custom={...legacy,catalogVersion:7,catalog:[{id:'button',actions:['build']},{id:'lamp',actions:['build']}]};
+ const preserved=migrateWorld(custom);
+ assert.deepEqual(preserved.catalog,custom.catalog);assert.equal(preserved.catalogVersion,7);
+});
+
+test('button lamp rule uses a typed catalog preview and remains outside project Apply',()=>{
+ let state=emptyWorld();
+ state=applyCommand(state,builder,{type:'build',objectType:'lamp',position:{x:1,y:0,z:0},size:{x:.5,y:.5,z:.5}}).state;
+ state=applyCommand(state,builder,{type:'build',objectType:'button',position:{x:0,y:0,z:0},size:{x:.5,y:.5,z:.25}}).state;
+ const button=state.objects.find(object=>object.type==='button'),lamp=state.objects.find(object=>object.type==='lamp');
+ const binding={worldId:state.worldId,catalogVersion:state.catalogVersion,capabilityId:'button',action:'configure_lamp_rule'};
+ const schema=worldSchema(state,binding);
+ assert.deepEqual(schema.inputSchema.required,['buttonId','rule','expectedVersion','expectedTargetVersion','expected']);
+ assert.equal(schema.inputSchema.additionalProperties,false);
+ const action={...binding,input:{buttonId:button.id,rule:{lampId:lamp.id,durationSeconds:10,enabled:true},
+  expectedVersion:button.version,expectedTargetVersion:lamp.version,expected:{rule:null}}};
+ const before=structuredClone(state),preview=previewWorldAction(state,builder,action);
+ assert.deepEqual(preview.preview,{kind:'button_lamp_rule',buttonId:button.id,rule:action.input.rule});
+ assert.deepEqual(preview.apply,action);assert.deepEqual(state,before);
+ assert.throws(()=>previewWorldAction(state,builder,{...action,worldId:'00000000-0000-4000-8000-000000000000'}),{code:'wrong_world'});
+ assert.throws(()=>previewWorldAction(state,builder,{...action,catalogVersion:state.catalogVersion+1}),{code:'stale_version'});
+ assert.throws(()=>previewWorldAction(state,{id:'bob',role:'viewer'},action),{code:'forbidden'});
+ const applied=applyWorldAction(state,builder,preview.apply);
+ assert.equal(applied.result.object.rule.lampId,lamp.id);assert.equal(applied.result.object.lastRun??null,null);
+ assert.equal(applied.state.revision,state.revision+1);assert.equal(state.objects.find(object=>object.id===button.id).rule,undefined);
+ assert.throws(()=>applyWorldActions(state,builder,{worldId:state.worldId,catalogVersion:state.catalogVersion,
+  actions:[{capabilityId:'button',action:'configure_lamp_rule',input:action.input}]}),{code:'schema_mismatch'});
+});
+
 test('project catalog actions apply a group in one revision and reject stale or unauthorized requests',()=>{
  const state=emptyWorld(),action=(capabilityId,x)=>({capabilityId,action:'build',input:{position:{x,y:0,z:0},size:{x:2,y:2,z:2},color:'#123456'}});
  const payload={worldId:state.worldId,catalogVersion:state.catalogVersion,actions:[action('block',0),action('bridge',4)]};
@@ -67,6 +103,8 @@ test('version two migration preserves its world identity and all existing shared
 test('catalog validation rejects malformed and duplicate capabilities',()=>{
  const catalog=emptyWorld().catalog;
  assert.deepEqual(validateCatalog(catalog),catalog);
+ assert.deepEqual(validateCatalog([{id:'button',actions:['build','configure_lamp_rule']}]),[{id:'button',actions:['build','configure_lamp_rule']}]);
+ assert.throws(()=>validateCatalog([{id:'lamp',actions:['configure_lamp_rule']}]),{code:'catalog_unavailable'});
  assert.throws(()=>validateCatalog([...catalog,{id:'block',actions:['build']}]),{code:'catalog_unavailable'});
  assert.throws(()=>validateCatalog([{id:'future',actions:['execute']}]),{code:'catalog_unavailable'});
  assert.throws(()=>validateCatalog([{id:'../unsafe',actions:['build']}]),{code:'catalog_unavailable'});

@@ -20,14 +20,16 @@ export class WorldError extends Error {
 }
 function fail(code, message, status) { throw new WorldError(code, message, status); }
 const worldIdPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
-function defaultCatalog() { return mechanics.map(id => ({id,actions:['build']})); }
+function defaultCatalog() { return mechanics.map(id => ({id,actions:id === 'button' ? ['build','configure_lamp_rule'] : ['build']})); }
+function legacyDefaultCatalog() { return mechanics.map(id => ({id,actions:['build']})); }
 function validCatalog(catalog) {
   if (!Array.isArray(catalog) || catalog.length > 100) return false;
   const ids = new Set();
   return catalog.every(entry => {
     if (!entry || typeof entry !== 'object' || Array.isArray(entry) || Object.keys(entry).some(key => !['id','actions'].includes(key)) ||
-        typeof entry.id !== 'string' || !/^[a-z][a-z0-9_-]{0,63}$/.test(entry.id) || ids.has(entry.id) ||
-        !Array.isArray(entry.actions) || entry.actions.some(action => action !== 'build') || new Set(entry.actions).size !== entry.actions.length) return false;
+        typeof entry.id !== 'string' || !/^[a-z][a-z0-9_-]{0,63}$/.test(entry.id) || ids.has(entry.id) || !Array.isArray(entry.actions)) return false;
+    const allowedActions = entry.id === 'button' ? ['build','configure_lamp_rule'] : ['build'];
+    if (entry.actions.some(action => !allowedActions.includes(action)) || new Set(entry.actions).size !== entry.actions.length) return false;
     ids.add(entry.id);
     return true;
   });
@@ -72,7 +74,15 @@ export function emptyWorld() { return { version: 4, worldId: randomUUID(), catal
 export function migrateWorld(state) {
   if (state?.version === 1) return migrateWorld(validateWorld({...state,version:2,worldId:randomUUID(),catalogVersion:1,catalog:defaultCatalog()}));
   if (state?.version === 2) return migrateWorld({...validateWorld(state),version:3,projects:[]});
-  if (state?.version === 3) return validateWorld({...validateWorld(state),version:4});
+  if (state?.version === 3) return migrateWorld({...validateWorld(state),version:4});
+  if (state?.version === 4) {
+    const migrated=validateWorld(state);
+    if (migrated.catalogVersion === 1 && JSON.stringify(migrated.catalog) === JSON.stringify(legacyDefaultCatalog())) {
+      migrated.catalog=defaultCatalog();
+      migrated.catalogVersion++;
+    }
+    return validateWorld(migrated);
+  }
   return validateWorld(state);
 }
 function validLandmarkLabel(value, max, multiline = false) {
@@ -179,7 +189,7 @@ function requireWorldBinding(state, request, keys) {
   if (request.worldId !== state.worldId) fail('wrong_world','Request targets a different world.',409);
   if (!Number.isSafeInteger(request.catalogVersion) || request.catalogVersion < 1) actionError('catalogVersion must be a positive integer.');
   if (request.catalogVersion !== state.catalogVersion) fail('stale_version','The world catalog changed. Read it again before applying.',409);
-  if (typeof request.capabilityId !== 'string' || request.action !== 'build') actionError('Capability and build action are required.');
+  if (typeof request.capabilityId !== 'string' || typeof request.action !== 'string') actionError('Capability and action are required.');
 }
 function vectorSchema(size = false) {
   const value = {type:'number'};
@@ -199,6 +209,22 @@ function buildInputSchema(capabilityId) {
   if (capabilityId === 'beacon') { properties.name={type:'string',minLength:1,maxLength:48}; required.push('name'); }
   return {type:'object',properties,required,additionalProperties:false};
 }
+function buttonLampRuleSchema() {
+  return {type:'object',properties:{
+    lampId:{type:'string',pattern:'^[a-zA-Z0-9_-]{1,128}$'},
+    durationSeconds:{type:'integer',minimum:1,maximum:86_400},
+    enabled:{type:'boolean'},
+  },required:['lampId','durationSeconds','enabled'],additionalProperties:false};
+}
+function configureLampRuleInputSchema() {
+  return {type:'object',properties:{
+    buttonId:{type:'string',pattern:'^[a-zA-Z0-9_-]{1,128}$'},
+    rule:buttonLampRuleSchema(),
+    expectedVersion:{type:'integer',minimum:0,description:'Current button version from world_state.'},
+    expectedTargetVersion:{type:'integer',minimum:0,description:'Current lamp version from world_state.'},
+    expected:{type:'object',properties:{rule:{oneOf:[{type:'null'},buttonLampRuleSchema()]}},required:['rule'],additionalProperties:false},
+  },required:['buttonId','rule','expectedVersion','expectedTargetVersion','expected'],additionalProperties:false};
+}
 export function worldCatalog(state, catalog = state.catalog) {
   return {worldId:state.worldId,catalogVersion:state.catalogVersion,capabilities:structuredClone(catalog)};
 }
@@ -206,12 +232,24 @@ export function worldSchema(state, request, catalog = state.catalog) {
   requireWorldBinding(state,request,['worldId','catalogVersion','capabilityId','action']);
   const capability = catalog.find(entry => entry.id === request.capabilityId);
   if (!capability || !capability.actions.includes(request.action)) fail('unsupported_capability','This world action is not available.',409);
-  return {worldId:state.worldId,catalogVersion:state.catalogVersion,capabilityId:request.capabilityId,action:request.action,inputSchema:buildInputSchema(request.capabilityId)};
+  const inputSchema=request.action==='build'?buildInputSchema(request.capabilityId):configureLampRuleInputSchema();
+  return {worldId:state.worldId,catalogVersion:state.catalogVersion,capabilityId:request.capabilityId,action:request.action,inputSchema};
 }
 function boundAction(state, payload, catalog) {
   requireWorldBinding(state,payload,['worldId','catalogVersion','capabilityId','action','input']);
   const capability = catalog.find(entry => entry.id === payload.capabilityId);
   if (!capability || !capability.actions.includes(payload.action) || !mechanics.includes(payload.capabilityId)) fail('unsupported_capability','This world action is not implemented.',409);
+  if (payload.action === 'configure_lamp_rule') {
+    const input=payload.input;
+    if (payload.capabilityId !== 'button' || !exactKeys(input,['buttonId','rule','expectedVersion','expectedTargetVersion','expected']) ||
+        typeof input.buttonId !== 'string' || !/^[a-zA-Z0-9_-]{1,128}$/.test(input.buttonId) ||
+        !exactKeys(input.rule,['lampId','durationSeconds','enabled']) || !exactKeys(input.expected,['rule']) ||
+        (input.expected.rule !== null && !exactKeys(input.expected.rule,['lampId','durationSeconds','enabled'])))
+      actionError('Button lamp rule input does not match its schema.');
+    return {type:'update',id:input.buttonId,rule:structuredClone(input.rule),expectedVersion:input.expectedVersion,
+      expectedTargetVersion:input.expectedTargetVersion,expected:{rule:structuredClone(input.expected.rule)}};
+  }
+  if (payload.action !== 'build') fail('unsupported_capability','This world action is not implemented.',409);
   const input = payload.input;
   const keys = ['position','size','color'];
   if (SHAPE_TYPES.includes(payload.capabilityId)) keys.push('direction');
@@ -229,10 +267,12 @@ function boundAction(state, payload, catalog) {
 export function previewWorldAction(state, actor, payload, catalog = state.catalog) {
   const command = boundAction(state,payload,catalog);
   const {result} = applyCommand(state,actor,command);
-  const preview = {objectType:command.objectType,position:result.object.position,size:result.object.size,color:result.object.color,
-    ...(Object.hasOwn(command,'direction')?{direction:command.direction}:{}),
-    ...(Object.hasOwn(command,'text')?{text:command.text}:{}),
-    ...(Object.hasOwn(command,'name')?{name:command.name}:{})};
+  const preview = command.type === 'update'
+    ? {kind:'button_lamp_rule',buttonId:command.id,rule:structuredClone(command.rule)}
+    : {objectType:command.objectType,position:result.object.position,size:result.object.size,color:result.object.color,
+      ...(Object.hasOwn(command,'direction')?{direction:command.direction}:{}),
+      ...(Object.hasOwn(command,'text')?{text:command.text}:{}),
+      ...(Object.hasOwn(command,'name')?{name:command.name}:{})};
   return {preview,apply:{worldId:state.worldId,catalogVersion:state.catalogVersion,capabilityId:payload.capabilityId,action:payload.action,input:structuredClone(payload.input)}};
 }
 export function applyWorldAction(state, actor, payload, catalog = state.catalog) {
@@ -245,7 +285,7 @@ export function applyWorldActions(state, actor, payload, catalog = state.catalog
   if (payload.worldId !== state.worldId) fail('wrong_world','Request targets a different world.',409);
   if (payload.catalogVersion !== state.catalogVersion) fail('stale_version','The world catalog changed. Read it again before applying.',409);
   const commands = payload.actions.map(action => {
-    if (!exactKeys(action,['capabilityId','action','input'])) actionError('Project Apply action does not match its schema.');
+    if (!exactKeys(action,['capabilityId','action','input']) || action.action !== 'build') actionError('Project Apply supports build actions only.');
     return boundAction(state,{worldId:payload.worldId,catalogVersion:payload.catalogVersion,...action},catalog);
   });
   if (commands.length === 1) return applyCommand(state,actor,commands[0]);
