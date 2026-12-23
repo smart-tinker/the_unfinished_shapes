@@ -1807,16 +1807,17 @@ async function refreshPersonalBlueprintVersions(blueprintId=selectedPersonalBlue
   if(!ownerId||!worldId||!personalBlueprints.some(item=>item.id===blueprintId))return false;
   const sequence=++personalBlueprintVersionReadSequence;personalBlueprintVersionLoading=true;personalBlueprintVersions=[];
   personalBlueprintVersionsBlueprintId=null;personalBlueprintVersionsCurrent=0;personalBlueprintMessage='Loading blueprint versions…';renderPersonalBlueprints();
-  const current=()=>sequence===personalBlueprintVersionReadSequence&&personalBlueprintContextIsCurrent(ownerId,worldId,generation)&&personalBlueprints.some(item=>item.id===blueprintId);
+  const current=()=>sequence===personalBlueprintVersionReadSequence&&selectedPersonalBlueprintId===blueprintId&&personalBlueprintContextIsCurrent(ownerId,worldId,generation)&&personalBlueprints.some(item=>item.id===blueprintId);
   try{
     const result=await request('/blueprints/'+blueprintId+'/versions');
     if(!current())return false;
     if(!validPersonalBlueprintVersions(result,blueprintId))throw new Error('invalid blueprint versions response');
     personalBlueprintVersions=result.versions;personalBlueprintVersionsBlueprintId=blueprintId;personalBlueprintVersionsCurrent=result.currentVersion;
     selectedPersonalBlueprintVersion=Number.isSafeInteger(preferredVersion)&&result.versions.some(item=>item.version===preferredVersion)?preferredVersion:result.currentVersion;
+    if(personalBlueprintMessage==='Loading blueprint versions…')personalBlueprintMessage='Blueprint versions loaded.';
     return true;
   }catch{
-    if(current())personalBlueprintMessage='Blueprint versions could not be loaded. Refresh to try again.';
+    if(current()&&personalBlueprintMessage==='Loading blueprint versions…')personalBlueprintMessage='Blueprint versions could not be loaded. Refresh to try again.';
     return false;
   }finally{
     if(current()){personalBlueprintVersionLoading=false;renderPersonalBlueprints();}
@@ -1834,9 +1835,10 @@ async function refreshPersonalBlueprints(){
     const preferredVersion=selectedPersonalBlueprintVersion;
     personalBlueprints=result.blueprints;
     if(!personalBlueprints.some(item=>item.id===selectedPersonalBlueprintId)){
-      selectedPersonalBlueprintId=null;personalBlueprintVersions=[];personalBlueprintVersionsBlueprintId=null;personalBlueprintVersionsCurrent=0;selectedPersonalBlueprintVersion=1;
+      selectedPersonalBlueprintId=null;personalBlueprintVersionReadSequence++;personalBlueprintVersionLoading=false;personalBlueprintVersions=[];personalBlueprintVersionsBlueprintId=null;personalBlueprintVersionsCurrent=0;selectedPersonalBlueprintVersion=1;
     }else await refreshPersonalBlueprintVersions(selectedPersonalBlueprintId,preferredVersion);
-    personalBlueprintLoadAttempted=true;personalBlueprintMessage=personalBlueprints.length?'Saved blueprints loaded from this world.':'No saved blueprints yet.';
+    personalBlueprintLoadAttempted=true;
+    if(personalBlueprintMessage==='Loading saved blueprints…')personalBlueprintMessage=personalBlueprints.length?'Saved blueprints loaded from this world.':'No saved blueprints yet.';
     return true;
   }catch{
     if(current()){personalBlueprintLoadAttempted=true;personalBlueprintMessage='Saved blueprints could not be loaded. Refresh to try again.';}
@@ -2033,6 +2035,7 @@ function cancelPersonalBlueprintPlacement(){
 $('personal-blueprint-save').addEventListener('click',saveSelectedPersonalBlueprint);
 $('personal-blueprint-select').addEventListener('change',async()=>{
   selectedPersonalBlueprintId=personalBlueprints.some(item=>item.id===$('personal-blueprint-select').value)?$('personal-blueprint-select').value:null;
+  personalBlueprintVersionReadSequence++;personalBlueprintVersionLoading=false;
   selectedPersonalBlueprintVersion=1;personalBlueprintVersions=[];personalBlueprintVersionsBlueprintId=null;personalBlueprintVersionsCurrent=0;
   clearPersonalBlueprintPreview('Preview cleared because the selected blueprint changed.');renderPersonalBlueprints();
   if(selectedPersonalBlueprintId)await refreshPersonalBlueprintVersions(selectedPersonalBlueprintId);
