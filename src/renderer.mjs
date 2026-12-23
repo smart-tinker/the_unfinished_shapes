@@ -40,7 +40,7 @@ let dragCandidate = null, movePreview = null, boxCandidate = null, boxSelectMode
 const selectedIds = new Set(), selectionBoxes = new Map(), beaconLabels = new Map(), MAX_GROUP_SELECTION = 32;
 const BEACON_LABEL_RANGE = 40, MAX_VISIBLE_BEACON_LABELS = 8;
 let objectSnapshot = '';
-let inspectorBase = null, inspectorDirty = false, editing = false, role = 'viewer';
+let inspectorBase = null, inspectorDirty = false, editing = false, role = 'viewer', buttonRulePreview = null;
 const objectData = new Map();
 const meshes = new Map(), otherPlayers = new Map(), keys = new Set();
 const sceneRoot = new THREE.Group();
@@ -907,6 +907,33 @@ function finishObjectDrag(event) {
   else selectObject(id);
 }
 function disposeGroup(group) { group.traverse(child => { child.geometry?.dispose(); if (child.material?.map) child.material.map.dispose(); if (child.material) child.material.dispose(); }); }
+function clearButtonLampRulePreview(message='') {
+  buttonRulePreview=null;
+  $('edit-button-rule-preview').hidden=false;
+  $('edit-button-rule-apply').hidden=true;
+  $('edit-button-rule-cancel').hidden=true;
+  $('edit-button-rule-preview-status').textContent=message;
+}
+function sameButtonLampRule(left,right) {
+  if (!left || !right) return !left&&!right;
+  return left.lampId===right.lampId&&left.durationSeconds===right.durationSeconds&&left.enabled===right.enabled;
+}
+function buttonLampRulePreviewCurrent(state,preview=buttonRulePreview) {
+  if (!preview||preview.settingsGeneration!==settingsGeneration||preview.worldConnectionGeneration!==worldConnectionGeneration||
+      preview.worldId!==state?.worldId||preview.actorId!==meId||preview.role!==role||selectedId!==preview.buttonId||selectedIds.size!==1) return false;
+  const button=objectData.get(preview.buttonId),lamp=objectData.get(preview.lampId);
+  return Boolean(button&&button.type==='button'&&button.targetId==null&&button.version===preview.buttonVersion&&
+    sameButtonLampRule(button.rule??null,preview.expectedRule)&&lamp&&lamp.type==='lamp'&&lamp.version===preview.lampVersion);
+}
+function buttonLampRuleStatus(button) {
+  if (!button.rule) return 'No lamp timer configured.';
+  if (!button.rule.enabled) return 'Lamp timer stopped.';
+  if (button.lastRun?.status==='running') return 'Lamp timer running.';
+  if (button.lastRun?.status==='completed') return 'Last lamp timer completed.';
+  if (button.lastRun?.status==='stale') return 'Last run ended because the lamp changed or is unavailable.';
+  if (button.lastRun?.status==='stopped') return 'Last lamp timer stopped; the rule is ready.';
+  return 'Lamp timer ready.';
+}
 function fillInspector(object) {
   inspectorBase = object ? structuredClone(object) : null; inspectorDirty = false;
   $('edit-form').hidden = !object;
@@ -921,6 +948,7 @@ function fillInspector(object) {
   const canEdit=role==='admin'||(role==='builder'&&object.ownerId===meId),canManageInteraction=interactive&&(role==='admin'||object.ownerId===meId),canUse=item=>role==='admin'||item.ownerId===meId||item.usePolicy==='all_players';
   $('edit-use-policy').value=interactive?object.usePolicy:'owner_admin';
   $('edit-interaction-row').hidden=!interactive;$('edit-button-row').hidden=!button;$('edit-target-state-row').hidden=!button;
+  const ruleRow=button&&(object.targetId==null||object.rule);$('edit-button-legacy-row').hidden=!button||Boolean(object.rule);$('edit-button-rule-row').hidden=!ruleRow;
   $('edit-physics-options').hidden=interactive;
   $('edit-interaction-fields').hidden=!interactive;$('edit-interaction-fields').disabled=editing||!canManageInteraction;
   $('edit-interaction-apply').hidden=!interactive;$('edit-apply').hidden=interactive;
@@ -932,14 +960,30 @@ function fillInspector(object) {
   if(button&&object.targetId&&!targets.some(target=>target.id===object.targetId)){const option=document.createElement('option');option.value=object.targetId;option.textContent='Missing target · '+object.targetId;targetSelect.append(option);}
   targetSelect.value=button?(object.targetId??''):'';
   $('edit-target-state').value=button?object.targetState:'open';
+  const lamps=(typeof worldState==='undefined'?[]:worldState.objects||[]).filter(item=>item.type==='lamp'),lampSelect=$('edit-button-rule-lamp');
+  lampSelect.replaceChildren();const noLamp=document.createElement('option');noLamp.value='';noLamp.textContent='Choose a lamp';lampSelect.append(noLamp);
+  for(const lamp of lamps){const option=document.createElement('option');option.value=lamp.id;option.textContent='Lamp '+lamp.id;lampSelect.append(option);}
+  const rule=button?object.rule??null:null,ruleLamp=rule&&lamps.find(item=>item.id===rule.lampId);
+  if(rule&&!ruleLamp){const option=document.createElement('option');option.value=rule.lampId;option.textContent='Unavailable lamp';lampSelect.append(option);}
+  const previewForObject=buttonRulePreview?.buttonId===object.id;
+  if(!previewForObject){lampSelect.value=rule&&ruleLamp?rule.lampId:'';$('edit-button-rule-duration').value=rule?rule.durationSeconds:'';}
+  $('edit-button-rule-status').textContent=button?buttonLampRuleStatus(object):'';
+  $('edit-button-rule-preview').hidden=!ruleRow||previewForObject;
+  $('edit-button-rule-apply').hidden=!ruleRow||!previewForObject;
+  $('edit-button-rule-cancel').hidden=!ruleRow||!previewForObject;
+  $('edit-stop-button-rule').hidden=!button||!rule;
+  $('edit-button-rule-preview').disabled=editing||!canManageInteraction;
+  $('edit-button-rule-apply').disabled=editing||!canManageInteraction;
+  $('edit-button-rule-cancel').disabled=editing||!canManageInteraction;
   $('edit-blocks-movement').checked = object.blocksMovement;
   $('edit-supports-player').checked = object.supportsPlayer;
   $('edit-fields').disabled = editing || !canEdit;
   $('interactive-actions').hidden=!interactive;
   $('edit-open').hidden=!doorway;$('edit-close').hidden=!doorway;$('edit-use-button').hidden=!button;$('edit-lamp-on').hidden=!lamp;$('edit-lamp-off').hidden=!lamp;
   $('edit-open').disabled=editing||!canUse(object);$('edit-close').disabled=editing||!canUse(object);$('edit-lamp-on').disabled=editing||!canUse(object)||object.on;$('edit-lamp-off').disabled=editing||!canUse(object)||!object.on;
-  const target=button?targets.find(item=>item.id===object.targetId):null;
-  $('edit-use-button').disabled=editing||!canUse(object)||!target||!canUse(target);
+  const target=button?(object.rule?lamps.find(item=>item.id===object.rule.lampId):targets.find(item=>item.id===object.targetId)):null;
+  $('edit-use-button').disabled=editing||!canUse(object)||!target||!canUse(target)||(Boolean(object.rule)&&!object.rule.enabled);
+  $('edit-stop-button-rule').disabled=editing||!canManageInteraction||!rule?.enabled;
   $('edit-message').textContent = !canEdit ? (canManageInteraction ? 'Geometry is read-only; you can manage interaction access.' : 'Read-only: you do not have permission to edit this object.') : 'Changes are checked by the world server.';
 }
 function updateMovePreviewFromInspector() {
@@ -1028,6 +1072,7 @@ function applySelection(ids, primary = null, fromPoll = false) {
   selectedIds.clear(); for (const id of next) selectedIds.add(id);
   const previousPrimary = selectedId;
   selectedId = next.has(primary) ? primary : next.has(previousPrimary) ? previousPrimary : [...next].at(-1) ?? null;
+  if (buttonRulePreview && (next.size!==1||selectedId!==buttonRulePreview.buttonId)) clearButtonLampRulePreview('Local timer preview discarded because the selection changed.');
   refreshSelectionVisuals();
   const selected = [...selectedIds].map(id => objectData.get(id)), readOnly = selected.filter(object => !canEditObject(object)).length;
   $('selection-label').textContent = selected.length === 0 ? 'No shape selected'
@@ -1068,6 +1113,7 @@ function renderWorld(state, movementVersion = localMovementVersion) {
     for (const object of state.objects) { objectData.set(object.id, object); const mesh = objectMesh(object); meshes.set(object.id, mesh); sceneRoot.add(mesh);if(mesh.userData.beaconLabel)beaconLabels.set(object.id,{mesh,label:mesh.userData.beaconLabel});if(mesh.userData.lampLight)lampLights.set(object.id,{object,light:mesh.userData.lampLight,emitter:mesh.userData.lampEmitter}); }
     objectSnapshot = nextSnapshot; selectObject(null,true);
   } else if (accessChanged) selectObject(null,true);
+  if(buttonRulePreview&&!buttonLampRulePreviewCurrent(state))clearButtonLampRulePreview('Local timer preview discarded because the button, lamp, permissions, or world changed.');
   if(accessChanged&&role!=='admin'&&worldLightingPreview){worldLightingPreview=null;$('world-light-message').textContent='Lighting preview discarded because admin access changed.';}
   updateWorldLighting(state);updateLightingControls(accessChanged);
   const online = Array.isArray(state.onlinePlayerIds) ? new Set(state.onlinePlayerIds) : null;
@@ -1709,16 +1755,18 @@ async function command(body) { const result = await request('/command', 'POST', 
 async function applyInteractiveAction(object, body) {
   if (editing) return;
   editing = true;
-  for (const id of ['edit-open','edit-close','edit-use-button','edit-lamp-on','edit-lamp-off']) $(id).disabled = true;
+  for (const id of ['edit-open','edit-close','edit-use-button','edit-lamp-on','edit-lamp-off','edit-button-rule-preview','edit-button-rule-apply','edit-button-rule-cancel','edit-stop-button-rule']) $(id).disabled = true;
   const generation = settingsGeneration;
   try {
     const result = await command(body);
-    if (generation !== settingsGeneration) return;
+    if (generation !== settingsGeneration) return false;
     if (result.object) objectData.set(result.object.id, result.object);
     if (result.button) objectData.set(result.button.id, result.button);
     feedback('Interactive action applied.');
+    return true;
   } catch (error) {
     if (generation === settingsGeneration) feedback(error.message + ' Refresh world state before retrying.', true);
+    return false;
   } finally {
     editing = false;
     if (inspectorBase?.id === object.id && generation === settingsGeneration) fillInspector(objectData.get(object.id) ?? object);
@@ -1735,10 +1783,58 @@ $('edit-close').addEventListener('click', () => {
 $('edit-use-button').addEventListener('click', () => {
   const button=inspectorBase&&(objectData.get(inspectorBase.id)??inspectorBase);
   if(!button||button.type!=='button')return;
-  const target=(worldState.objects||[]).find(item=>item.id===button.targetId&&['door','gate'].includes(item.type));
+  if(button.rule&&!button.rule.enabled){feedback('This lamp timer is stopped. Preview and apply it before using the button.',true);return;}
+  const target=(worldState.objects||[]).find(item=>item.id===(button.rule?.lampId??button.targetId)&&(button.rule?item.type==='lamp':['door','gate'].includes(item.type)));
   if(!target){feedback('The button target is missing. Refresh the world before retrying.',true);return;}
   return applyInteractiveAction(button,{type:'use',id:button.id,expectedVersion:button.version,expectedTargetVersion:target.version});
 });
+function previewButtonLampRule() {
+  const button=selectedId&&(objectData.get(selectedId)??inspectorBase),lampId=$('edit-button-rule-lamp').value;
+  const lamp=(worldState.objects||[]).find(item=>item.id===lampId&&item.type==='lamp'),durationSeconds=Number($('edit-button-rule-duration').value);
+  const canUse=item=>role==='admin'||item.ownerId===meId||item.usePolicy==='all_players';
+  const status=$('edit-button-rule-preview-status');
+  if(!button||button.type!=='button'||selectedIds.size!==1){status.textContent='Select one button before previewing a lamp timer.';return;}
+  if(role!=='admin'&&button.ownerId!==meId){status.textContent='Only the button owner or an admin can configure its lamp timer.';return;}
+  const baseline=inspectorBase?.id===button.id?inspectorBase:button;
+  if($('edit-color').value!==baseline.color||$('edit-use-policy').value!==baseline.usePolicy||$('edit-target-state').value!==baseline.targetState||
+      ['position','size'].some(field=>['x','y','z'].some(axis=>Number($('edit-'+field+'-'+axis).value)!==baseline[field][axis]))){
+    status.textContent='Apply or reset the other button edits before previewing its lamp timer.';return;
+  }
+  if(button.targetId!=null||$('edit-target-id').value){status.textContent='A lamp timer can only be previewed for a button without a door or gate target.';return;}
+  if(!lamp){status.textContent='Choose an existing lamp.';return;}
+  if(!canUse(lamp)){status.textContent='You do not have permission to configure this lamp.';return;}
+  if(!Number.isSafeInteger(durationSeconds)||durationSeconds<1||durationSeconds>86400){status.textContent='Enter a whole number of seconds from 1 to 86400.';return;}
+  buttonRulePreview={buttonId:button.id,lampId,durationSeconds,buttonVersion:button.version,lampVersion:lamp.version,
+    expectedRule:structuredClone(button.rule??null),worldId:worldState.worldId,actorId:meId,role,settingsGeneration,worldConnectionGeneration};
+  $('edit-button-rule-preview').hidden=true;$('edit-button-rule-apply').hidden=false;$('edit-button-rule-cancel').hidden=false;
+  status.textContent='Local preview only: the button will turn the selected lamp on for '+durationSeconds+' seconds. Apply uses button version '+button.version+' and lamp version '+lamp.version; the shared world is unchanged.';
+}
+async function applyButtonLampRulePreview() {
+  const preview=buttonRulePreview;
+  if(!preview||editing)return;
+  const button=objectData.get(preview.buttonId),lamp=objectData.get(preview.lampId),durationSeconds=Number($('edit-button-rule-duration').value);
+  if(!buttonLampRulePreviewCurrent(worldState,preview)||$('edit-button-rule-lamp').value!==preview.lampId||durationSeconds!==preview.durationSeconds||
+      (role!=='admin'&&button?.ownerId!==meId)||(role!=='admin'&&lamp?.ownerId!==meId&&lamp?.usePolicy!=='all_players')){
+    clearButtonLampRulePreview('The button, lamp, permissions, or world changed. Preview again before applying.');
+    return;
+  }
+  const generation=settingsGeneration,connectionGeneration=worldConnectionGeneration;
+  const body={type:'update',id:button.id,rule:{lampId:lamp.id,durationSeconds:preview.durationSeconds,enabled:true},
+    expectedVersion:preview.buttonVersion,expectedTargetVersion:preview.lampVersion,expected:{rule:structuredClone(preview.expectedRule)}};
+  buttonRulePreview=null;$('edit-button-rule-preview').hidden=false;$('edit-button-rule-apply').hidden=true;$('edit-button-rule-cancel').hidden=true;
+  $('edit-button-rule-preview-status').textContent='Applying the versioned rule once…';
+  const applied=await applyInteractiveAction(button,body);
+  if(generation!==settingsGeneration||connectionGeneration!==worldConnectionGeneration)return;
+  $('edit-button-rule-preview-status').textContent=applied?'Lamp timer rule saved.':'Apply response was not confirmed. The rule may have been saved; refresh world state before retrying.';
+}
+$('edit-button-rule-preview').addEventListener('click',previewButtonLampRule);
+$('edit-button-rule-apply').addEventListener('click',applyButtonLampRulePreview);
+$('edit-button-rule-cancel').addEventListener('click',()=>clearButtonLampRulePreview('Local preview cancelled; the shared world was not changed.'));
+$('edit-stop-button-rule').addEventListener('click',()=>{
+  const button=inspectorBase&&(objectData.get(inspectorBase.id)??inspectorBase);
+  if(button?.type==='button'&&button.rule)return applyInteractiveAction(button,{type:'stop_rule',id:button.id,expectedVersion:button.version});
+});
+
 $('edit-lamp-on').addEventListener('click',()=>{const lamp=inspectorBase&&(objectData.get(inspectorBase.id)??inspectorBase);if(lamp?.type==='lamp')return applyInteractiveAction(lamp,{type:'set_state',id:lamp.id,state:'on',expectedVersion:lamp.version});});
 $('edit-lamp-off').addEventListener('click',()=>{const lamp=inspectorBase&&(objectData.get(inspectorBase.id)??inspectorBase);if(lamp?.type==='lamp')return applyInteractiveAction(lamp,{type:'set_state',id:lamp.id,state:'off',expectedVersion:lamp.version});});
 
@@ -1841,8 +1937,9 @@ async function applyGroupMove() {
 $('group-move-apply').addEventListener('click', applyGroupMove);
 $('edit-form').addEventListener('input', event => {
   const id = event?.target?.id;
-  if (!id?.startsWith('edit-position-') && !id?.startsWith('edit-size-') && !['edit-color', 'edit-blocks-movement', 'edit-supports-player','edit-sign-text','edit-beacon-name','edit-use-policy','edit-target-id','edit-target-state','edit-lamp-intensity','edit-lamp-range'].includes(id)) return;
+  if (!id?.startsWith('edit-position-') && !id?.startsWith('edit-size-') && !['edit-color', 'edit-blocks-movement', 'edit-supports-player','edit-sign-text','edit-beacon-name','edit-use-policy','edit-target-id','edit-target-state','edit-lamp-intensity','edit-lamp-range','edit-button-rule-lamp','edit-button-rule-duration'].includes(id)) return;
   inspectorDirty = true;
+  if(['edit-target-id','edit-button-rule-lamp','edit-button-rule-duration'].includes(id))clearButtonLampRulePreview('Local timer preview discarded because its settings changed.');
   if (id.startsWith('edit-position-')) updateMovePreviewFromInspector();
 });
 $('edit-reset').addEventListener('click', () => { if (movePreview || dragCandidate) cancelMovePreview(); else fillInspector(objectData.get(selectedId)); });
@@ -2016,7 +2113,7 @@ async function saveSettings({ reconnecting = false } = {}) {
     await bridge.disconnectCodex(); connected = false; busy = false; updateChatControls();
     setAgentStatus('Settings changed · reconnect Codex');
   }
-  settings = next; settingsGeneration++;if(worldConnectionChanged){worldConnectionGeneration++;pendingRemovals.clear();clearPersonalProjectState();}$('lighting-quality').value=settings.lightingQuality||'full';updateWorldLighting(worldState);
+  settings = next; settingsGeneration++;clearButtonLampRulePreview('Local timer preview discarded because settings changed.');if(worldConnectionChanged){worldConnectionGeneration++;pendingRemovals.clear();clearPersonalProjectState();}$('lighting-quality').value=settings.lightingQuality||'full';updateWorldLighting(worldState);
   const { token, ...persisted } = settings; await bridge.saveSettings(persisted);
   worldRevision = -1; objectSnapshot = ''; worldState = { lighting:{version:0,ambientIntensity:2.6,sunIntensity:3.1}, objects: [] };worldLightingPreview=null;lightingInputVersion=-1;lampLights.clear(); meId = null; playerPosition = { x: 0, y: 0, z: 0 }; playerVelocityY = 0; jumpRequested = false; lastPosition = ''; latestStateRevision = -1; localMovementVersion++; moveStarts.clear();
   if (scene) { selectObject(null); objectData.clear(); for (const mesh of meshes.values()) { sceneRoot.remove(mesh); disposeGroup(mesh); } meshes.clear(); beaconLabels.clear();lampLights.clear(); for (const mesh of otherPlayers.values()) { scene.remove(mesh); disposeGroup(mesh); } otherPlayers.clear(); }
