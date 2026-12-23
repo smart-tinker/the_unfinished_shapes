@@ -134,7 +134,7 @@ test('version two migration preserves its world identity and all existing shared
  v2.revision=4;v2.objects=[{id:'legacy',type:'port',position:{x:1,y:0,z:2},size:{x:12,y:1,z:8},color:'#abcdef',ownerId:'alice',blocksMovement:true,supportsPlayer:true}];
  const migrated=migrateWorld(v2);
  assert.equal(migrated.version,7);assert.equal(migrated.worldId,v2.worldId);assert.equal(migrated.catalogVersion,v2.catalogVersion);
- assert.equal(migrated.revision,4);assert.deepEqual(migrated.objects,v2.objects);assert.deepEqual(migrated.projects,[]);assert.deepEqual(migrated.blueprints,[]);assert.deepEqual(migrated.activations,[]);
+ assert.equal(migrated.revision,4);assert.deepEqual(migrated.objects,v2.objects);assert.deepEqual(migrated.projects,[]);assert.deepEqual(migrated.blueprints,[]);assert.equal(migrated.activations.length,1);assert.equal(migrated.activations[0].catalogVersion,v2.catalogVersion);assert.equal(migrated.activations[0].revision,v2.revision);assert.equal(worldCatalog(migrated).capabilities.find(item=>item.id==='lamp').actions.includes('build'),true);
 });
 test('catalog validation rejects malformed and duplicate capabilities',()=>{
  const catalog=emptyWorld().catalog;
@@ -812,5 +812,5 @@ test('version-four migration preserves projects and world data while adding an e
  const migrated=migrateWorld(legacy);
  assert.equal(migrated.version,7);assert.equal(migrated.worldId,legacy.worldId);assert.equal(migrated.revision,legacy.revision);
  assert.deepEqual(migrated.objects,legacy.objects);assert.deepEqual(migrated.players,legacy.players);
- assert.deepEqual(migrated.projects,legacy.projects);assert.deepEqual(migrated.blueprints,[]);assert.deepEqual(migrated.activations,[]);
+ assert.deepEqual(migrated.projects,legacy.projects);assert.deepEqual(migrated.blueprints,[]);assert.equal(migrated.activations.length,1);assert.equal(migrated.activations[0].catalogVersion,migrated.catalogVersion);assert.equal(migrated.activations[0].revision,migrated.revision);
 });
