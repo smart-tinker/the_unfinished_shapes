@@ -145,7 +145,7 @@ test('world_action displays a server preview without claiming it was applied',()
     apply:{worldId:'00000000-0000-4000-8000-000000000001',catalogVersion:1,capabilityId:'block',action:'build',
       input:{position:{x:3,y:1,z:4},size:{x:2,y:2,z:2},color:'#3366cc'}}};
   h.tool({type:'tool-start',name:'world_action',arguments:{}});
-  assert.equal(h.element('agent-intent').textContent,'Preview single build action requested.');
+  assert.equal(h.element('agent-intent').textContent,'Preview single action requested.');
   h.tool({type:'tool-result',name:'world_action',result:{success:true,contentItems:[{type:'inputText',text:JSON.stringify(response)}]}});
   assert.deepEqual(JSON.parse(JSON.stringify(h.context.previews)),[{value:{previewId:'catalog-action',objects:[response.preview],applyPayload:response.apply},threadId:'thread-1'}]);
   assert.equal(h.element('agent-actions').children[0].textContent,'Single action previewed locally · waiting for your decision');

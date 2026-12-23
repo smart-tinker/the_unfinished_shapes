@@ -53,6 +53,7 @@ test('connect initializes, starts workspace without invoking a model, and whitel
   assert.equal(params.sandbox,'workspace-write'); assert.equal(params.approvalPolicy,'on-request');
   assert.match(params.developerInstructions,/call world_state before acting/);
   assert.match(params.developerInstructions,/world_catalog.*world_schema.*world_action/);
+  assert.match(params.developerInstructions,/button lamp timer.*configure_lamp_rule/);
   assert.match(params.developerInstructions,/atomic set of 1–32 objects.*world_preview/);
   f.bridge.stop(); assert.equal(f.child.killed,true);
 });
@@ -388,10 +389,13 @@ test('single action tools expose only catalog-bound schema and preview inputs',(
   const schema=WORLD_TOOLS.find(tool=>tool.name==='world_schema').inputSchema;
   assert.deepEqual(schema.required,['worldId','catalogVersion','capabilityId','action']);
   assert.equal(schema.additionalProperties,false);
+  assert.deepEqual(schema.properties.action.enum,['build','configure_lamp_rule']);
   const actionTool=WORLD_TOOLS.find(tool=>tool.name==='world_action');
   const action=actionTool.inputSchema;
   assert.deepEqual(action.required,['worldId','catalogVersion','capabilityId','action','input']);
   assert.equal(action.additionalProperties,false);
+  assert.deepEqual(action.properties.action.enum,['build','configure_lamp_rule']);
+  assert.match(actionTool.description,/button lamp-rule configuration/i);
   assert.equal(action.properties.input.additionalProperties,true,'the current world schema validates dynamic input on the server');
   assert.match(actionTool.description,/never applies or persists/i);
 });

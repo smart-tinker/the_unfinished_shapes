@@ -475,14 +475,33 @@ function updateAgentBuildPreviewControls() {
   if(current.projectApplySelect)current.applyButton.textContent=choice?.startsWith('criterion:')?'Apply complete group to criterion':choice==='legacy'?'Approve and Apply unlinked':'Choose an Apply target';
 }
 function catalogActionMatchesPreview(design,apply) {
+  const worldId=/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
   const exact=(value,keys)=>value&&typeof value==='object'&&!Array.isArray(value)&&Object.keys(value).length===keys.length&&keys.every(key=>Object.hasOwn(value,key));
   const vectorMatches=(a,b,size=false)=>exact(a,['x','y','z'])&&exact(b,['x','y','z'])&&['x','y','z'].every(axis=>Number.isFinite(a[axis])&&a[axis]===b[axis]&&(size?a[axis]>=.25&&a[axis]<=50:Math.abs(a[axis])<=1000));
+  if(design?.kind==='button_lamp_rule'){
+    const input=apply?.input,actor=worldState?.me;
+    const button=worldState?.objects?.find(object=>object.id===design.buttonId);
+    const lamp=worldState?.objects?.find(object=>object.id===design.rule?.lampId);
+    const validRule=rule=>exact(rule,['lampId','durationSeconds','enabled'])&&/^[a-zA-Z0-9_-]{1,128}$/.test(rule.lampId)&&
+      Number.isSafeInteger(rule.durationSeconds)&&rule.durationSeconds>=1&&rule.durationSeconds<=86400&&typeof rule.enabled==='boolean';
+    return exact(design,['kind','buttonId','rule'])&&/^[a-zA-Z0-9_-]{1,128}$/.test(design.buttonId)&&validRule(design.rule)&&
+      exact(apply,['worldId','catalogVersion','capabilityId','action','input'])&&typeof apply.worldId==='string'&&worldId.test(apply.worldId)&&
+      Number.isSafeInteger(apply.catalogVersion)&&apply.catalogVersion>0&&apply.capabilityId==='button'&&apply.action==='configure_lamp_rule'&&
+      worldState?.worldId===apply.worldId&&worldState?.catalogVersion===apply.catalogVersion&&
+      exact(input,['buttonId','rule','expectedVersion','expectedTargetVersion','expected'])&&input.buttonId===design.buttonId&&
+      validRule(input.rule)&&sameButtonLampRule(design.rule,input.rule)&&
+      Number.isSafeInteger(input.expectedVersion)&&input.expectedVersion>=0&&Number.isSafeInteger(input.expectedTargetVersion)&&input.expectedTargetVersion>=0&&
+      exact(input.expected,['rule'])&&(input.expected.rule===null||validRule(input.expected.rule))&&
+      button?.type==='button'&&button.targetId==null&&button.version===input.expectedVersion&&sameButtonLampRule(button.rule??null,input.expected.rule)&&
+      lamp?.type==='lamp'&&lamp.version===input.expectedTargetVersion&&actor?.id&&
+      (actor.role==='admin'||button.ownerId===actor.id)&&
+      (actor.role==='admin'||lamp.ownerId===actor.id||lamp.usePolicy==='all_players');
+  }
   const type=design?.objectType;
   if(!['block','bridge','port','stairs','ramp','sign','beacon','door','gate','button','lamp'].includes(type))return false;
   const shape=SHAPE_TYPES.includes(type);
   const fields=['position','size','color',...(shape?['direction']:[]),...(type==='sign'?['text']:[]),...(type==='beacon'?['name']:[])];
   const previewKeys=['objectType',...fields];
-  const worldId=/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
   return exact(design,previewKeys)&&exact(apply,['worldId','catalogVersion','capabilityId','action','input'])&&
     worldId.test(apply.worldId)&&Number.isSafeInteger(apply.catalogVersion)&&apply.catalogVersion>0&&apply.capabilityId===type&&apply.action==='build'&&
     exact(apply.input,fields)&&vectorMatches(design.position,apply.input.position)&&vectorMatches(design.size,apply.input.size,true)&&
@@ -538,12 +557,12 @@ async function applyPersonalProjectBuildPreview(preview,criterionIndex){
   await submitPendingPersonalProjectApply(pending);
 }
 function showAgentBuildPreview(value, threadId = settings.threadId) {
-  const applyPayload=value?.applyPayload,objects=value?.objects;
+  const applyPayload=value?.applyPayload,objects=value?.objects,ruleAction=applyPayload?.action==='configure_lamp_rule';
   if(!value||typeof value.previewId!=='string'||!Array.isArray(objects)||objects.length<1||objects.length>32||(applyPayload&&(objects.length!==1||!catalogActionMatchesPreview(objects[0],applyPayload)))||typeof threadId!=='string'||!scene) { addMessage('The agent preview could not be displayed, so it cannot be approved.','error');return false; }
   clearAgentBuildPreview('Replaced by a newer proposal. No shared-world changes were made.');
   const meshes=[],lampIds=[];
   try {
-    for(const [index,design] of objects.entries()){
+    if(!ruleAction)for(const [index,design] of objects.entries()){
       if(!design||!['block','bridge','port','stairs','ramp','sign','beacon','door','gate','button','lamp'].includes(design.objectType)||!design.position||!design.size)throw new Error('Invalid preview object.');
       const object={id:'agent-preview:'+value.previewId+':'+index,type:design.objectType,direction:design.direction,position:design.position,size:design.size,color:design.color,text:design.text,name:design.name,...(design.objectType==='lamp'?{on:true,intensity:2,range:8}:{})};
       const mesh=objectMesh(object);
@@ -552,8 +571,13 @@ function showAgentBuildPreview(value, threadId = settings.threadId) {
       if(object.type==='lamp'){if(!registerPreviewLampLight(object.id,object,mesh))throw new Error('Lamp preview light is unavailable.');lampIds.push(object.id);}
     }
   } catch(error){clearPreviewLampLights(lampIds);for(const mesh of meshes){scene.remove(mesh);disposeGroup(mesh);}addMessage('The agent preview could not be displayed: '+error.message,'error');return false;}
-  const card=addMessage('The agent proposes '+objects.length+' shapes. Does the complete set look right?','system');
-  const status=document.createElement('p');status.textContent='Amber shapes are local previews only; nothing has changed on the server.';card.append(status);
+  const proposal=ruleAction?objects[0]:null;
+  const card=addMessage(ruleAction
+    ? 'The agent proposes: Button '+proposal.buttonId+' · Lamp '+proposal.rule.lampId+' · '+proposal.rule.durationSeconds+' seconds · rule '+(proposal.rule.enabled?'enabled':'disabled')+'. Apply this rule?'
+    : 'The agent proposes '+objects.length+' shapes. Does the complete set look right?','system');
+  const status=document.createElement('p');status.textContent=ruleAction
+    ? 'Only the button rule is proposed; the lamp timer starts when a player uses the button. Nothing has changed yet.'
+    : 'Amber shapes are local previews only; nothing has changed on the server.';card.append(status);
   const ownerId=typeof personalProjectOwnerId==='string'?personalProjectOwnerId:null,worldId=typeof personalProjectWorldId==='string'?personalProjectWorldId:null;
   const list=typeof personalProjects!=='undefined'?personalProjects:[],selectedId=typeof selectedPersonalProjectId==='string'?selectedPersonalProjectId:null;
   const project=!applyPayload?list.find(item=>item.id===selectedId&&item.status==='active'&&item.ownerId===ownerId&&item.worldId===worldId):null;
@@ -568,7 +592,7 @@ function showAgentBuildPreview(value, threadId = settings.threadId) {
     projectApplySelect.addEventListener('change',updateAgentBuildPreviewControls);
     card.append(label);card.append(projectApplySelect);
   }
-  const applyButton=document.createElement('button');applyButton.type='button';applyButton.textContent='Approve and Apply';
+  const applyButton=document.createElement('button');applyButton.type='button';applyButton.textContent=ruleAction?'Apply proposed lamp rule':'Approve and Apply';
   const cancelButton=document.createElement('button');cancelButton.type='button';cancelButton.textContent='Cancel';
   card.append(applyButton);card.append(cancelButton);
   const preview={previewId:value.previewId,threadId,meshes,lampIds,card,status,applyButton,cancelButton,applyPayload,projectId:project?.id||null,projectApplySelect,objects,attempted:false};agentBuildPreview=preview;
@@ -2372,7 +2396,7 @@ function toolLabel(event) {
   if (event.name === 'world_state') return 'Read world state';
   if (event.name === 'world_catalog') return 'Read world catalog';
   if (event.name === 'world_schema') return 'Read build schema';
-  if (event.name === 'world_action') return 'Preview single build action';
+  if (event.name === 'world_action') return 'Preview single action';
   if (event.name === 'world_preview') return 'Preview construction set';
   if (event.name === 'world_apply') return 'Apply approved construction';
   if (event.name !== 'world_command') return 'Requested tool';
