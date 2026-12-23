@@ -800,9 +800,10 @@ await withSmokeCleanup(async () => {
 
   const blueprintPlacements = [];
   async function placeBlueprintCopy(rotation, anchorX) {
+    const anchorY = 1;
     await alice.page.locator('#personal-blueprint-version-select').selectOption('1');
     await alice.page.locator('#personal-blueprint-anchor-x').fill(String(anchorX));
-    await alice.page.locator('#personal-blueprint-anchor-y').fill(String(sourceButton.position.y));
+    await alice.page.locator('#personal-blueprint-anchor-y').fill(String(anchorY));
     await alice.page.locator('#personal-blueprint-anchor-z').fill('0');
     await alice.page.locator('#personal-blueprint-rotation').selectOption(String(rotation));
     const beforePlacement = await state();
@@ -827,13 +828,13 @@ await withSmokeCleanup(async () => {
     assert.equal(targetLamp.ownerId, 'alice');
     assert.equal(button.targetId, null);
     assert.deepEqual(button.rule, { lampId: targetLamp.id, durationSeconds: 10, enabled: true });
-    assert.deepEqual(button.position, { x: anchorX, y: sourceButton.position.y, z: 0 });
+    assert.deepEqual(button.position, { x: anchorX, y: anchorY, z: 0 });
     const sourceDx = sourceLamp.position.x - sourceButton.position.x;
     const sourceDz = sourceLamp.position.z - sourceButton.position.z;
     const expectedOffset = rotation === 0 ? { x: sourceDx, z: sourceDz } : { x: -sourceDz, z: sourceDx };
     assert.deepEqual(targetLamp.position, {
       x: anchorX + expectedOffset.x,
-      y: sourceButton.position.y + sourceLamp.position.y - sourceButton.position.y,
+      y: anchorY + sourceLamp.position.y - sourceButton.position.y,
       z: expectedOffset.z,
     }, 'placement preserves the internal link and applies the selected rotation');
     await Promise.all(clients.map(client => client.page.waitForFunction(revision => Number(document.querySelector('#revision').textContent.split(' ')[1]) >= revision, placedState.revision)));
