@@ -975,7 +975,7 @@ test('inspector exposes each object policy and retains a missing button target',
  assert.equal(h.element('edit-button-rule-status').textContent,'Lamp timer running.');
  assert.equal(h.element('edit-use-button').disabled,false);
  assert.equal(h.element('edit-stop-button-rule').disabled,false);
- h.context.meId='bob';h.run('fillInspector(current)');
+ h.context.role='viewer';h.context.meId='bob';h.run('fillInspector(current)');
  assert.equal(h.element('edit-stop-button-rule').disabled,true);
  assert.equal(h.element('edit-use-button').disabled,true);
 });
@@ -1028,7 +1028,7 @@ test('button lamp timer refuses stale target or changed world before posting',as
   h=>{h.context.worldConnectionGeneration++;},
  ]){
   const h=rendererHarness(),sent=[];
-  const button={id:'button-1',type:'button',ownerId:'alice',targetId:null,targetState:'open',usePolicy:'owner_admin',version:2};
+  const button={id:'button-1',type:'button',ownerId:'alice',position:{x:1,y:.25,z:0},size:{x:.5,y:.5,z:.25},color:'#886644',blocksMovement:false,supportsPlayer:false,targetId:null,targetState:'open',usePolicy:'owner_admin',version:2};
   const lamp={id:'lamp-1',type:'lamp',ownerId:'alice',usePolicy:'owner_admin',version:3};
   h.context.role='viewer';h.context.meId='alice';h.context.editing=false;h.context.buttonRulePreview=null;h.context.settingsGeneration=0;h.context.worldConnectionGeneration=0;
   h.context.worldState={worldId:'world-1',objects:[button,lamp]};h.context.objectData=new Map([[button.id,button],[lamp.id,lamp]]);
