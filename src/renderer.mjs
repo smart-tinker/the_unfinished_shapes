@@ -1807,7 +1807,7 @@ function previewButtonLampRule() {
   buttonRulePreview={buttonId:button.id,lampId,durationSeconds,buttonVersion:button.version,lampVersion:lamp.version,
     expectedRule:structuredClone(button.rule??null),worldId:worldState.worldId,actorId:meId,role,settingsGeneration,worldConnectionGeneration};
   $('edit-button-rule-preview').hidden=true;$('edit-button-rule-apply').hidden=false;$('edit-button-rule-cancel').hidden=false;
-  status.textContent='Local preview only: the button will turn the selected lamp on for '+durationSeconds+' seconds. Apply uses button version '+button.version+' and lamp version '+lamp.version; the shared world is unchanged.';
+  status.textContent='Local preview only: the button will turn the selected lamp on for '+durationSeconds+' seconds. Apply uses button version '+button.version+' and lamp version '+lamp.version+'; the shared world is unchanged.';
 }
 async function applyButtonLampRulePreview() {
   const preview=buttonRulePreview;
