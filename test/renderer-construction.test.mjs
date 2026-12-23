@@ -1563,7 +1563,7 @@ test('private blueprints preview locally, Cancel writes nothing, and lost Apply 
   h.element('personal-blueprint-rotation').value='90';
   await h.element('personal-blueprint-form').listeners.submit({preventDefault(){}});
   assert.equal(first.added.length,2,'the server preview is visible locally before Apply');
-  const preview=h.context.personalBlueprintPreview;assert.equal(preview.apply.rotation,90);assert.equal(preview.apply.anchor.x,10);
+  assert.equal(h.run('personalBlueprintPreview.apply.rotation'),90);assert.equal(h.run('personalBlueprintPreview.apply.anchor.x'),10);
   const beforeCancel=(await api('/state')).value.objects.length;
   await h.element('personal-blueprint-cancel').listeners.click();
   assert.equal(applyPosts,0,'Cancel never sends Apply');assert.equal((await api('/state')).value.objects.length,beforeCancel);
