@@ -1171,6 +1171,19 @@ function personalProjectApplyReceiptMatches(result,pending){
 function personalProjectOperationMatches(project,pending){
   return project?.id===pending.projectId&&project.operations?.some(operation=>operation.id===pending.operationId&&operation.criterionIndex===pending.criterionIndex&&operation.objectIds.length===pending.body.actions.length)===true;
 }
+function reconcilePendingPersonalProjectApply(projects,ownerId,worldId){
+  const pending=readPendingPersonalProjectApply(ownerId,worldId);
+  if(!pending||pending.invalid)return null;
+  const project=projects.find(item=>item.id===pending.projectId&&item.ownerId===ownerId&&item.worldId===worldId);
+  if(!project)return null;
+  const operations=project.operations.filter(operation=>operation?.id===pending.operationId);
+  if(operations.length){
+    if(operations.length!==1||!personalProjectOperationMatches(project,pending))return null;
+    clearPendingPersonalProjectApply(ownerId,worldId);return 'confirmed';
+  }
+  if(project.status!=='cancelled')return null;
+  clearPendingPersonalProjectApply(ownerId,worldId);return 'stopped';
+}
 let personalProjectReadSequence=0,personalProjectsLoading=false,personalProjectLoadAttempted=false,personalProjectMutation=null;
 let personalProjectGoalPreview=null,personalProjectGoalOperation=null,personalProjectGoalMessage='';
 let personalProjectMessage='Connect to a world to view saved projects.';
@@ -1275,10 +1288,9 @@ async function refreshPersonalProjects(){
     if(saved&&!savedMatches)try{localStorage.removeItem(personalProjectSelectionKey);}catch{}
     if(selectedPersonalProjectId)savePersonalProjectSelection();
     personalProjectMessage=personalProjects.length?'Saved projects loaded from the server.':'No saved projects yet.';
-    const pending=readPendingPersonalProjectApply(ownerId,worldId);
-    if(pending&&!pending.invalid&&result.projects.some(project=>personalProjectOperationMatches(project,pending))){
-      clearPendingPersonalProjectApply(ownerId,worldId);personalProjectMessage='A previously submitted project Apply is confirmed by the server.';
-    }
+    const reconciliation=reconcilePendingPersonalProjectApply(result.projects,ownerId,worldId);
+    if(reconciliation==='confirmed')personalProjectMessage='A previously submitted project Apply is confirmed by the server.';
+    else if(reconciliation==='stopped')personalProjectMessage='Project cancellation stopped the pending Apply; it was not recorded and will not be retried.';
     return true;
   }catch{
     if(isCurrent())personalProjectMessage='Saved projects could not be loaded. Refresh to try again.';
@@ -1557,7 +1569,10 @@ async function cancelSelectedPersonalProject(){
     if(!validPersonalProject(cancelled,ownerId,worldId)||cancelled.id!==project.id||cancelled.status!=='cancelled')throw new Error('invalid cancellation response');
     personalProjects=personalProjects.map(item=>item.id===project.id?cancelled:item);
     personalProjectGoalPreview=null;$('personal-project-goal-confirm-start').checked=false;personalProjectGoalMessage='';
-    personalProjectMessage='Project cancelled. Its shared builds were kept.';
+    const reconciliation=reconcilePendingPersonalProjectApply([cancelled],ownerId,worldId);
+    personalProjectMessage=reconciliation==='confirmed'?'Project cancelled. Its shared builds were kept; the previously submitted project Apply is confirmed by the server.':
+      reconciliation==='stopped'?'Project cancelled before the pending Apply was recorded. No retry was sent; you can build normally.':
+      'Project cancelled. Its shared builds were kept.';
   }catch{
     if(personalProjectContextIsCurrent(ownerId,worldId,generation)&&personalProjectMutation===mutation)
       personalProjectMessage='Cancellation could not be confirmed. Refresh the list to check; shared builds were not removed.';
