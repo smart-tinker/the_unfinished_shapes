@@ -331,10 +331,17 @@ export function applyCommand(state, actor, command, deltaSeconds = 0.25, context
       const lamp=object.type==='lamp',button=object.type==='button',interactive=['door','gate','button','lamp'].includes(object.type);
       const editable = ['position','size','color',...(interactive?[]:['blocksMovement','supportsPlayer']),...(object.type==='sign'?['text']:[]),...(object.type==='beacon'?['name']:[]),...(interactive?['usePolicy']:[]),...(lamp?['intensity','range']:[]),...(button?['targetId','targetState','rule']:[])];
       const configFields = ['usePolicy',...(lamp?['intensity','range']:[]),...(button?['targetId','targetState','rule']:[])];
-      const updateFields = Object.keys(command).filter(key => !['type','id','expected'].includes(key));
+      const hasButtonRule = button && Object.hasOwn(command,'rule');
+      const ruleVersionFields = hasButtonRule ? (command.rule === null ? ['expectedVersion'] : ['expectedVersion','expectedTargetVersion']) : [];
+      const updateFields = Object.keys(command).filter(key => !['type','id','expected','expectedVersion','expectedTargetVersion'].includes(key));
       const ownerConfigOnly = interactive && object.ownerId === actor.id && updateFields.length > 0 && updateFields.every(key => configFields.includes(key));
       if (actor.role !== 'admin' && !(object.ownerId === actor.id && (actor.role === 'builder' || ownerConfigOnly))) fail('forbidden','Only the owner or an admin may edit this object.',403);
-      if (Object.keys(command).some(key => !['type','id','expected',...editable].includes(key)) || !editable.some(key => Object.hasOwn(command,key))) fail('invalid_command','Update requires editable object fields; identity, state and interactive physics cannot be changed.');
+      if (Object.keys(command).some(key => !['type','id','expected',...editable,...ruleVersionFields].includes(key)) || !editable.some(key => Object.hasOwn(command,key))) fail('invalid_command','Update requires editable object fields; identity, state and interactive physics cannot be changed.');
+      if (hasButtonRule) {
+        if (!Number.isSafeInteger(command.expectedVersion) || command.expectedVersion < 0 ||
+            (command.rule !== null && (!Number.isSafeInteger(command.expectedTargetVersion) || command.expectedTargetVersion < 0))) fail('invalid_command','Button rule updates require the current button version and, for a lamp target, its current version.');
+        if (command.expectedVersion !== object.version) fail('conflict','The button changed since it was read. Refresh before editing its lamp rule.',409);
+      }
       if ([...configFields,'text','name',...(lamp?['color','position','size']:[])].some(key => Object.hasOwn(command,key)) && !Object.hasOwn(command,'expected')) fail('invalid_command','Changing lamp geometry, access, button links or landmark labels requires current values in expected.');
       if (Object.hasOwn(command,'expected')) {
         const expected = command.expected;
@@ -389,6 +396,7 @@ export function applyCommand(state, actor, command, deltaSeconds = 0.25, context
         const lampTarget=next.objects.find(item=>item.id===command.rule.lampId && item.type==='lamp');
         if (!lampTarget) fail('invalid_target','A button rule must reference an existing lamp.',409);
         if (!canUse(actor,lampTarget)) fail('forbidden','You do not have permission to configure the target lamp.',403);
+        if (lampTarget.version !== command.expectedTargetVersion) fail('conflict','The lamp changed since it was read. Refresh before configuring the button.',409);
       }
       const nextTargetId=Object.hasOwn(command,'targetId')?command.targetId:object.targetId;
       const nextRule=Object.hasOwn(command,'rule')?command.rule:(object.rule??null);

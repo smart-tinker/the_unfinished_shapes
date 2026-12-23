@@ -795,7 +795,7 @@ test('free button lamp timer is shared, durable, and completes once across resta
  const publicLamp=(await lampPolicy.json()).object;
  const button=(await (await f.send({type:'build',objectType:'button',position:{x:1,y:.25,z:0},size:{x:.5,y:.5,z:.25}})).json()).object;
  const configured=await f.send({type:'update',id:button.id,usePolicy:'all_players',rule:{lampId:lamp.id,durationSeconds:10,enabled:true},
-  expected:{usePolicy:'owner_admin',rule:null}});
+  expectedVersion:button.version,expectedTargetVersion:publicLamp.version,expected:{usePolicy:'owner_admin',rule:null}});
  assert.equal(configured.status,200);
  const publicButton=(await configured.json()).object;
  const press={type:'use',id:button.id,expectedVersion:publicButton.version,expectedTargetVersion:publicLamp.version};
@@ -853,7 +853,8 @@ test('overdue lamp timer is saved before listening and is not applied again afte
  const lamp=(await (await f.send({type:'build',objectType:'lamp',position:{x:1.5,y:.5,z:0},size:{x:.5,y:.5,z:.5}})).json()).object;
  const button=(await (await f.send({type:'build',objectType:'button',position:{x:1,y:.25,z:0},size:{x:.5,y:.5,z:.25}})).json()).object;
  const configured=await f.send({type:'update',id:button.id,usePolicy:'all_players',
-  rule:{lampId:lamp.id,durationSeconds:10,enabled:true},expected:{usePolicy:'owner_admin',rule:null}});
+  rule:{lampId:lamp.id,durationSeconds:10,enabled:true},expectedVersion:button.version,expectedTargetVersion:lamp.version,
+  expected:{usePolicy:'owner_admin',rule:null}});
  const configuredButton=(await configured.json()).object;
  const press=await f.send({type:'use',id:button.id,expectedVersion:configuredButton.version,expectedTargetVersion:lamp.version});
  assert.equal(press.status,200);
@@ -880,6 +881,63 @@ test('overdue lamp timer is saved before listening and is not applied again afte
  assert.deepEqual(final.objects.find(object=>object.id===button.id).lastRun,completed);
 });
 
+test('lamp rule updates require current button and lamp versions without side effects',async t=>{
+ const clock=managedClock(),f=await fixture(t,{clock});
+ const lamp=(await (await f.send({type:'build',objectType:'lamp',position:{x:1.5,y:.5,z:0},size:{x:.5,y:.5,z:.5}})).json()).object;
+ const button=(await (await f.send({type:'build',objectType:'button',position:{x:1,y:.25,z:0},size:{x:.5,y:.5,z:.25}})).json()).object;
+ const config={type:'update',id:button.id,rule:{lampId:lamp.id,durationSeconds:10,enabled:true},expected:{rule:null}};
+ async function rejectUnchanged(command,status,error) {
+  const before=JSON.parse(await readFile(f.dataPath,'utf8'));
+  const response=await f.send(command);
+  assert.equal(response.status,status);assert.equal((await response.json()).error,error);
+  assert.deepEqual(JSON.parse(await readFile(f.dataPath,'utf8')),before);
+  assert.equal(clock.pendingCount(),0);
+ }
+ await rejectUnchanged(config,400,'invalid_command');
+ await rejectUnchanged({...config,expectedVersion:button.version},400,'invalid_command');
+ await rejectUnchanged({...config,expectedTargetVersion:lamp.version},400,'invalid_command');
+ const legacyUpdate=await f.send({type:'update',id:button.id,usePolicy:'all_players',expected:{usePolicy:'owner_admin'}});
+ assert.equal(legacyUpdate.status,200);
+ const currentButton=(await legacyUpdate.json()).object;
+ await rejectUnchanged({...config,expectedVersion:button.version,expectedTargetVersion:lamp.version},409,'conflict');
+ const lampChange=await f.send({type:'set_state',id:lamp.id,state:'off',expectedVersion:lamp.version});
+ assert.equal(lampChange.status,200);
+ const currentLamp=(await lampChange.json()).object;
+ await rejectUnchanged({...config,expectedVersion:currentButton.version,expectedTargetVersion:lamp.version},409,'conflict');
+ const configured=await f.send({...config,expectedVersion:currentButton.version,expectedTargetVersion:currentLamp.version});
+ assert.equal(configured.status,200);
+ const savedButton=(await configured.json()).object;
+ assert.equal(savedButton.rule.lampId,lamp.id);assert.equal(savedButton.version,currentButton.version+1);
+ assert.equal(clock.pendingCount(),0);
+ const use=await f.send({type:'use',id:button.id,expectedVersion:savedButton.version,expectedTargetVersion:currentLamp.version});
+ assert.equal(use.status,200);assert.equal(clock.pendingCount(),1);
+});
+
+test('deleting a lamp during its button run records lamp_missing for both clients',async t=>{
+ const clock=managedClock(),f=await fixture(t,{clock});
+ const lamp=(await (await f.send({type:'build',objectType:'lamp',position:{x:1.5,y:.5,z:0},size:{x:.5,y:.5,z:.5}})).json()).object;
+ const button=(await (await f.send({type:'build',objectType:'button',position:{x:1,y:.25,z:0},size:{x:.5,y:.5,z:.25}})).json()).object;
+ const configured=await f.send({type:'update',id:button.id,rule:{lampId:lamp.id,durationSeconds:10,enabled:true},
+  expectedVersion:button.version,expectedTargetVersion:lamp.version,expected:{rule:null}});
+ assert.equal(configured.status,200);
+ const savedButton=(await configured.json()).object;
+ const pressed=await f.send({type:'use',id:button.id,expectedVersion:savedButton.version,expectedTargetVersion:lamp.version});
+ assert.equal(pressed.status,200);assert.equal((await pressed.json()).run.status,'running');
+ assert.equal(clock.pendingCount(),1);
+ const removed=await f.send({type:'remove',id:lamp.id});
+ assert.equal(removed.status,200);
+ await clock.advance(10_000);
+ const [alice,bob]=await Promise.all(['alice','bob'].map(auth=>fetch(f.url+'/state',{
+  headers:{Authorization:'Bearer '+(auth==='alice'?token:'test-only-bob-token')}}).then(response=>response.json())));
+ for(const state of [alice,bob]) {
+  assert.equal(state.objects.some(object=>object.id===lamp.id),false);
+  const run=state.objects.find(object=>object.id===button.id).lastRun;
+  assert.equal(run.status,'stale');assert.equal(run.reason,'lamp_missing');
+ }
+ assert.deepEqual(alice.objects.find(object=>object.id===button.id).lastRun,bob.objects.find(object=>object.id===button.id).lastRun);
+ assert.equal(clock.pendingCount(),0);
+});
+
 test('lamp rule checks permissions and stale versions; owner and admin can stop safely',async t=>{
  const clock=managedClock(),adminToken='test-only-admin-token';
  const f=await fixture(t,{clock,users:{...users,[adminToken]:{id:'root',role:'admin'}}});
@@ -892,14 +950,14 @@ test('lamp rule checks permissions and stale versions; owner and admin can stop 
   [{lampId:lamp.id,durationSeconds:10,enabled:true,script:'ignored'},400,'invalid_command'],
   [{lampId:'missing-lamp',durationSeconds:10,enabled:true},409,'invalid_target'],
  ]) {
-  const rejected=await f.send({type:'update',id:button.id,rule,expected:{rule:null}});
+  const rejected=await f.send({type:'update',id:button.id,rule,expectedVersion:button.version,expectedTargetVersion:lamp.version,expected:{rule:null}});
   assert.equal(rejected.status,status);assert.equal((await rejected.json()).error,error);
  }
  const afterInvalid=JSON.parse(await readFile(f.dataPath,'utf8'));
  assert.equal(afterInvalid.revision,beforeInvalid);assert.equal(afterInvalid.objects.find(object=>object.id===button.id).rule,undefined);
  assert.equal(clock.pendingCount(),0);
  let configured=await f.send({type:'update',id:button.id,usePolicy:'all_players',rule:{lampId:lamp.id,durationSeconds:10,enabled:true},
-  expected:{usePolicy:'owner_admin',rule:null}});
+  expectedVersion:button.version,expectedTargetVersion:lamp.version,expected:{usePolicy:'owner_admin',rule:null}});
  assert.equal(configured.status,200);
  let savedButton=(await configured.json()).object;
  const denied=await f.send({type:'use',id:button.id,expectedVersion:savedButton.version,expectedTargetVersion:lamp.version},'test-only-bob-token');
@@ -915,7 +973,8 @@ test('lamp rule checks permissions and stale versions; owner and admin can stop 
  const first=await f.send(press,'test-only-bob-token');assert.equal(first.status,200);
  const firstRun=(await first.json()).run;
  const changedRule={lampId:lamp.id,durationSeconds:11,enabled:true};
- const ruleUpdate=await f.send({type:'update',id:button.id,rule:changedRule,expected:{rule:{lampId:lamp.id,durationSeconds:10,enabled:true}}});
+ const ruleUpdate=await f.send({type:'update',id:button.id,rule:changedRule,expectedVersion:savedButton.version,expectedTargetVersion:firstRun.lampVersion,
+  expected:{rule:{lampId:lamp.id,durationSeconds:10,enabled:true}}});
  assert.equal(ruleUpdate.status,200);savedButton=(await ruleUpdate.json()).object;
  await clock.advance(10000);
  let state=await (await fetch(f.url+'/state',{headers:{Authorization:`Bearer ${token}`}})).json();
@@ -923,7 +982,7 @@ test('lamp rule checks permissions and stale versions; owner and admin can stop 
  assert.equal(currentButton.lastRun.status,'stale');assert.equal(currentButton.lastRun.reason,'button_changed');
  assert.equal(currentLamp.on,true,'a changed rule must not be overwritten by its old timer');
  const restoreRule=await f.send({type:'update',id:button.id,rule:{lampId:lamp.id,durationSeconds:10,enabled:true},
-  expected:{rule:changedRule}});
+  expectedVersion:savedButton.version,expectedTargetVersion:currentLamp.version,expected:{rule:changedRule}});
  assert.equal(restoreRule.status,200);savedButton=(await restoreRule.json()).object;
  press={type:'use',id:button.id,expectedVersion:savedButton.version,expectedTargetVersion:currentLamp.version};
  const second=await f.send(press,'test-only-bob-token');assert.equal(second.status,200);
@@ -940,7 +999,8 @@ test('lamp rule checks permissions and stale versions; owner and admin can stop 
  assert.equal(forbiddenStop.status,403);
  const ownerStop=await f.send({type:'stop_rule',id:button.id,expectedVersion:savedButton.version});
  assert.equal(ownerStop.status,200);
- let stopped=(await ownerStop.json()).run;
+ const ownerStopped=await ownerStop.json();
+ let stopped=ownerStopped.run;
  assert.equal(stopped.status,'stopped');assert.equal(stopped.reason,'stopped_by_owner');
  state=await (await fetch(f.url+'/state',{headers:{Authorization:`Bearer ${token}`}})).json();
  assert.equal(state.objects.find(object=>object.id===lamp.id).on,false);
@@ -948,6 +1008,7 @@ test('lamp rule checks permissions and stale versions; owner and admin can stop 
  assert.equal(clock.pendingCount(),0);
  const afterOwnerStopRevision=state.revision;
  const reenable=await f.send({type:'update',id:button.id,rule:{lampId:lamp.id,durationSeconds:10,enabled:true},
+  expectedVersion:ownerStopped.button.version,expectedTargetVersion:ownerStopped.object.version,
   expected:{rule:{lampId:lamp.id,durationSeconds:10,enabled:false}}});
  assert.equal(reenable.status,200);savedButton=(await reenable.json()).object;
  press={type:'use',id:button.id,expectedVersion:savedButton.version,expectedTargetVersion:state.objects.find(object=>object.id===lamp.id).version};
