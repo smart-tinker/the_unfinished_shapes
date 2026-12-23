@@ -1633,7 +1633,7 @@ test('private blueprints preview locally, Cancel writes nothing, and lost Apply 
   assert.equal(version2Evidence.operationId,version2ApplyBody.operationId);assert.equal(version2Evidence.objectIds.length,3);
   assert.equal(beforeServerRestart.objects.length,baseObjectCount+2+1+3,'the first v2 request persisted one three-shape group');
   await app.shutdown();app=await createWorldServer({dataPath,users,port:0});await app.start();url='http://127.0.0.1:'+app.address().port;
-  const afterServerRestart=(await api('/state')).value,h3=configured(afterServerRestart);
+  const afterServerRestart=(await api('/state')).value,h3=configured(afterServerRestart).h;
   await h3.run('syncPersonalBlueprintContext(worldState)');
   assert.equal(applyPosts,4,'renderer restart does not replay the unresolved v2 Apply automatically');
   h3.element('personal-blueprint-select').value=saved[0].id;await h3.element('personal-blueprint-select').listeners.change();
