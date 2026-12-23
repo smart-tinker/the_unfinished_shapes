@@ -451,13 +451,19 @@ app.whenReady().then(async()=>{
     const projectCancel=typeof route==='string'&&method==='POST'&&new RegExp('^/projects/'+projectId+'/cancel$','i').test(route);
     const projectApply=typeof route==='string'&&method==='POST'&&new RegExp('^/projects/'+projectId+'/apply$','i').test(route);
     const projectCollection=route==='/projects'&&['GET','POST'].includes(method);
-    if(routes[route]!==method&&!projectCollection&&!projectCancel&&!projectApply) throw new Error('Unsupported world request');
+    const blueprintCollection=route==='/blueprints'&&['GET','POST'].includes(method);
+    const blueprintPreview=typeof route==='string'&&method==='POST'&&new RegExp('^/blueprints/'+projectId+'/preview$','i').test(route);
+    const blueprintApply=typeof route==='string'&&method==='POST'&&new RegExp('^/blueprints/'+projectId+'/apply$','i').test(route);
+    const blueprintWrite=method==='POST'&&(route==='/blueprints'||blueprintPreview||blueprintApply);
+    if(routes[route]!==method&&!projectCollection&&!projectCancel&&!projectApply&&!blueprintCollection&&!blueprintPreview&&!blueprintApply) throw new Error('Unsupported world request');
     const response=await fetch(serverUrl(url)+route,{method,headers:{Authorization:`Bearer ${token}`,'Content-Type':'application/json'},body:method==='POST'?JSON.stringify(body):undefined,signal:AbortSignal.timeout(5000),redirect:'error'});
     const result=await response.json();
     if(!response.ok){
       if(route==='/command'&&method==='POST'&&body?.type==='remove'&&response.status>=400&&response.status<500&&typeof result?.error==='string'){
         return {commandRefused:true,error:result.error,message:typeof result.message==='string'?result.message:result.error};
       }
+      if(blueprintWrite&&response.status>=400&&response.status<500&&typeof result?.error==='string'&&/^[a-z][a-z0-9_]{0,63}$/.test(result.error))
+        return {blueprintRefused:true,error:result.error};
       throw new Error(result.message||result.error||('HTTP '+response.status));
     }
     return result;
