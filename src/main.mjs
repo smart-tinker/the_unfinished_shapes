@@ -454,8 +454,10 @@ app.whenReady().then(async()=>{
     const blueprintCollection=route==='/blueprints'&&['GET','POST'].includes(method);
     const blueprintPreview=typeof route==='string'&&method==='POST'&&new RegExp('^/blueprints/'+projectId+'/preview$','i').test(route);
     const blueprintApply=typeof route==='string'&&method==='POST'&&new RegExp('^/blueprints/'+projectId+'/apply$','i').test(route);
-    const blueprintWrite=method==='POST'&&(route==='/blueprints'||blueprintPreview||blueprintApply);
-    if(routes[route]!==method&&!projectCollection&&!projectCancel&&!projectApply&&!blueprintCollection&&!blueprintPreview&&!blueprintApply) throw new Error('Unsupported world request');
+    const blueprintVersionRoute=typeof route==='string'&&new RegExp('^/blueprints/'+projectId+'/versions$','i').test(route);
+    const blueprintVersions=blueprintVersionRoute&&['GET','POST'].includes(method);
+    const blueprintWrite=method==='POST'&&(route==='/blueprints'||blueprintPreview||blueprintApply||blueprintVersions);
+    if(routes[route]!==method&&!projectCollection&&!projectCancel&&!projectApply&&!blueprintCollection&&!blueprintPreview&&!blueprintApply&&!blueprintVersions) throw new Error('Unsupported world request');
     const response=await fetch(serverUrl(url)+route,{method,headers:{Authorization:`Bearer ${token}`,'Content-Type':'application/json'},body:method==='POST'?JSON.stringify(body):undefined,signal:AbortSignal.timeout(5000),redirect:'error'});
     const result=await response.json();
     if(!response.ok){

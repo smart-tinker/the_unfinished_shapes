@@ -99,19 +99,22 @@ test('storage_error, other commands, malformed refusals, and transport errors st
   assert.deepEqual(JSON.parse(JSON.stringify(await success.requestHandler(request('/command','POST',{type:'move',position:{x:1,y:0,z:1}})))),{revision:12});
 });
 
-test('blueprint IPC exposes only collection, preview, and apply routes and keeps refusals bounded',async()=>{
+test('blueprint IPC exposes only collection, version, preview, and apply routes and keeps refusals bounded',async()=>{
   const main=await readFile(new URL('../src/main.mjs',import.meta.url),'utf8'),calls=[],id='11111111-1111-4111-8111-111111111111';
   const {requestHandler}=registerWorldRequest(worldRequestHandlerSource(main),async(url,init)=>{calls.push({url,init});return {ok:true,status:200,json:async()=>({accepted:true})};});
-  const body={objectIds:['shape-1']},placement={operationId:id,worldId:'world-1',catalogVersion:1,blueprintVersion:1,anchor:{x:0,y:0,z:0},rotation:90};
-  for(const input of [request('/blueprints'),request('/blueprints','POST',body),request('/blueprints/'+id+'/preview','POST',placement),request('/blueprints/'+id+'/apply','POST',placement)])
+  const body={objectIds:['shape-1']},version={worldId:'world-1',catalogVersion:1,expectedRevision:1,expectedBlueprintVersion:1,objectIds:['shape-1']},
+    placement={operationId:id,worldId:'world-1',catalogVersion:1,blueprintVersion:1,anchor:{x:0,y:0,z:0},rotation:90};
+  for(const input of [request('/blueprints'),request('/blueprints','POST',body),request('/blueprints/'+id+'/versions'),request('/blueprints/'+id+'/versions','POST',version),
+    request('/blueprints/'+id+'/preview','POST',placement),request('/blueprints/'+id+'/apply','POST',placement)])
     assert.deepEqual(JSON.parse(JSON.stringify(await requestHandler(input))),{accepted:true});
   for(const input of [request('/blueprints','DELETE'),request('/blueprints/'+id),request('/blueprints/not-an-id/preview','POST',placement),
-    request('/blueprints/'+id+'/preview'),request('/blueprints/'+id+'/apply','GET',placement),request('/blueprints/'+id+'/cancel','POST',{})])
+    request('/blueprints/'+id+'/versions','DELETE'),request('/blueprints/not-an-id/versions'),request('/blueprints/'+id+'/preview'),
+    request('/blueprints/'+id+'/apply','GET',placement),request('/blueprints/'+id+'/cancel','POST',{})])
     await assert.rejects(requestHandler(input),/Unsupported world request/);
-  assert.equal(calls.length,4);
-  const refusal=registerWorldRequest(worldRequestHandlerSource(main),async()=>({ok:false,status:409,json:async()=>({error:'unsupported_external_link',message:'private server text'})}));
-  const result=await refusal.requestHandler(request('/blueprints/'+id+'/preview','POST',placement));
-  assert.deepEqual(JSON.parse(JSON.stringify(result)),{blueprintRefused:true,error:'unsupported_external_link'});
+  assert.equal(calls.length,6);
+  const refusal=registerWorldRequest(worldRequestHandlerSource(main),async()=>({ok:false,status:409,json:async()=>({error:'stale_version',message:'private server text'})}));
+  const result=await refusal.requestHandler(request('/blueprints/'+id+'/versions','POST',version));
+  assert.deepEqual(JSON.parse(JSON.stringify(result)),{blueprintRefused:true,error:'stale_version'});
   assert.doesNotMatch(JSON.stringify(result),/private server text/);
   const failure=registerWorldRequest(worldRequestHandlerSource(main),async()=>({ok:false,status:500,json:async()=>({error:'storage_error'})}));
   await assert.rejects(failure.requestHandler(request('/blueprints/'+id+'/apply','POST',placement)),/storage_error/);

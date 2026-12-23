@@ -1674,6 +1674,8 @@ const personalBlueprintPendingPrefix='tus.personal-blueprint-pending:';
 const personalBlueprintTypes=['block','bridge','port','stairs','ramp','sign','beacon','door','gate','button','lamp'];
 let personalBlueprints=[],personalBlueprintOwnerId=null,personalBlueprintWorldId=null,personalBlueprintRole=null,selectedPersonalBlueprintId=null;
 let personalBlueprintReadSequence=0,personalBlueprintLoadAttempted=false,personalBlueprintLoading=false,personalBlueprintBusy=false;
+let personalBlueprintVersions=[],personalBlueprintVersionsBlueprintId=null,personalBlueprintVersionsCurrent=0,selectedPersonalBlueprintVersion=1;
+let personalBlueprintVersionReadSequence=0,personalBlueprintVersionLoading=false;
 let personalBlueprintPreview=null,personalBlueprintMessage='Connect to a world to view saved blueprints.';
 function personalBlueprintExact(value,keys){
   return value&&typeof value==='object'&&!Array.isArray(value)&&Object.keys(value).length===keys.length&&keys.every(key=>Object.hasOwn(value,key));
@@ -1704,6 +1706,24 @@ function validPersonalBlueprint(value,ownerId,worldId){
       typeof item.fingerprint==='string'&&/^[a-f0-9]{64}$/.test(item.fingerprint)&&Number.isSafeInteger(item.revision)&&
       Array.isArray(item.objectIds)&&item.objectIds.length>=1&&item.objectIds.length<=32&&item.objectIds.every(id=>typeof id==='string'));
 }
+function validPersonalBlueprintVersionRecord(value,index){
+  return personalBlueprintExact(value,['version','sourceRevision','requiredCapabilities','members','verificationEvidence'])&&value.version===index+1&&
+    Number.isSafeInteger(value.sourceRevision)&&value.sourceRevision>=0&&Array.isArray(value.requiredCapabilities)&&value.requiredCapabilities.every(item=>
+      personalBlueprintExact(item,['id','actions'])&&personalBlueprintTypes.includes(item.id)&&Array.isArray(item.actions)&&item.actions.length>0&&item.actions.every(action=>typeof action==='string'))&&
+    Array.isArray(value.members)&&value.members.length>=1&&value.members.length<=32&&value.members.every(validPersonalBlueprintMember)&&
+    Array.isArray(value.verificationEvidence)&&value.verificationEvidence.length<=1000&&value.verificationEvidence.every(item=>
+      personalBlueprintExact(item,['blueprintVersion','operationId','revision','objectIds'])&&item.blueprintVersion===value.version&&
+      personalProjectIdPattern.test(item.operationId)&&Number.isSafeInteger(item.revision)&&item.revision>=0&&Array.isArray(item.objectIds)&&
+      item.objectIds.length===value.members.length&&item.objectIds.every(id=>personalProjectIdPattern.test(id)));
+}
+function validPersonalBlueprintVersions(value,blueprintId){
+  return personalBlueprintExact(value,['blueprintId','currentVersion','versions'])&&value.blueprintId===blueprintId&&
+    Number.isSafeInteger(value.currentVersion)&&value.currentVersion>=1&&value.currentVersion<=1000&&Array.isArray(value.versions)&&
+    value.versions.length===value.currentVersion&&value.versions.every(validPersonalBlueprintVersionRecord);
+}
+function selectedPersonalBlueprintVersionRecord(){
+  return personalBlueprintVersionsBlueprintId===selectedPersonalBlueprintId?personalBlueprintVersions.find(item=>item.version===selectedPersonalBlueprintVersion)||null:null;
+}
 function validPersonalBlueprintApplyBody(body,worldId){
   return body&&personalBlueprintExact(body,['operationId','worldId','catalogVersion','blueprintVersion','anchor','rotation'])&&
     personalProjectIdPattern.test(body.operationId)&&body.worldId===worldId&&Number.isSafeInteger(body.catalogVersion)&&body.catalogVersion>0&&
@@ -1732,9 +1752,10 @@ function clearPersonalBlueprintPreview(message=''){
   if(typeof renderPersonalBlueprints==='function')renderPersonalBlueprints();
 }
 function clearPersonalBlueprintState(){
-  personalBlueprintReadSequence++;clearPersonalBlueprintPreview();
-  personalBlueprints=[];selectedPersonalBlueprintId=null;personalBlueprintOwnerId=null;personalBlueprintWorldId=null;personalBlueprintRole=null;
-  personalBlueprintLoadAttempted=false;personalBlueprintLoading=false;personalBlueprintBusy=false;
+  personalBlueprintReadSequence++;personalBlueprintVersionReadSequence++;clearPersonalBlueprintPreview();
+  personalBlueprints=[];personalBlueprintVersions=[];personalBlueprintVersionsBlueprintId=null;personalBlueprintVersionsCurrent=0;selectedPersonalBlueprintVersion=1;
+  selectedPersonalBlueprintId=null;personalBlueprintOwnerId=null;personalBlueprintWorldId=null;personalBlueprintRole=null;
+  personalBlueprintLoadAttempted=false;personalBlueprintLoading=false;personalBlueprintVersionLoading=false;personalBlueprintBusy=false;
   personalBlueprintMessage='Connect to a world to view saved blueprints.';
   renderPersonalBlueprints();
 }
@@ -1750,25 +1771,56 @@ function renderPersonalBlueprints(){
   const empty=document.createElement('option');empty.value='';empty.textContent=personalBlueprints.length?'Select a blueprint':'No saved blueprints';select.append(empty);
   for(const blueprint of personalBlueprints){const option=document.createElement('option');option.value=blueprint.id;option.textContent='Blueprint '+blueprint.id.slice(0,8)+' · '+blueprint.members.length+' shapes';select.append(option);}
   const selected=personalBlueprints.find(item=>item.id===selectedPersonalBlueprintId)||null;select.value=selected?.id||'';
+  const versionSelect=$('personal-blueprint-version-select'),versions=selectedPersonalBlueprintId===personalBlueprintVersionsBlueprintId?personalBlueprintVersions:[];
+  versionSelect.replaceChildren();const emptyVersion=document.createElement('option');emptyVersion.value='';
+  emptyVersion.textContent=!selected?'Select a blueprint first':personalBlueprintVersionLoading?'Loading versions…':versions.length?'Select a version':'Versions unavailable';versionSelect.append(emptyVersion);
+  for(const version of versions){const option=document.createElement('option');option.value=String(version.version);option.textContent='Version '+version.version;versionSelect.append(option);}
+  const selectedVersion=selectedPersonalBlueprintVersionRecord();versionSelect.value=selectedVersion?String(selectedVersion.version):'';
   const context=Boolean(personalBlueprintOwnerId&&personalBlueprintWorldId&&worldState?.me?.id===personalBlueprintOwnerId&&worldState?.worldId===personalBlueprintWorldId);
   const canPlace=context&&['builder','admin'].includes(personalBlueprintRole);
   const selectedObjects=[...selectedIds].map(id=>objectData.get(id));
   const ownsSelection=selectedIds.size>=1&&selectedIds.size<=32&&selectedObjects.length===selectedIds.size&&selectedObjects.every(object=>object?.ownerId===personalBlueprintOwnerId);
   const pending=readPendingPersonalBlueprint(),blocked=Boolean(pending);
   $('personal-blueprint-count').textContent=personalBlueprintOwnerId?String(personalBlueprints.length)+' saved':'Not connected';
-  $('personal-blueprint-save').disabled=!canPlace||!ownsSelection||personalBlueprintBusy||personalBlueprintLoading;
+  $('personal-blueprint-save').textContent=selected?'Save selection as new version':'Save selected group as blueprint';
+  $('personal-blueprint-save').disabled=!canPlace||!ownsSelection||personalBlueprintBusy||personalBlueprintLoading||Boolean(selected&&!selectedVersion);
   select.disabled=!context||!personalBlueprints.length||personalBlueprintBusy;
+  versionSelect.disabled=!context||!selected||!selectedVersion||personalBlueprintVersionLoading||personalBlueprintBusy||blocked;
   $('personal-blueprint-refresh').disabled=!context||personalBlueprintLoading||personalBlueprintBusy;
   for(const id of ['personal-blueprint-anchor-x','personal-blueprint-anchor-y','personal-blueprint-anchor-z','personal-blueprint-rotation'])$(id).disabled=!canPlace||personalBlueprintBusy;
-  $('personal-blueprint-preview').disabled=!canPlace||!selected||blocked||personalBlueprintBusy||personalBlueprintLoading;
+  $('personal-blueprint-preview').disabled=!canPlace||!selectedVersion||blocked||personalBlueprintBusy||personalBlueprintLoading;
   $('personal-blueprint-apply').disabled=!canPlace||!personalBlueprintPreview||blocked||personalBlueprintBusy;
   $('personal-blueprint-cancel').disabled=!personalBlueprintPreview||personalBlueprintBusy;
   $('personal-blueprint-resume').hidden=!pending;
   $('personal-blueprint-resume').disabled=!canPlace||personalBlueprintBusy||Boolean(pending?.invalid);
+  const verification=$('personal-blueprint-verification');
+  verification.textContent=!selected?'Select a blueprint version to view its server placement record.':personalBlueprintVersionLoading?'Loading the selected version record…':!selectedVersion?'The selected version record is unavailable. Refresh blueprints to try again.':
+    selectedVersion.verificationEvidence.length?'Version '+selectedVersion.version+': '+selectedVersion.verificationEvidence.length+' server-confirmed placement'+(selectedVersion.verificationEvidence.length===1?'':'s')+'.':
+    'No server-confirmed placements for version '+selectedVersion.version+'.';
   let message=personalBlueprintMessage;
   if(pending?.invalid)message+=' Recovery data is unavailable; inspect the world before another placement.';
   else if(pending)message+=' A placement outcome is unresolved; resume the same operation before starting another.';
   $('personal-blueprint-message').textContent=message;
+}
+async function refreshPersonalBlueprintVersions(blueprintId=selectedPersonalBlueprintId,preferredVersion=null){
+  const ownerId=personalBlueprintOwnerId,worldId=personalBlueprintWorldId,generation=worldConnectionGeneration;
+  if(!ownerId||!worldId||!personalBlueprints.some(item=>item.id===blueprintId))return false;
+  const sequence=++personalBlueprintVersionReadSequence;personalBlueprintVersionLoading=true;personalBlueprintVersions=[];
+  personalBlueprintVersionsBlueprintId=null;personalBlueprintVersionsCurrent=0;personalBlueprintMessage='Loading blueprint versions…';renderPersonalBlueprints();
+  const current=()=>sequence===personalBlueprintVersionReadSequence&&personalBlueprintContextIsCurrent(ownerId,worldId,generation)&&personalBlueprints.some(item=>item.id===blueprintId);
+  try{
+    const result=await request('/blueprints/'+blueprintId+'/versions');
+    if(!current())return false;
+    if(!validPersonalBlueprintVersions(result,blueprintId))throw new Error('invalid blueprint versions response');
+    personalBlueprintVersions=result.versions;personalBlueprintVersionsBlueprintId=blueprintId;personalBlueprintVersionsCurrent=result.currentVersion;
+    selectedPersonalBlueprintVersion=Number.isSafeInteger(preferredVersion)&&result.versions.some(item=>item.version===preferredVersion)?preferredVersion:result.currentVersion;
+    return true;
+  }catch{
+    if(current())personalBlueprintMessage='Blueprint versions could not be loaded. Refresh to try again.';
+    return false;
+  }finally{
+    if(current()){personalBlueprintVersionLoading=false;renderPersonalBlueprints();}
+  }
 }
 async function refreshPersonalBlueprints(){
   const ownerId=personalBlueprintOwnerId,worldId=personalBlueprintWorldId,generation=worldConnectionGeneration;
@@ -1779,8 +1831,11 @@ async function refreshPersonalBlueprints(){
     const result=await request('/blueprints');
     if(!current())return false;
     if(!Array.isArray(result?.blueprints)||!result.blueprints.every(item=>validPersonalBlueprint(item,ownerId,worldId)))throw new Error('invalid blueprint response');
+    const preferredVersion=selectedPersonalBlueprintVersion;
     personalBlueprints=result.blueprints;
-    if(!personalBlueprints.some(item=>item.id===selectedPersonalBlueprintId))selectedPersonalBlueprintId=null;
+    if(!personalBlueprints.some(item=>item.id===selectedPersonalBlueprintId)){
+      selectedPersonalBlueprintId=null;personalBlueprintVersions=[];personalBlueprintVersionsBlueprintId=null;personalBlueprintVersionsCurrent=0;selectedPersonalBlueprintVersion=1;
+    }else await refreshPersonalBlueprintVersions(selectedPersonalBlueprintId,preferredVersion);
     personalBlueprintLoadAttempted=true;personalBlueprintMessage=personalBlueprints.length?'Saved blueprints loaded from this world.':'No saved blueprints yet.';
     return true;
   }catch{
@@ -1826,7 +1881,7 @@ function validPersonalBlueprintPreview(result,blueprint,input){
 }
 function showPersonalBlueprintPreview(value,blueprint,ownerId,worldId,generation){
   clearPersonalBlueprintPreview();
-  const session={blueprintId:blueprint.id,memberCount:blueprint.members.length,worldId,ownerId,generation,catalogVersion:value.preview.catalogVersion,
+  const session={blueprintId:blueprint.id,blueprintVersion:blueprint.version,memberCount:blueprint.members.length,worldId,ownerId,generation,catalogVersion:value.preview.catalogVersion,
     apply:value.apply,meshes:[],lampIds:[]};
   personalBlueprintPreview=session;
   try{
@@ -1847,20 +1902,37 @@ function showPersonalBlueprintPreview(value,blueprint,ownerId,worldId,generation
 }
 async function saveSelectedPersonalBlueprint(){
   const ids=[...selectedIds],ownerId=personalBlueprintOwnerId,worldId=personalBlueprintWorldId,generation=worldConnectionGeneration;
-  const state=worldState,objects=ids.map(id=>objectData.get(id));
-  if(personalBlueprintBusy||personalBlueprintLoading||!ownerId||!worldId||!['builder','admin'].includes(personalBlueprintRole)||
+  const state=worldState,objects=ids.map(id=>objectData.get(id)),selected=personalBlueprints.find(item=>item.id===selectedPersonalBlueprintId)||null;
+  if(personalBlueprintBusy||personalBlueprintLoading||personalBlueprintVersionLoading||!ownerId||!worldId||!['builder','admin'].includes(personalBlueprintRole)||
      state?.me?.id!==ownerId||state?.worldId!==worldId||!Number.isSafeInteger(state?.catalogVersion)||state.catalogVersion<1||
      !Number.isSafeInteger(state?.revision)||state.revision<0||ids.length<1||ids.length>32||
-     objects.length!==ids.length||objects.some(object=>object?.ownerId!==ownerId))return false;
-  personalBlueprintBusy=true;personalBlueprintMessage='Saving the selected group privately…';renderPersonalBlueprints();
+     objects.length!==ids.length||objects.some(object=>object?.ownerId!==ownerId)||
+     (selected&&(personalBlueprintVersionsBlueprintId!==selected.id||!Number.isSafeInteger(personalBlueprintVersionsCurrent))))return false;
+  const expectedBlueprintVersion=personalBlueprintVersionsCurrent;
+  personalBlueprintBusy=true;personalBlueprintMessage=selected?'Saving a new version of the selected blueprint…':'Saving the selected group privately…';renderPersonalBlueprints();
   try{
-    const result=await request('/blueprints','POST',{worldId,catalogVersion:state.catalogVersion,expectedRevision:state.revision,objectIds:ids});
+    const route=selected?'/blueprints/'+selected.id+'/versions':'/blueprints';
+    const body={worldId,catalogVersion:state.catalogVersion,expectedRevision:state.revision,...(selected?{expectedBlueprintVersion}:{}),objectIds:ids};
+    const result=await request(route,'POST',body);
     if(!personalBlueprintContextIsCurrent(ownerId,worldId,generation))return false;
     if(result?.blueprintRefused){personalBlueprintMessage=personalBlueprintRefusalMessage(result.error);return false;}
-    if(!validPersonalBlueprint(result,ownerId,worldId))throw new Error('invalid blueprint response');
-    personalBlueprints=[result,...personalBlueprints.filter(item=>item.id!==result.id)];selectedPersonalBlueprintId=result.id;
-    personalBlueprintLoadAttempted=true;personalBlueprintMessage='Blueprint saved privately on the server.';
-    return true;
+    let blueprintId,version;
+    if(selected){
+      if(!personalBlueprintExact(result,['blueprintId','version','sourceRevision','requiredCapabilities','members'])||result.blueprintId!==selected.id||
+         result.version!==expectedBlueprintVersion+1||!Number.isSafeInteger(result.sourceRevision)||result.sourceRevision!==state.revision||
+         !Array.isArray(result.requiredCapabilities)||!Array.isArray(result.members)||result.members.length!==ids.length||!result.members.every(validPersonalBlueprintMember))
+        throw new Error('invalid blueprint version response');
+      blueprintId=selected.id;version=result.version;
+    }else{
+      if(!validPersonalBlueprint(result,ownerId,worldId))throw new Error('invalid blueprint response');
+      personalBlueprints=[result,...personalBlueprints.filter(item=>item.id!==result.id)];blueprintId=result.id;version=result.version;
+    }
+    selectedPersonalBlueprintId=blueprintId;selectedPersonalBlueprintVersion=version;personalBlueprintLoadAttempted=true;
+    const versionsLoaded=await refreshPersonalBlueprintVersions(blueprintId,version);
+    if(personalBlueprintContextIsCurrent(ownerId,worldId,generation))personalBlueprintMessage=versionsLoaded?
+      (selected?'New blueprint version saved privately on the server.':'Blueprint saved privately on the server.'):
+      'The save was accepted; refresh the version record before previewing it.';
+    return versionsLoaded;
   }catch{
     if(personalBlueprintContextIsCurrent(ownerId,worldId,generation))personalBlueprintMessage='The save outcome could not be confirmed. Refresh the list before trying again.';
     return false;
@@ -1870,8 +1942,11 @@ async function saveSelectedPersonalBlueprint(){
 }
 async function previewPersonalBlueprintPlacement(event){
   event.preventDefault();
-  const blueprint=personalBlueprints.find(item=>item.id===selectedPersonalBlueprintId),ownerId=personalBlueprintOwnerId,worldId=personalBlueprintWorldId,generation=worldConnectionGeneration;
-  if(personalBlueprintBusy||personalBlueprintLoading||readPendingPersonalBlueprint()||!blueprint||!worldState||!['builder','admin'].includes(personalBlueprintRole)||
+  const savedBlueprint=personalBlueprints.find(item=>item.id===selectedPersonalBlueprintId),version=selectedPersonalBlueprintVersionRecord();
+  const blueprint=savedBlueprint&&version?{...savedBlueprint,version:version.version,sourceRevision:version.sourceRevision,
+    requiredCapabilities:version.requiredCapabilities,members:version.members}:null;
+  const ownerId=personalBlueprintOwnerId,worldId=personalBlueprintWorldId,generation=worldConnectionGeneration;
+  if(personalBlueprintBusy||personalBlueprintLoading||personalBlueprintVersionLoading||readPendingPersonalBlueprint()||!blueprint||!worldState||!['builder','admin'].includes(personalBlueprintRole)||
      worldState.me?.id!==ownerId||worldState.worldId!==worldId||!Number.isSafeInteger(worldState.catalogVersion))return false;
   const values=['x','y','z'].map(axis=>$('personal-blueprint-anchor-'+axis).value);
   if(values.some(value=>value===''||!Number.isFinite(Number(value))||Number(value)<-1000||Number(value)>1000)){
@@ -1920,7 +1995,12 @@ async function submitPendingPersonalBlueprint(pending,resuming=false){
     }
     if(!validPersonalBlueprintReceipt(result,pending))throw new Error('invalid placement receipt');
     clearPendingPersonalBlueprint(ownerId,worldId);clearPersonalBlueprintPreview();
-    personalBlueprintMessage='The complete group placement is confirmed.';
+    if(personalBlueprints.some(item=>item.id===pending.blueprintId)){
+      selectedPersonalBlueprintId=pending.blueprintId;selectedPersonalBlueprintVersion=pending.body.blueprintVersion;
+      const versionsLoaded=await refreshPersonalBlueprintVersions(pending.blueprintId,pending.body.blueprintVersion);
+      if(!personalBlueprintContextIsCurrent(ownerId,worldId,generation))return false;
+      personalBlueprintMessage=versionsLoaded?'The complete group placement is confirmed.':'The complete group placement is confirmed; its server version record could not be refreshed.';
+    }else personalBlueprintMessage='The complete group placement is confirmed.';
     return true;
   }catch{
     if(personalBlueprintContextIsCurrent(ownerId,worldId,generation))
@@ -1951,10 +2031,16 @@ function cancelPersonalBlueprintPlacement(){
   clearPersonalBlueprintPreview('Preview cancelled. No world change was sent.');
 }
 $('personal-blueprint-save').addEventListener('click',saveSelectedPersonalBlueprint);
-$('personal-blueprint-select').addEventListener('change',()=>{
+$('personal-blueprint-select').addEventListener('change',async()=>{
   selectedPersonalBlueprintId=personalBlueprints.some(item=>item.id===$('personal-blueprint-select').value)?$('personal-blueprint-select').value:null;
-  clearPersonalBlueprintPreview('Preview cleared because the selected blueprint changed.');
-  renderPersonalBlueprints();
+  selectedPersonalBlueprintVersion=1;personalBlueprintVersions=[];personalBlueprintVersionsBlueprintId=null;personalBlueprintVersionsCurrent=0;
+  clearPersonalBlueprintPreview('Preview cleared because the selected blueprint changed.');renderPersonalBlueprints();
+  if(selectedPersonalBlueprintId)await refreshPersonalBlueprintVersions(selectedPersonalBlueprintId);
+});
+$('personal-blueprint-version-select').addEventListener('change',()=>{
+  const version=Number($('personal-blueprint-version-select').value);
+  if(!personalBlueprintVersions.some(item=>item.version===version))return;
+  selectedPersonalBlueprintVersion=version;clearPersonalBlueprintPreview('Preview cleared because the blueprint version changed.');renderPersonalBlueprints();
 });
 $('personal-blueprint-form').addEventListener('submit',previewPersonalBlueprintPlacement);
 for(const id of ['personal-blueprint-anchor-x','personal-blueprint-anchor-y','personal-blueprint-anchor-z','personal-blueprint-rotation'])
