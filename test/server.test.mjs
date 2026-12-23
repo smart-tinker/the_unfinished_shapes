@@ -1238,8 +1238,7 @@ test('private blueprint preview and two atomic placements survive lost response 
  assert.equal(catalogSawPrivateData,false);
 });
 test('blueprint v2 stays private, checks direct Apply capabilities, and survives viewer replay and restart',async t=>{
- const viewerAliceToken='test-only-alice-viewer-token',testUsers={...users,[viewerAliceToken]:{id:'alice',role:'viewer'}};
- const f=await fixture(t,{users:testUsers});
+ const f=await fixture(t);
  let app=f.app,url=f.url;
  const read=(route,auth=token)=>fetch(url+route,{headers:{Authorization:'Bearer '+auth}}),
   post=(route,body,auth=token)=>fetch(url+route,{method:'POST',headers:{Authorization:'Bearer '+auth,'Content-Type':'application/json'},body:JSON.stringify(body)});
@@ -1288,14 +1287,23 @@ test('blueprint v2 stays private, checks direct Apply capabilities, and survives
  assert.equal(noCapability.status,409);assert.equal((await noCapability.json()).error,'unsupported_capability');
  assert.equal(await readFile(f.dataPath,'utf8'),beforeRefusedApply);
  const restored=await f.app.replaceCatalog(catalog.capabilities);
+ const viewerUsers={...users,[token]:{id:'alice',role:'viewer'}};
+ await app.shutdown();
+ app=await createWorldServer({dataPath:f.dataPath,users:viewerUsers,port:0});await app.start();
+ t.after(async()=>{if(app.listening)await app.shutdown();});
+ url='http://127.0.0.1:'+app.address().port;
  const viewerBefore=await readFile(f.dataPath,'utf8');
  const viewerApply=await post('/blueprints/'+blueprint.id+'/apply',{...noCapabilityBody,
-  operationId:'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb',catalogVersion:restored.catalogVersion},viewerAliceToken);
+  operationId:'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb',catalogVersion:restored.catalogVersion},token);
  assert.equal(viewerApply.status,403);assert.equal((await viewerApply.json()).error,'forbidden');
  assert.equal(await readFile(f.dataPath,'utf8'),viewerBefore);
- const viewerReplay=await post('/blueprints/'+blueprint.id+'/apply',firstPreview.apply,viewerAliceToken);
+ const viewerReplay=await post('/blueprints/'+blueprint.id+'/apply',firstPreview.apply,token);
  assert.equal(viewerReplay.status,200);assert.deepEqual(await viewerReplay.json(),firstReceipt);
  assert.equal(await readFile(f.dataPath,'utf8'),viewerBefore);
+ await app.shutdown();
+ app=await createWorldServer({dataPath:f.dataPath,users,port:0});await app.start();
+ t.after(async()=>{if(app.listening)await app.shutdown();});
+ url='http://127.0.0.1:'+app.address().port;
  const secondPreviewResponse=await post('/blueprints/'+blueprint.id+'/preview',{
   worldId:catalog.worldId,catalogVersion:restored.catalogVersion,blueprintVersion:2,anchor:{x:20,y:0,z:20},rotation:90});
  assert.equal(secondPreviewResponse.status,200);const secondPreview=await secondPreviewResponse.json();

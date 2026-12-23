@@ -91,7 +91,7 @@ export async function createWorldServer({dataPath, users, host = '127.0.0.1', po
   try {
     const saved = JSON.parse(await readFile(dataPath,'utf8'));
     state = migrateWorld(saved);
-    persistStartup = saved.version !== 5 || state.catalogVersion !== saved.catalogVersion;
+    persistStartup = saved.version !== 6 || state.catalogVersion !== saved.catalogVersion;
   } catch (error) { if (error.code === 'ENOENT') { state = emptyWorld(); persistStartup = true; } else throw error; }
   let queue = Promise.resolve();
   const limits = new Map();

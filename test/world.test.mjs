@@ -691,10 +691,11 @@ test('blueprint v2 appends an immutable snapshot and returns version-scoped plac
  const copy=applyBlueprintPlacement(v1.state,builder,v1.result,{operationId:'11111111-1111-4111-8111-111111111111',
   worldId:state.worldId,catalogVersion:state.catalogVersion,blueprintVersion:1,anchor:{x:10,y:0,z:10},rotation:0});
  const oldCopy=copy.result.objectIds.map(id=>copy.state.objects.find(object=>object.id===id));
- const extra=applyCommand(copy.state,builder,{type:'build',objectType:'block',position:{x:4,y:0,z:0}}).state.objects.at(-1);
- const beforeV1=structuredClone(copy.state.blueprints[0]);
- const v2=createWorldBlueprintVersion(copy.state,builder,copy.state.blueprints[0],{
-  worldId:state.worldId,catalogVersion:state.catalogVersion,expectedRevision:copy.state.revision,
+ const withExtra=applyCommand(copy.state,builder,{type:'build',objectType:'block',position:{x:4,y:0,z:0}});
+ const extra=withExtra.state.objects.at(-1);
+ const beforeV1=structuredClone(withExtra.state.blueprints[0]);
+ const v2=createWorldBlueprintVersion(withExtra.state,builder,withExtra.state.blueprints[0],{
+  worldId:state.worldId,catalogVersion:state.catalogVersion,expectedRevision:withExtra.state.revision,
   expectedBlueprintVersion:1,objectIds:[...built.result.objects.map(object=>object.id),extra.id]});
  assert.equal(v2.result.version,2);assert.equal(v2.result.members.length,3);
  assert.deepEqual(v2.state.blueprints[0].members,beforeV1.members);
