@@ -781,30 +781,13 @@ await withSmokeCleanup(async () => {
   await bob.page.locator('#personal-blueprint-refresh').click();
   await bob.page.waitForFunction(() => document.querySelector('#personal-blueprint-count').textContent === '0 saved');
 
-  async function moveAliceTo(x) {
-    let moved;
-    for (let attempt = 0; attempt < 32; attempt++) {
-      const current = await state();
-      const position = current.players.find(player => player.id === 'alice').position;
-      if (position.x === x && position.y === 0 && position.z === 0) {
-        moved = { revision: current.revision, position };
-        break;
-      }
-      moved = await worldCommand('alice', { type: 'move', position: { x, y: 0, z: 0 } });
-      if (moved.position.x === x && moved.position.y === 0 && moved.position.z === 0) break;
-    }
-    assert.ok(moved && moved.position.x === x && moved.position.y === 0 && moved.position.z === 0, 'server movement reached the blueprint button interaction point');
-    await Promise.all(clients.map(client => client.page.waitForFunction(revision => Number(document.querySelector('#revision').textContent.split(' ')[1]) >= revision, moved.revision)));
-    return moved;
-  }
-
   const blueprintPlacements = [];
-  async function placeBlueprintCopy(rotation, anchorX) {
+  async function placeBlueprintCopy(rotation, anchorX, anchorZ) {
     const anchorY = 1;
     await alice.page.locator('#personal-blueprint-version-select').selectOption('1');
     await alice.page.locator('#personal-blueprint-anchor-x').fill(String(anchorX));
     await alice.page.locator('#personal-blueprint-anchor-y').fill(String(anchorY));
-    await alice.page.locator('#personal-blueprint-anchor-z').fill('0');
+    await alice.page.locator('#personal-blueprint-anchor-z').fill(String(anchorZ));
     await alice.page.locator('#personal-blueprint-rotation').selectOption(String(rotation));
     const beforePlacement = await state();
     await alice.page.locator('#personal-blueprint-preview').click();
@@ -821,6 +804,9 @@ await withSmokeCleanup(async () => {
     const button = created.find(object => object.type === 'button');
     const targetLamp = created.find(object => object.type === 'lamp');
     assert.ok(button && targetLamp);
+    const alicePosition = placedState.players.find(player => player.id === 'alice').position;
+    for (const object of created) assert.ok(Math.hypot(alicePosition.x - object.position.x, alicePosition.y - object.position.y, alicePosition.z - object.position.z) <= 3 + 1e-7,
+      'Alice is within the server interaction range of each copied object');
     assert.notEqual(button.id, sourceButton.id);
     assert.notEqual(targetLamp.id, sourceLamp.id);
     assert.notEqual(button.id, targetLamp.id);
@@ -828,14 +814,14 @@ await withSmokeCleanup(async () => {
     assert.equal(targetLamp.ownerId, 'alice');
     assert.equal(button.targetId, null);
     assert.deepEqual(button.rule, { lampId: targetLamp.id, durationSeconds: 10, enabled: true });
-    assert.deepEqual(button.position, { x: anchorX, y: anchorY, z: 0 });
+    assert.deepEqual(button.position, { x: anchorX, y: anchorY, z: anchorZ });
     const sourceDx = sourceLamp.position.x - sourceButton.position.x;
     const sourceDz = sourceLamp.position.z - sourceButton.position.z;
     const expectedOffset = rotation === 0 ? { x: sourceDx, z: sourceDz } : { x: -sourceDz, z: sourceDx };
     assert.deepEqual(targetLamp.position, {
       x: anchorX + expectedOffset.x,
       y: anchorY + sourceLamp.position.y - sourceButton.position.y,
-      z: expectedOffset.z,
+      z: anchorZ + expectedOffset.z,
     }, 'placement preserves the internal link and applies the selected rotation');
     await Promise.all(clients.map(client => client.page.waitForFunction(revision => Number(document.querySelector('#revision').textContent.split(' ')[1]) >= revision, placedState.revision)));
     const bobPlacement = await state('bob');
@@ -854,10 +840,10 @@ await withSmokeCleanup(async () => {
     return placement;
   }
 
-  const zeroDegreeCopy = await placeBlueprintCopy(0, -6);
+  const zeroDegreeCopy = await placeBlueprintCopy(0, 0, 0);
   let blueprintCopySnapshot;
   let blueprintEvidenceVersionOne;
-  const ninetyDegreeCopy = await placeBlueprintCopy(90, 6);
+  const ninetyDegreeCopy = await placeBlueprintCopy(90, 2, -1);
   const blueprintEvidenceResponse = await blueprintRead('alice', personalBlueprintId);
   assert.equal(blueprintEvidenceResponse.status, 200);
   blueprintEvidenceVersionOne = structuredClone((await blueprintEvidenceResponse.json()).versions.find(version => version.version === 1).verificationEvidence);
@@ -866,7 +852,6 @@ await withSmokeCleanup(async () => {
   const blueprintCopyIds = blueprintCopies.flatMap(copy => [copy.button.id, copy.lamp.id]);
   assert.equal(new Set(blueprintCopyIds).size, 4, 'each placement has independent object IDs');
   for (const copy of blueprintCopies) {
-    await moveAliceTo(copy.lamp.position.x);
     await select(alice, copy.lamp);
     await alice.page.waitForFunction(() => !document.querySelector('#edit-lamp-off').disabled);
     await alice.page.locator('#edit-lamp-off').click();
@@ -876,7 +861,6 @@ await withSmokeCleanup(async () => {
   assert.equal((await state()).objects.find(object => object.id === sourceLamp.id)?.on, false);
 
   async function useBlueprintCopy(copy, otherCopy, label) {
-    await moveAliceTo(copy.button.position.x);
     await select(alice, copy.button);
     await alice.page.waitForFunction(() => {
       const button = document.querySelector('#edit-use-button');
@@ -942,7 +926,6 @@ await withSmokeCleanup(async () => {
   const afterVersionTwoState = await state();
   assert.deepEqual(blueprintCopyIds.map(id => afterVersionTwoState.objects.find(object => object.id === id)), blueprintCopySnapshot,
     'saving version 2 leaves the existing version 1 copies unchanged');
-  await moveAliceTo(2);
   await select(alice,completedTimerState.objects.find(object=>object.id===timerButton.id));
   await alice.page.locator('#remove').click();
   await alice.page.waitForFunction(()=>document.querySelector('#world-message').textContent.includes('removed'));
