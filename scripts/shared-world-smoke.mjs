@@ -12,8 +12,8 @@ import { selectObject } from './ui-acceptance.mjs';
 import { safeJumpTrace } from './shared-world-trace.mjs';
 
 const dir = await mkdtemp(path.join(os.tmpdir(), 'tus-shared-'));
-const tokens = { alice: randomBytes(24).toString('hex'), bob: randomBytes(24).toString('hex') };
-const users = Object.fromEntries(Object.entries(tokens).map(([id, token]) => [token, { id, role: 'builder' }]));
+const tokens = { alice: randomBytes(24).toString('hex'), bob: randomBytes(24).toString('hex'), admin: randomBytes(24).toString('hex') };
+const users = Object.fromEntries(Object.entries(tokens).map(([id, token]) => [token, { id, role: id === 'admin' ? 'admin' : 'builder' }]));
 const dataPath = path.join(dir, 'world.json');
 const clients = [];
 let server, port, url;
@@ -520,6 +520,22 @@ async function close(client) {
 }
 await withSmokeCleanup(async () => {
   await startServer();
+  const adminHeaders = { Authorization: 'Bearer ' + tokens.admin, 'Content-Type': 'application/json' };
+  const catalogResponse = await fetch(url + '/catalog', { headers: adminHeaders, signal: AbortSignal.timeout(5000) });
+  assert.equal(catalogResponse.status, 200);
+  const catalog = await catalogResponse.json(), lampCapability = catalog.capabilities.find(item => item.id === 'lamp');
+  assert.ok(lampCapability);
+  assert.equal(lampCapability.actions.includes('build'), false, 'lamp/build is unavailable before activation');
+  const activationResponse = await fetch(url + '/capabilities/activate', { method: 'POST', headers: adminHeaders,
+    body: JSON.stringify({ operationId: '00000000-0000-4000-8000-000000000120', worldId: catalog.worldId,
+      catalogVersion: catalog.catalogVersion, capabilityId: 'lamp', action: 'build', actionVersion: 1 }), signal: AbortSignal.timeout(5000) });
+  assert.equal(activationResponse.status, 200);
+  const activeCatalogResponse = await fetch(url + '/catalog', { headers: adminHeaders, signal: AbortSignal.timeout(5000) });
+  assert.equal(activeCatalogResponse.status, 200);
+  const activeCatalog = await activeCatalogResponse.json();
+  assert.equal(activeCatalog.worldId, catalog.worldId);
+  assert.equal(activeCatalog.catalogVersion, catalog.catalogVersion);
+  assert.equal(activeCatalog.capabilities.find(item => item.id === 'lamp')?.actions.includes('build'), true);
   const alice = await launch('alice'), bob = await launch('bob');
   await focus(alice);
   const ready = await waitForState(snapshot => ['alice', 'bob'].every(id => snapshot.players.some(player => player.id === id)), 'both clients to publish their initial position');

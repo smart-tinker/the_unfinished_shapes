@@ -331,10 +331,18 @@ test('scene snapshots preserve validated interaction state and stable button tar
 
 test('lamp scene context and agent preview preserve shared lighting defaults',async()=>{
  const dir=await mkdtemp(path.join(os.tmpdir(),'tus-lamp-preview-'));
- const token='lamp-builder-token-12345';
- const server=await createWorldServer({dataPath:path.join(dir,'world.json'),users:{[token]:{id:'alice',role:'builder'}}});
+ const token='lamp-builder-token-12345',adminToken='lamp-admin-token-12345';
+ const server=await createWorldServer({dataPath:path.join(dir,'world.json'),users:{[token]:{id:'alice',role:'builder'},[adminToken]:{id:'root',role:'admin'}}});
  await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));
  const connection={url:'http://127.0.0.1:'+server.address().port,token,connectionId:'alice-world'};
+ const adminHeaders={Authorization:'Bearer '+adminToken,'Content-Type':'application/json'};
+ const catalogResponse=await fetch(connection.url+'/catalog',{headers:adminHeaders});assert.equal(catalogResponse.status,200);
+ const catalog=await catalogResponse.json();
+ const activation=await fetch(connection.url+'/capabilities/activate',{method:'POST',headers:adminHeaders,body:JSON.stringify({
+  operationId:'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb',worldId:catalog.worldId,catalogVersion:catalog.catalogVersion,
+  capabilityId:'lamp',action:'build',actionVersion:1,
+ })});
+ assert.equal(activation.status,200);
  const session=gameTools.createGameToolSession(connection),threadId='lamp-preview';
  const design={objectType:'lamp',position:{x:2,y:1,z:0},size:{x:1,y:2,z:1},color:'#ffcc66'};
  try{

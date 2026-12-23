@@ -1,12 +1,17 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {emptyWorld,applyCommand,applyWorldActions,applyBlueprintPlacement,createWorldBlueprint,createWorldBlueprintVersion,previewBlueprintPlacement,validateWorld,migrateWorld,validateCatalog,worldCatalog,worldSchema,previewWorldAction,applyWorldAction,mechanics} from '../src/world.mjs';
+import {emptyWorld,applyCommand,applyWorldActions,applyBlueprintPlacement,createWorldBlueprint,createWorldBlueprintVersion,previewBlueprintPlacement,validateWorld,migrateWorld,validateCatalog,worldCatalog,worldSchema,previewWorldAction,applyWorldAction,activateWorldCapability,mechanics} from '../src/world.mjs';
 const builder={id:'alice',role:'builder'};
 const build={type:'build',objectType:'block',position:{x:0,y:1,z:0}};
+function activeLampWorld(state=emptyWorld()) {
+ if(worldCatalog(state).capabilities.find(entry=>entry.id==='lamp').actions.includes('build'))return state;
+ return activateWorldCapability(state,{id:'root',role:'admin'},{operationId:'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa',
+  worldId:state.worldId,catalogVersion:state.catalogVersion,capabilityId:'lamp',action:'build',actionVersion:1}).state;
+}
 
 test('version-three worlds have distinct persisted identity and migrate legacy mechanics without loss',()=>{
  const first=emptyWorld(),second=emptyWorld();
- assert.equal(first.version,6);assert.equal(first.catalogVersion,1);assert.deepEqual(first.projects,[]);assert.deepEqual(first.blueprints,[]);assert.notEqual(first.worldId,second.worldId);
+ assert.equal(first.version,7);assert.equal(first.catalogVersion,1);assert.deepEqual(first.projects,[]);assert.deepEqual(first.blueprints,[]);assert.deepEqual(first.activations,[]);assert.notEqual(first.worldId,second.worldId);
  assert.deepEqual(first.catalog.map(item=>item.id),mechanics);
  const objects=[
   ...['block','bridge','port','door','gate','button','lamp'].map(objectType=>({objectType,position:{x:0,y:1,z:0},size:{x:2,y:2,z:2},color:'#123456'})),
@@ -15,11 +20,11 @@ test('version-three worlds have distinct persisted identity and migrate legacy m
   {objectType:'stairs',position:{x:0,y:1,z:0},size:{x:8,y:2,z:4},color:'#123456',direction:'east'},
   {objectType:'ramp',position:{x:0,y:1,z:0},size:{x:4,y:2,z:8},color:'#123456',direction:'north'},
  ];
- const world=applyCommand(first,builder,{type:'build_group',objects}).state;
+ const world=applyCommand(activeLampWorld(first),builder,{type:'build_group',objects}).state;
  const withPlayer=applyCommand(world,builder,{type:'move',position:{x:3,y:0,z:4}}).state;
  const legacy={...withPlayer,version:1};delete legacy.worldId;delete legacy.catalogVersion;delete legacy.catalog;
  const migrated=migrateWorld(legacy);
- assert.equal(migrated.version,6);assert.equal(migrated.catalogVersion,1);assert.deepEqual(migrated.projects,[]);assert.deepEqual(migrated.blueprints,[]);assert.notEqual(migrated.worldId,first.worldId);
+ assert.equal(migrated.version,7);assert.equal(migrated.catalogVersion,1);assert.deepEqual(migrated.projects,[]);assert.deepEqual(migrated.blueprints,[]);assert.equal(migrated.activations.length,1);assert.equal(migrated.activations[0].capabilityId,'lamp');assert.equal(migrated.activations[0].revision,migrated.revision);assert.notEqual(migrated.worldId,first.worldId);
  assert.equal(migrated.revision,withPlayer.revision);assert.deepEqual(migrated.objects,withPlayer.objects);
  assert.deepEqual(migrated.players,withPlayer.players);assert.deepEqual(migrated.lighting,withPlayer.lighting);
  assert.equal(migrateWorld(migrated).worldId,migrated.worldId);validateWorld(migrated);
@@ -33,6 +38,9 @@ test('catalog schemas and previews preserve mechanic-specific fields and do not 
  const sign=worldSchema(world,{...binding,capabilityId:'sign'});
  assert.deepEqual(sign.inputSchema.required,['position','size','color','text']);
  const beacon=worldSchema(world,{...binding,capabilityId:'beacon'});
+ assert.deepEqual(worldCatalog(world).activations,[]);
+ assert.equal(worldCatalog(world).capabilities.find(entry=>entry.id==='lamp').actions.includes('build'),false);
+ assert.throws(()=>worldSchema(world,{...binding,capabilityId:'lamp'}),{code:'capability_not_activated'});
  assert.deepEqual(beacon.inputSchema.required,['position','size','color','name']);
  const action={...binding,capabilityId:'stairs',input:{position:{x:0,y:1,z:0},size:{x:8,y:2,z:4},color:'#123456',direction:'east'}};
  const preview=previewWorldAction(world,builder,action);
@@ -45,6 +53,33 @@ test('catalog schemas and previews preserve mechanic-specific fields and do not 
  assert.throws(()=>previewWorldAction(world,builder,{...action,input:{...action.input,ownerId:'bob'}}),{code:'schema_mismatch'});
  assert.throws(()=>previewWorldAction(world,{id:'viewer',role:'viewer'},action),{code:'forbidden'});
 });
+test('lamp build catalog action is unavailable until activation and keeps its catalog version',()=>{
+ const world=emptyWorld(),admin={id:'root',role:'admin'};
+ const lamp={worldId:world.worldId,catalogVersion:world.catalogVersion,capabilityId:'lamp',action:'build'};
+ assert.equal(worldCatalog(world).capabilities.find(entry=>entry.id==='lamp').actions.includes('build'),false);
+ assert.throws(()=>worldSchema(world,lamp),{code:'capability_not_activated'});
+ assert.throws(()=>applyCommand(world,builder,{type:'build',objectType:'lamp',position:{x:0,y:1,z:0},size:{x:.5,y:2,z:.5}}),{code:'capability_not_activated'});
+ const update=activateWorldCapability(world,admin,{operationId:'55555555-5555-4555-8555-555555555555',...lamp,actionVersion:1});
+ assert.equal(update.state.catalogVersion,world.catalogVersion);
+ assert.equal(worldCatalog(update.state).capabilities.find(entry=>entry.id==='lamp').actions.includes('build'),true);
+ assert.equal(worldSchema(update.state,lamp).actionVersion,1);
+ const preview=previewWorldAction(update.state,{id:'alice',role:'builder'},
+  {...lamp,input:{position:{x:0,y:1,z:0},size:{x:.5,y:2,z:.5},color:'#123456'}});
+ assert.equal(preview.preview.objectType,'lamp');assert.equal(update.state.objects.length,0);
+ assert.equal(applyCommand(update.state,builder,{type:'build',objectType:'lamp',position:{x:0,y:1,z:0},size:{x:.5,y:2,z:.5}}).result.object.type,'lamp');
+});
+
+test('v6 migration keeps the catalog version and existing lamp build access',()=>{
+ const source={...emptyWorld(),version:6,catalogVersion:23,revision:0,objects:[
+  {id:'legacy-lamp',type:'lamp',position:{x:1,y:0,z:0},size:{x:.5,y:2,z:.5},color:'#123456',ownerId:'alice',
+   blocksMovement:false,supportsPlayer:false,on:false,intensity:2,range:8,usePolicy:'owner_admin',version:3},
+ ]};
+ const migrated=migrateWorld(source);
+ assert.equal(migrated.version,7);assert.equal(migrated.catalogVersion,23);assert.equal(migrated.revision,0);
+ assert.deepEqual(migrated.objects,source.objects);assert.equal(migrated.activations.length,1);assert.equal(migrated.activations[0].revision,0);
+ assert.equal(worldCatalog(migrated).capabilities.find(entry=>entry.id==='lamp').actions.includes('build'),true);
+});
+
 test('legacy default catalog gains the button action once while a custom catalog is preserved',()=>{
  const world=emptyWorld();world.version=4;delete world.blueprints;world.catalogVersion=1;world.revision=3;
  const legacy={...world,catalog:world.catalog.map(({id})=>({id,actions:['build']}))};
@@ -55,11 +90,11 @@ test('legacy default catalog gains the button action once while a custom catalog
  const custom={...legacy,catalogVersion:7,catalog:[{id:'button',actions:['build']},{id:'lamp',actions:['build']}]};
  const preserved=migrateWorld(custom);
  assert.deepEqual(preserved.catalog,custom.catalog);assert.equal(preserved.catalogVersion,7);
- assert.equal(preserved.version,6);assert.deepEqual(preserved.blueprints,[]);
+ assert.equal(preserved.version,7);assert.deepEqual(preserved.blueprints,[]);assert.equal(preserved.activations.length,1);
 });
 
 test('button lamp rule uses a typed catalog preview and remains outside project Apply',()=>{
- let state=emptyWorld();
+ let state=activeLampWorld();
  state=applyCommand(state,builder,{type:'build',objectType:'lamp',position:{x:1,y:0,z:0},size:{x:.5,y:.5,z:.5}}).state;
  state=applyCommand(state,builder,{type:'build',objectType:'button',position:{x:0,y:0,z:0},size:{x:.5,y:.5,z:.25}}).state;
  const button=state.objects.find(object=>object.type==='button'),lamp=state.objects.find(object=>object.type==='lamp');
@@ -98,8 +133,8 @@ test('version two migration preserves its world identity and all existing shared
  const v2=emptyWorld();v2.version=2;delete v2.projects;
  v2.revision=4;v2.objects=[{id:'legacy',type:'port',position:{x:1,y:0,z:2},size:{x:12,y:1,z:8},color:'#abcdef',ownerId:'alice',blocksMovement:true,supportsPlayer:true}];
  const migrated=migrateWorld(v2);
- assert.equal(migrated.version,6);assert.equal(migrated.worldId,v2.worldId);assert.equal(migrated.catalogVersion,v2.catalogVersion);
- assert.equal(migrated.revision,4);assert.deepEqual(migrated.objects,v2.objects);assert.deepEqual(migrated.projects,[]);assert.deepEqual(migrated.blueprints,[]);
+ assert.equal(migrated.version,7);assert.equal(migrated.worldId,v2.worldId);assert.equal(migrated.catalogVersion,v2.catalogVersion);
+ assert.equal(migrated.revision,4);assert.deepEqual(migrated.objects,v2.objects);assert.deepEqual(migrated.projects,[]);assert.deepEqual(migrated.blueprints,[]);assert.equal(migrated.activations.length,1);assert.equal(migrated.activations[0].catalogVersion,v2.catalogVersion);assert.equal(migrated.activations[0].revision,v2.revision);assert.equal(worldCatalog(migrated).capabilities.find(item=>item.id==='lamp').actions.includes('build'),true);
 });
 test('catalog validation rejects malformed and duplicate capabilities',()=>{
  const catalog=emptyWorld().catalog;
@@ -557,7 +592,7 @@ test('legacy worlds receive the previous daylight values without changing saved 
 });
 
 test('lamps are bounded, persistent world objects with explicit versioned access-controlled state',()=>{
- let state=emptyWorld();
+ let state=activeLampWorld();
  const built=applyCommand(state,builder,{type:'build',objectType:'lamp',position:{x:1,y:.5,z:0},size:{x:.5,y:.5,z:.5}});
  state=built.state;
  const lamp=built.result.object;
@@ -581,7 +616,7 @@ test('lamps are bounded, persistent world objects with explicit versioned access
 });
 
 test('lamp owner_admin access denies nearby nonowners and allows a nearby admin',()=>{
- const built=applyCommand(emptyWorld(),builder,{type:'build',objectType:'lamp',position:{x:1,y:.5,z:0},size:{x:.5,y:.5,z:.5}});
+ const built=applyCommand(activeLampWorld(),builder,{type:'build',objectType:'lamp',position:{x:1,y:.5,z:0},size:{x:.5,y:.5,z:.5}});
  const lamp=built.result.object, actors=[{id:'bob',role:'viewer'},{id:'carol',role:'builder'},{id:'root',role:'admin'}];
  const state=validateWorld({...built.state,players:actors.map(actor=>({id:actor.id,position:{x:0,y:0,z:0},velocityY:0}))});
  const command={type:'set_state',id:lamp.id,state:'off',expectedVersion:lamp.version}, before=structuredClone(state);
@@ -598,7 +633,7 @@ test('lamp owner_admin access denies nearby nonowners and allows a nearby admin'
 });
 
 test('lamp position and size edits require exact expected values',()=>{
- const built=applyCommand(emptyWorld(),builder,{type:'build',objectType:'lamp',position:{x:1,y:1,z:1},size:{x:.5,y:2,z:.5}});
+ const built=applyCommand(activeLampWorld(),builder,{type:'build',objectType:'lamp',position:{x:1,y:1,z:1},size:{x:.5,y:2,z:.5}});
  const lamp=built.result.object;
  assert.throws(()=>applyCommand(built.state,builder,{type:'update',id:lamp.id,position:{x:2,y:1,z:1}}),{code:'invalid_command'});
  assert.throws(()=>applyCommand(built.state,builder,{type:'update',id:lamp.id,size:{x:.75,y:2,z:.5}}),{code:'invalid_command'});
@@ -623,14 +658,14 @@ test('only an admin can set versioned world lighting within the documented range
 
 
 test('lamp interaction also checks the server-owned use range',()=>{
- const built=applyCommand(emptyWorld(),builder,{type:'build',objectType:'lamp',position:{x:0,y:.5,z:0},size:{x:.5,y:1,z:.5}});
+ const built=applyCommand(activeLampWorld(),builder,{type:'build',objectType:'lamp',position:{x:0,y:.5,z:0},size:{x:.5,y:1,z:.5}});
  const configured=applyCommand(built.state,builder,{type:'update',id:built.result.object.id,usePolicy:'all_players',expected:{usePolicy:'owner_admin'}});
  const far={...configured.state,players:[{id:'bob',position:{x:10,y:0,z:0},velocityY:0}]};
  assert.throws(()=>applyCommand(far,{id:'bob',role:'builder'},{type:'set_state',id:built.result.object.id,state:'off',expectedVersion:1}),{code:'out_of_range',status:403});
 });
 
 test('blueprint v1 copies internal button links with fresh IDs and rotated geometry',()=>{
- let state=emptyWorld();
+ let state=activeLampWorld();
  const designs=[
   {objectType:'door',position:{x:0,y:0,z:0},size:{x:2,y:3,z:.25},color:'#123456'},
   {objectType:'button',position:{x:1,y:0,z:0},size:{x:.5,y:.5,z:.25},color:'#123456'},
@@ -725,7 +760,7 @@ test('blueprint capture and placement fail closed for foreign sources, external 
  assert.throws(()=>createWorldBlueprint(state,builder,mixed),{code:'forbidden',status:403});
  assert.deepEqual(state,before);
  assert.throws(()=>createWorldBlueprint(state,{id:'alice',role:'viewer'},{...mixed,objectIds:[own.id]}),{code:'forbidden',status:403});
- let linked=emptyWorld();
+ let linked=activeLampWorld();
  linked=applyCommand(linked,builder,{type:'build_group',objects:[
   {objectType:'button',position:{x:0,y:0,z:0},size:{x:.5,y:.5,z:.25},color:'#123456'},
   {objectType:'lamp',position:{x:1,y:0,z:0},size:{x:.5,y:2,z:.5},color:'#123456'},
@@ -775,7 +810,7 @@ test('version-four migration preserves projects and world data while adding an e
   criteria:['Keep the placed block'],status:'active',revision:0,operations:[]};
  const legacy={...built.state,projects:[project],players:[{id:'alice',position:{x:2,y:0,z:3},velocityY:0}]};
  const migrated=migrateWorld(legacy);
- assert.equal(migrated.version,6);assert.equal(migrated.worldId,legacy.worldId);assert.equal(migrated.revision,legacy.revision);
+ assert.equal(migrated.version,7);assert.equal(migrated.worldId,legacy.worldId);assert.equal(migrated.revision,legacy.revision);
  assert.deepEqual(migrated.objects,legacy.objects);assert.deepEqual(migrated.players,legacy.players);
- assert.deepEqual(migrated.projects,legacy.projects);assert.deepEqual(migrated.blueprints,[]);
+ assert.deepEqual(migrated.projects,legacy.projects);assert.deepEqual(migrated.blueprints,[]);assert.equal(migrated.activations.length,1);assert.equal(migrated.activations[0].catalogVersion,migrated.catalogVersion);assert.equal(migrated.activations[0].revision,migrated.revision);
 });

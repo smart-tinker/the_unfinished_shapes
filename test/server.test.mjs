@@ -6,7 +6,9 @@ import {tmpdir} from 'node:os';
 import path from 'node:path';
 import {createWorldServer} from '../src/server.mjs';
 const token='test-only-alice-token';
-const users={[token]:{id:'alice',role:'builder'},'test-only-bob-token':{id:'bob',role:'viewer'}};
+const adminToken='test-only-world-admin-token';
+const users={[token]:{id:'alice',role:'builder'},'test-only-bob-token':{id:'bob',role:'viewer'},[adminToken]:{id:'world-admin',role:'admin'}};
+const activationUsers=users;
 const command={type:'build',objectType:'port',position:{x:1,y:0,z:1}};
 async function fixture(t, options={}) {
  const dir=await mkdtemp(path.join(tmpdir(),'shapes-test-')); const dataPath=path.join(dir,'world.json');
@@ -36,6 +38,14 @@ function managedClock(start=1000) {
  };
 }
 
+async function activateLamp(f) {
+ const catalog=await (await fetch(f.url+'/catalog',{headers:{Authorization:`Bearer ${adminToken}`}})).json();
+ if(catalog.capabilities.find(entry=>entry.id==='lamp')?.actions.includes('build'))return;
+ const response=await fetch(f.url+'/capabilities/activate',{method:'POST',headers:{Authorization:`Bearer ${adminToken}`,'Content-Type':'application/json'},
+  body:JSON.stringify({operationId:'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa',worldId:catalog.worldId,catalogVersion:catalog.catalogVersion,
+   capabilityId:'lamp',action:'build',actionVersion:1})});
+ assert.equal(response.status,200);
+}
 async function sendAndDropResponse(url,body,auth=token,route='/command'){
  await new Promise((resolve,reject)=>{
   const req=httpRequest(new URL(route,url),{method:'POST',headers:{Authorization:`Bearer ${auth}`,'Content-Type':'application/json'}},res=>{
@@ -51,7 +61,7 @@ test('new world identity is saved before listen and survives restart before a ga
  t.after(()=>rm(dir,{recursive:true,force:true}));
  const app=await createWorldServer({dataPath,users,port:0});t.after(async()=>{if(app.listening)await app.shutdown();});
  const savedBeforeListen=JSON.parse(await readFile(dataPath,'utf8'));
- assert.equal(savedBeforeListen.version,6);assert.equal(savedBeforeListen.catalogVersion,1);assert.deepEqual(savedBeforeListen.projects,[]);assert.deepEqual(savedBeforeListen.blueprints,[]);
+ assert.equal(savedBeforeListen.version,7);assert.equal(savedBeforeListen.catalogVersion,1);assert.deepEqual(savedBeforeListen.projects,[]);assert.deepEqual(savedBeforeListen.blueprints,[]);
  const worldId=savedBeforeListen.worldId;
  await app.start();
  const state=await (await fetch('http://127.0.0.1:'+app.address().port+'/state',{headers:{Authorization:'Bearer '+token}})).json();
@@ -71,8 +81,8 @@ test('legacy world migration is persisted before listen and preserves saved obje
  await writeFile(dataPath,JSON.stringify(legacy));
  const app=await createWorldServer({dataPath,users,port:0});t.after(async()=>{if(app.listening)await app.shutdown();});
  const migrated=JSON.parse(await readFile(dataPath,'utf8')),worldId=migrated.worldId;
- assert.equal(migrated.version,6);assert.equal(migrated.catalogVersion,1);assert.equal(migrated.revision,7);assert.deepEqual(migrated.projects,[]);assert.deepEqual(migrated.blueprints,[]);
- assert.deepEqual(migrated.objects,legacy.objects);assert.deepEqual(migrated.players,legacy.players);assert.deepEqual(migrated.lighting,legacy.lighting);
+ assert.equal(migrated.version,7);assert.equal(migrated.catalogVersion,1);assert.equal(migrated.revision,7);assert.deepEqual(migrated.projects,[]);assert.deepEqual(migrated.blueprints,[]);
+ assert.deepEqual(migrated.objects,legacy.objects);assert.deepEqual(migrated.players,legacy.players);assert.deepEqual(migrated.lighting,legacy.lighting);assert.equal(migrated.activations.length,1);assert.equal(migrated.activations[0].revision,7);
  await app.start();await app.shutdown();
  const restarted=await createWorldServer({dataPath,users,port:0});await restarted.start();
  t.after(async()=>{if(restarted.listening)await restarted.shutdown();});
@@ -87,7 +97,7 @@ test('version two migration is persisted before listen with identity and saved s
  const migratedServer=await createWorldServer({dataPath:f.dataPath,users,port:0});
  t.after(async()=>{if(migratedServer.listening)await migratedServer.shutdown();});
  const saved=JSON.parse(await readFile(f.dataPath,'utf8'));
- assert.equal(saved.version,6);assert.equal(saved.worldId,original.worldId);assert.equal(saved.revision,original.revision);assert.deepEqual(saved.blueprints,[]);
+ assert.equal(saved.version,7);assert.equal(saved.worldId,original.worldId);assert.equal(saved.revision,original.revision);assert.deepEqual(saved.blueprints,[]);
  assert.deepEqual(saved.objects,original.objects);assert.deepEqual(saved.projects,[]);
  await migratedServer.start();
  const projects=await (await fetch('http://127.0.0.1:'+migratedServer.address().port+'/projects',{headers:{Authorization:'Bearer '+token}})).json();
@@ -138,7 +148,11 @@ test('legacy default catalog migrates before listen and custom catalogs stay unc
  const url=`http://127.0.0.1:${app.address().port}`;
  const built=await fetch(url+'/command',{method:'POST',headers:{Authorization:`Bearer ${token}`,'Content-Type':'application/json'},
   body:JSON.stringify({type:'build',objectType:'block',position:{x:2,y:1,z:0},size:{x:2,y:2,z:2}})});
- assert.equal(built.status,200);await app.shutdown();
+ assert.equal(built.status,200);
+ await activateLamp({url});
+ const lampBuilt=await fetch(url+'/command',{method:'POST',headers:{Authorization:`Bearer ${token}`,'Content-Type':'application/json'},
+  body:JSON.stringify({type:'build',objectType:'lamp',position:{x:4,y:1,z:0},size:{x:.5,y:2,z:.5}})});
+ assert.equal(lampBuilt.status,200);await app.shutdown();
  const saved=JSON.parse(await readFile(dataPath,'utf8')),identity=saved.worldId,revision=saved.revision,objects=saved.objects;
  saved.version=4;delete saved.blueprints;saved.catalogVersion=1;saved.catalog=saved.catalog.map(({id})=>({id,actions:['build']}));
  await writeFile(dataPath,JSON.stringify(saved));
@@ -155,14 +169,132 @@ test('legacy default catalog migrates before listen and custom catalogs stay unc
  const customPath=path.join(dir,'custom.json');await writeFile(customPath,JSON.stringify(custom));
  const customApp=await createWorldServer({dataPath:customPath,users,port:0});
  t.after(async()=>{if(customApp.listening)await customApp.shutdown();});
- assert.deepEqual(JSON.parse(await readFile(customPath,'utf8')),{...custom,version:6,blueprints:[]});
+ const migratedCustom=JSON.parse(await readFile(customPath,'utf8'));
+  assert.equal(migratedCustom.version,7);assert.equal(migratedCustom.worldId,custom.worldId);assert.equal(migratedCustom.catalogVersion,12);
+  assert.deepEqual(migratedCustom.catalog,custom.catalog);assert.deepEqual(migratedCustom.objects,custom.objects);
+  assert.equal(migratedCustom.activations.length,1);assert.equal(migratedCustom.activations[0].catalogVersion,12);assert.equal(migratedCustom.activations[0].revision,custom.revision);
 });
 
+test('lamp build becomes available only in the activated world and replays after restart',async t=>{
+ const first=await fixture(t,{users:activationUsers}),second=await fixture(t,{users:activationUsers});
+ const read=(f,route,auth=token)=>fetch(f.url+route,{headers:{Authorization:'Bearer '+auth}}),
+  post=(f,route,body,auth=adminToken)=>fetch(f.url+route,{method:'POST',headers:{Authorization:'Bearer '+auth,'Content-Type':'application/json'},body:JSON.stringify(body)});
+ const [catalogA,catalogB]=await Promise.all([first,second].map(f=>read(f,'/catalog').then(r=>r.json())));
+ assert.equal(catalogA.catalogVersion,catalogB.catalogVersion);assert.notEqual(catalogA.worldId,catalogB.worldId);
+ for(const catalog of [catalogA,catalogB]) {
+  assert.deepEqual(catalog.activations,[]);
+  assert.equal(catalog.capabilities.find(entry=>entry.id==='lamp').actions.includes('build'),false);
+ }
+ const binding={worldId:catalogA.worldId,catalogVersion:catalogA.catalogVersion,capabilityId:'lamp',action:'build'};
+ const input={position:{x:1,y:1,z:0},size:{x:.5,y:2,z:.5},color:'#123456'};
+ const beforeA=await readFile(first.dataPath,'utf8'),beforeB=await readFile(second.dataPath,'utf8');
+ const initialState=await (await read(first,'/state')).json();
+ assert.equal(initialState.catalog.find(entry=>entry.id==='lamp').actions.includes('build'),false);
+ const inactiveSchema=await post(first,'/schema',binding);
+ assert.equal(inactiveSchema.status,409);assert.equal((await inactiveSchema.json()).error,'capability_not_activated');
+ const inactivePreview=await post(first,'/preview',{...binding,input});
+ assert.equal(inactivePreview.status,409);assert.equal((await inactivePreview.json()).error,'capability_not_activated');
+ const inactiveAction=await post(first,'/action',{...binding,input});
+ assert.equal(inactiveAction.status,409);assert.equal((await inactiveAction.json()).error,'capability_not_activated');
+ const inactiveCommand=await first.send({type:'build',objectType:'lamp',...input});
+ assert.equal(inactiveCommand.status,409);assert.equal((await inactiveCommand.json()).error,'capability_not_activated');
+ const inactiveGroup=await first.send({type:'build_group',objects:[{objectType:'block',...input},{objectType:'lamp',...input}]});
+ assert.equal(inactiveGroup.status,409);assert.equal((await inactiveGroup.json()).error,'capability_not_activated');
+ assert.equal(await readFile(first.dataPath,'utf8'),beforeA);
+ for (const auth of [token,'test-only-bob-token']) {
+  const response=await post(first,'/capabilities/activate',{...binding,actionVersion:1,operationId:'11111111-1111-4111-8111-111111111120'},auth);
+  assert.equal(response.status,403);assert.equal((await response.json()).error,'forbidden');
+  assert.equal(await readFile(first.dataPath,'utf8'),beforeA);
+ }
+ const operation={operationId:'11111111-1111-4111-8111-111111111120',...binding,actionVersion:1};
+ const wrongWorld=await post(second,'/capabilities/activate',operation);
+ assert.equal(wrongWorld.status,409);assert.equal((await wrongWorld.json()).error,'wrong_world');
+ assert.equal(await readFile(second.dataPath,'utf8'),beforeB);
+ const stale=await post(first,'/capabilities/activate',{...operation,catalogVersion:catalogA.catalogVersion+1});
+ const staleBody=await stale.json();assert.equal(stale.status,409);assert.equal(staleBody.error,'stale_version');
+ assert.match(staleBody.message,/requires catalog version 1/i);assert.equal(await readFile(first.dataPath,'utf8'),beforeA);
+ const wrongActionVersion=await post(first,'/capabilities/activate',{...operation,actionVersion:2});
+ const versionBody=await wrongActionVersion.json();assert.equal(wrongActionVersion.status,409);assert.equal(versionBody.error,'incompatible_action_version');
+ assert.match(versionBody.message,/lamp\/build requires action version 1/i);assert.equal(await readFile(first.dataPath,'utf8'),beforeA);
+ await sendAndDropResponse(first.url,operation,adminToken,'/capabilities/activate');
+ const committed=JSON.parse(await readFile(first.dataPath,'utf8'));
+ assert.equal(committed.version,7);assert.equal(committed.catalogVersion,catalogA.catalogVersion);assert.equal(committed.revision,1);assert.equal(committed.activations.length,1);
+ assert.equal(committed.activations[0].operationId,operation.operationId);assert.equal(committed.activations[0].catalogVersion,catalogA.catalogVersion);
+ const [activeA,activeB,stateA,stateB]=await Promise.all([
+  read(first,'/catalog').then(r=>r.json()),read(second,'/catalog').then(r=>r.json()),
+  read(first,'/state').then(r=>r.json()),read(second,'/state').then(r=>r.json()),
+ ]);
+ assert.equal(activeA.catalogVersion,catalogA.catalogVersion);assert.equal(activeA.capabilities.find(entry=>entry.id==='lamp').actions.includes('build'),true);
+ assert.equal(activeB.capabilities.find(entry=>entry.id==='lamp').actions.includes('build'),false);
+ assert.equal(stateA.catalog.find(entry=>entry.id==='lamp').actions.includes('build'),true);
+ assert.equal(stateB.catalog.find(entry=>entry.id==='lamp').actions.includes('build'),false);
+ assert.equal(stateA.revision,1);assert.equal(stateB.revision,0);
+ assert.equal(JSON.stringify(stateA.activations).includes('operationId'),false);
+ await first.app.shutdown();
+ const restarted=await createWorldServer({dataPath:first.dataPath,users:activationUsers,port:0});
+ await restarted.start();t.after(async()=>{if(restarted.listening)await restarted.shutdown();});
+ const restartedFixture={app:restarted,url:'http://127.0.0.1:'+restarted.address().port,dataPath:first.dataPath};
+ const receiptResponse=await post(restartedFixture,'/capabilities/activate',operation);
+ assert.equal(receiptResponse.status,200);
+ const expected={worldId:catalogA.worldId,activation:{activationId:committed.activations[0].id,capabilityId:'lamp',action:'build',
+  actionVersion:1,catalogVersion:catalogA.catalogVersion,revision:committed.activations[0].revision}};
+ assert.deepEqual(await receiptResponse.json(),expected);
+ const schemaResponse=await post(restartedFixture,'/schema',binding,token);
+ const schema=await schemaResponse.json();assert.equal(schemaResponse.status,200);assert.equal(schema.actionVersion,1);
+ const previewResponse=await post(restartedFixture,'/preview',{...binding,input},token);
+ assert.equal(previewResponse.status,200);const availablePreview=await previewResponse.json();
+ assert.deepEqual(availablePreview.preview,{objectType:'lamp',...input});
+ const beforeApply=await readFile(first.dataPath,'utf8');
+ assert.equal(JSON.parse(beforeApply).objects.length,0);
+ const appliedResponse=await post(restartedFixture,'/action',availablePreview.apply,token);
+ assert.equal(appliedResponse.status,200);const applied=await appliedResponse.json();
+ assert.equal(applied.object.type,'lamp');assert.equal(applied.revision,2);
+ const [aliceState,bobState,visibleCatalog,untouchedCatalog,otherSchema]=await Promise.all([
+  read(restartedFixture,'/state',adminToken).then(r=>r.json()),read(restartedFixture,'/state','test-only-bob-token').then(r=>r.json()),
+  read(restartedFixture,'/catalog','test-only-bob-token').then(r=>r.json()),read(second,'/catalog','test-only-bob-token').then(r=>r.json()),
+  post(second,'/schema',{...binding,worldId:catalogB.worldId},token),
+ ]);
+ assert.deepEqual(aliceState.activations,[expected.activation]);assert.deepEqual(bobState.activations,[expected.activation]);
+ assert.equal(visibleCatalog.capabilities.find(entry=>entry.id==='lamp').actions.includes('build'),true);
+ assert.equal(untouchedCatalog.capabilities.find(entry=>entry.id==='lamp').actions.includes('build'),false);
+ assert.equal(aliceState.objects.length,1);assert.equal(bobState.objects.length,1);
+ assert.equal(aliceState.catalogVersion,catalogA.catalogVersion);assert.equal(aliceState.revision,2);
+ assert.equal((await otherSchema.json()).error,'capability_not_activated');assert.equal(otherSchema.status,409);
+ const changedCatalog=[...activeA.capabilities,{id:'test-lamp',actions:['build']}];
+ await assert.rejects(()=>restarted.replaceCatalog(changedCatalog),error=>error.code==='incompatible_activation'&&/catalog version 1/i.test(error.message));
+ const beforeReplay=await readFile(first.dataPath,'utf8');
+ const conflict=await post(restartedFixture,'/capabilities/activate',{...operation,actionVersion:2});
+ assert.equal(conflict.status,409);assert.equal((await conflict.json()).error,'operation_conflict');
+ const alreadyActive=await post(restartedFixture,'/capabilities/activate',{...operation,operationId:'22222222-2222-4222-8222-222222222120'});
+ assert.equal(alreadyActive.status,409);assert.equal((await alreadyActive.json()).error,'already_active');
+ assert.equal(await readFile(first.dataPath,'utf8'),beforeReplay);
+});
+test('incompatible saved activations name required versions and fail before startup writes',async t=>{
+ const dir=await mkdtemp(path.join(tmpdir(),'shapes-activation-incompatible-'));
+ t.after(()=>rm(dir,{recursive:true,force:true}));
+ const dataPath=path.join(dir,'world.json');
+ await createWorldServer({dataPath,users:activationUsers,port:0});
+ const base=JSON.parse(await readFile(dataPath,'utf8'));
+ for (const [activation,pattern] of [
+  [{id:'33333333-3333-4333-8333-333333333331',operationId:'33333333-3333-4333-8333-333333333332',
+    capabilityId:'lamp',action:'build',actionVersion:2,catalogVersion:1,revision:1},/lamp\/build action version 2 and catalog version 1.*supports action version 1/i],
+  [{id:'44444444-4444-4444-8444-444444444441',operationId:'44444444-4444-4444-8444-444444444442',
+    capabilityId:'lamp',action:'build',actionVersion:1,catalogVersion:2,revision:1},/lamp\/build action version 1 and catalog version 2.*saved catalog is version 1/i],
+ ]) {
+  const incompatible={...base,revision:1,activations:[activation]},encoded=JSON.stringify(incompatible);
+  await writeFile(dataPath,encoded);
+  await assert.rejects(()=>createWorldServer({dataPath,users:activationUsers,port:0}),error=>{
+   assert.equal(error.code,'incompatible_activation');assert.match(error.message,pattern);return true;
+  });
+  assert.equal(await readFile(dataPath,'utf8'),encoded);
+ }
+});
 test('catalog button rule preview is read-only and Apply is versioned, durable, and shared',async t=>{
  const clock=managedClock(),samples=[],f=await fixture(t,{clock,onPersistenceSample:sample=>samples.push(sample)});
  let app=f.app,url=f.url;
  const read=(route,auth=token)=>fetch(url+route,{headers:{Authorization:`Bearer ${auth}`}}),
   post=(route,body,auth=token)=>fetch(url+route,{method:'POST',headers:{Authorization:`Bearer ${auth}`,'Content-Type':'application/json'},body:JSON.stringify(body)});
+ await activateLamp(f);
  const lamp=(await (await f.send({type:'build',objectType:'lamp',position:{x:1.5,y:.5,z:0},size:{x:.5,y:.5,z:.5}})).json()).object;
  await f.send({type:'set_state',id:lamp.id,state:'off',expectedVersion:lamp.version});
  const sharedLamp=(await (await f.send({type:'update',id:lamp.id,usePolicy:'all_players',expected:{usePolicy:'owner_admin'}})).json()).object;
@@ -220,7 +352,7 @@ test('optional private site notes validate, survive restart, and leave legacy v3
  assert.equal(legacyResponse.status,200);
  const legacy=await legacyResponse.json();assert.equal(legacy.siteNotes,'');
  let disk=await readFile(f.dataPath,'utf8'),saved=JSON.parse(disk);
- assert.equal(saved.version,6);
+ assert.equal(saved.version,7);
  assert.equal(Object.hasOwn(saved.projects.find(item=>item.id===legacy.id),'siteNotes'),false);
  const blankResponse=await post('/projects',{goal:'Blank notes',criteria:['No notes'],siteNotes:' \n '});
  assert.equal(blankResponse.status,200);
@@ -372,7 +504,7 @@ test('project criteria follow explicitly linked Apply groups across restart and 
  await sendAndDropResponse(url,first,token,'/projects/'+created.id+'/apply');
  const appliedSave=JSON.parse(await readFile(f.dataPath,'utf8')),savedProject=appliedSave.projects[0],savedReceipt=savedProject.operations[0];
  const firstReceipt={projectId:created.id,operationId:first.operationId,revision:savedReceipt.revision,objectIds:savedReceipt.objectIds};
- assert.equal(appliedSave.version,6);assert.equal(appliedSave.revision,1);assert.equal(savedProject.revision,1);
+ assert.equal(appliedSave.version,7);assert.equal(appliedSave.revision,1);assert.equal(savedProject.revision,1);
  assert.equal(savedReceipt.criterionIndex,0);assert.equal(savedReceipt.revision,appliedSave.revision);assert.equal(savedReceipt.objectIds.length,3);
  await app.shutdown();
  app=await createWorldServer({dataPath:f.dataPath,users,port:0});await app.start();
@@ -399,7 +531,7 @@ test('project criteria follow explicitly linked Apply groups across restart and 
  const secondReceipt=await (await post('/projects/'+created.id+'/apply',second)).json();
  const secondSave=JSON.parse(await readFile(f.dataPath,'utf8')),secondRecord=secondSave.projects[0].operations[1];
  assert.deepEqual(secondReceipt,{projectId:created.id,operationId:second.operationId,revision:secondRecord.revision,objectIds:secondRecord.objectIds});
- assert.equal(secondReceipt.revision,secondSave.revision);assert.equal(secondSave.version,6);
+ assert.equal(secondReceipt.revision,secondSave.revision);assert.equal(secondSave.version,7);
  const complete=await (await read('/projects/'+created.id)).json();
  assert.equal(complete.progress.phase,'completed');
  assert.deepEqual(complete.progress.criteria.map(item=>item.status),['verified','verified']);
@@ -706,7 +838,7 @@ test('v3 migration preserves a legacy button target and keeps it outside the new
  const migrated=await createWorldServer({dataPath:f.dataPath,users,port:0});
  t.after(async()=>{if(migrated.listening)await migrated.shutdown();});
  const persisted=JSON.parse(await readFile(f.dataPath,'utf8'));
- assert.equal(persisted.version,6);
+ assert.equal(persisted.version,7);
  assert.deepEqual(persisted.objects.find(object=>object.id===button.id),savedButton);
  assert.equal(Object.hasOwn(persisted.objects.find(object=>object.id===button.id),'rule'),false);
  await migrated.start();
@@ -869,6 +1001,7 @@ test('closing a doorway also checks online players without a saved movement reco
 
 test('free button lamp timer is shared, durable, and completes once across restart',async t=>{
  const clock=managedClock(),f=await fixture(t,{clock});
+ await activateLamp(f);
  const lamp=(await (await f.send({type:'build',objectType:'lamp',position:{x:1.5,y:.5,z:0},size:{x:.5,y:.5,z:.5}})).json()).object;
  const turnedOff=await f.send({type:'set_state',id:lamp.id,state:'off',expectedVersion:lamp.version});
  const offLamp=(await turnedOff.json()).object;
@@ -931,6 +1064,7 @@ test('free button lamp timer is shared, durable, and completes once across resta
 });
 test('overdue lamp timer is saved before listening and is not applied again after restart',async t=>{
  const clock=managedClock(),f=await fixture(t,{clock});
+ await activateLamp(f);
  const lamp=(await (await f.send({type:'build',objectType:'lamp',position:{x:1.5,y:.5,z:0},size:{x:.5,y:.5,z:.5}})).json()).object;
  const button=(await (await f.send({type:'build',objectType:'button',position:{x:1,y:.25,z:0},size:{x:.5,y:.5,z:.25}})).json()).object;
  const configured=await f.send({type:'update',id:button.id,usePolicy:'all_players',
@@ -964,6 +1098,7 @@ test('overdue lamp timer is saved before listening and is not applied again afte
 
 test('lamp rule updates require current button and lamp versions without side effects',async t=>{
  const clock=managedClock(),f=await fixture(t,{clock});
+ await activateLamp(f);
  const lamp=(await (await f.send({type:'build',objectType:'lamp',position:{x:1.5,y:.5,z:0},size:{x:.5,y:.5,z:.5}})).json()).object;
  const button=(await (await f.send({type:'build',objectType:'button',position:{x:1,y:.25,z:0},size:{x:.5,y:.5,z:.25}})).json()).object;
  const config={type:'update',id:button.id,rule:{lampId:lamp.id,durationSeconds:10,enabled:true},expected:{rule:null}};
@@ -996,6 +1131,7 @@ test('lamp rule updates require current button and lamp versions without side ef
 
 test('deleting a lamp during its button run records lamp_missing for both clients',async t=>{
  const clock=managedClock(),f=await fixture(t,{clock});
+ await activateLamp(f);
  const lamp=(await (await f.send({type:'build',objectType:'lamp',position:{x:1.5,y:.5,z:0},size:{x:.5,y:.5,z:.5}})).json()).object;
  const button=(await (await f.send({type:'build',objectType:'button',position:{x:1,y:.25,z:0},size:{x:.5,y:.5,z:.25}})).json()).object;
  const configured=await f.send({type:'update',id:button.id,rule:{lampId:lamp.id,durationSeconds:10,enabled:true},
@@ -1022,6 +1158,7 @@ test('deleting a lamp during its button run records lamp_missing for both client
 test('lamp rule checks permissions and stale versions; owner and admin can stop safely',async t=>{
  const clock=managedClock(),adminToken='test-only-admin-token';
  const f=await fixture(t,{clock,users:{...users,[adminToken]:{id:'root',role:'admin'}}});
+ await activateLamp(f);
  const lamp=(await (await f.send({type:'build',objectType:'lamp',position:{x:1.5,y:.5,z:0},size:{x:.5,y:.5,z:.5}})).json()).object;
  const button=(await (await f.send({type:'build',objectType:'button',position:{x:1,y:.25,z:0},size:{x:.5,y:.5,z:.25}})).json()).object;
  const beforeInvalid=JSON.parse(await readFile(f.dataPath,'utf8')).revision;
@@ -1114,6 +1251,7 @@ test('lamp state and changed world lighting are shared by clients and persist ac
  assert.equal(applied.status,200);
  const lighting=(await applied.json()).lighting;
  assert.deepEqual(lighting,{version:1,ambientIntensity:.4,sunIntensity:.7});
+ await activateLamp(f);
  const built=await f.send({type:'build',objectType:'lamp',position:{x:1,y:.5,z:0},size:{x:.5,y:.5,z:.5}});
  assert.equal(built.status,200);
  const lamp=(await built.json()).object;
@@ -1145,6 +1283,7 @@ test('private blueprint preview and two atomic placements survive lost response 
  let app=f.app,url=f.url;
  const post=(route,body,auth=token)=>fetch(url+route,{method:'POST',headers:{Authorization:'Bearer '+auth,'Content-Type':'application/json'},body:JSON.stringify(body)});
  const read=(route,auth=token)=>fetch(url+route,{headers:{Authorization:'Bearer '+auth}});
+ await activateLamp(f);
  const built=await f.send({type:'build_group',objects:[
   {objectType:'door',position:{x:0,y:0,z:0},size:{x:2,y:3,z:.25},color:'#123456'},
   {objectType:'button',position:{x:1,y:0,z:0},size:{x:.5,y:.5,z:.25},color:'#123456'},
@@ -1335,7 +1474,7 @@ test('blueprint v2 stays private, checks direct Apply capabilities, and survives
  assert.equal(bob.objects.length,sourceObjects.length+1+firstReceipt.objectIds.length+secondReceipt.objectIds.length);
  assert.equal((await read('/blueprints/'+blueprint.id+'/versions','test-only-bob-token')).status,404);
 });
-test('version-five blueprint save migrates receipts to v6 without inventing evidence',async t=>{
+test('version-five blueprint save migrates receipts to v7 without inventing evidence',async t=>{
  const f=await fixture(t);
  const built=await f.send({type:'build_group',objects:[
   {objectType:'block',position:{x:0,y:0,z:0},size:{x:2,y:2,z:2},color:'#123456'},
@@ -1364,7 +1503,7 @@ test('version-five blueprint save migrates receipts to v6 without inventing evid
  const migratedServer=await createWorldServer({dataPath:f.dataPath,users,port:0});
  t.after(async()=>{if(migratedServer.listening)await migratedServer.shutdown();});
  const migrated=JSON.parse(await readFile(f.dataPath,'utf8'));
- assert.equal(migrated.version,6);assert.equal(migrated.worldId,worldId);
+ assert.equal(migrated.version,7);assert.equal(migrated.worldId,worldId);
  assert.deepEqual(migrated.objects,objects);
  assert.deepEqual(migrated.blueprints[0].members,oldBlueprint.members);
  assert.deepEqual(migrated.blueprints[0].versions,[]);

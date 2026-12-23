@@ -7,7 +7,7 @@ import {tmpdir} from 'node:os';
 import path from 'node:path';
 import {createWorldServer} from '../src/server.mjs';
 import {createGameToolSession} from '../src/game-tools.mjs';
-import {applyCommand,emptyWorld} from '../src/world.mjs';
+import {applyCommand,emptyWorld,activateWorldCapability} from '../src/world.mjs';
 import {runInNewContext} from 'node:vm';
 import {toolResult} from '../src/codex.mjs';
 
@@ -1425,7 +1425,10 @@ test('late lighting Apply response cannot replace a newer polled world state',as
 test('agent lamp-rule proposal reaches one exact UI Apply while cancel and stale outcomes stay safe',async()=>{
  const dir=await mkdtemp(path.join(tmpdir(),'tus-agent-lamp-rule-'));
  const dataPath=path.join(dir,'world.json'),actor={id:'alice',role:'builder'};
- let initial=applyCommand(emptyWorld(),actor,{type:'build',objectType:'button',position:{x:0,y:.25,z:0},size:{x:.5,y:.5,z:.25},color:'#445566'}).state;
+ let initial=emptyWorld();
+ initial=activateWorldCapability(initial,{id:'root',role:'admin'},{operationId:'cccccccc-cccc-4ccc-8ccc-cccccccccccc',
+  worldId:initial.worldId,catalogVersion:initial.catalogVersion,capabilityId:'lamp',action:'build',actionVersion:1}).state;
+ initial=applyCommand(initial,actor,{type:'build',objectType:'button',position:{x:0,y:.25,z:0},size:{x:.5,y:.5,z:.25},color:'#445566'}).state;
  initial=applyCommand(initial,actor,{type:'build',objectType:'lamp',position:{x:3,y:1,z:0},size:{x:.5,y:2,z:.5},color:'#667788'}).state;
  await writeFile(dataPath,JSON.stringify(initial));
  const token='builder-secret-12345',server=await createWorldServer({dataPath,users:{[token]:actor}});

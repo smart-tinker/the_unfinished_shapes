@@ -70,7 +70,7 @@ function validateLighting(value) {
   if (!exactKeys(value,['version','ambientIntensity','sunIntensity']) || !Number.isSafeInteger(value.version) || value.version < 0 ||
       !inRange(value.ambientIntensity,0,4) || !inRange(value.sunIntensity,0,5)) fail('invalid_state','Invalid saved world lighting.',500);
 }
-export function emptyWorld() { return { version: 6, worldId: randomUUID(), catalogVersion: 1, catalog: defaultCatalog(), revision: 0, lighting:defaultLighting(), objects: [], players: [], projects: [], blueprints: [] }; }
+export function emptyWorld() { return { version: 7, worldId: randomUUID(), catalogVersion: 1, catalog: defaultCatalog(), revision: 0, lighting:defaultLighting(), objects: [], players: [], projects: [], blueprints: [], activations: [] }; }
 export function migrateWorld(state) {
   if (state?.version === 1) return migrateWorld(validateWorld({...state,version:2,worldId:randomUUID(),catalogVersion:1,catalog:defaultCatalog()}));
   if (state?.version === 2) return migrateWorld({...validateWorld(state),version:3,projects:[]});
@@ -85,12 +85,20 @@ export function migrateWorld(state) {
   }
   if (state?.version === 5) {
     const migrated=validateWorld(state);
-    return validateWorld({...migrated,version:6,blueprints:migrated.blueprints.map(blueprint=>({
+    return migrateWorld(validateWorld({...migrated,version:6,blueprints:migrated.blueprints.map(blueprint=>({
       ...blueprint,
       placements:blueprint.placements.map(placement=>({blueprintVersion:1,...placement})),
       versions:[],
       verificationEvidence:[],
-    }))});
+    }))}));
+  }
+  if (state?.version === 6) {
+    const migrated=validateWorld(state);
+    const activations=migrated.catalog.some(entry=>entry.id==='lamp' && entry.actions.includes('build'))
+      ? [{id:randomUUID(),operationId:randomUUID(),capabilityId:'lamp',action:'build',actionVersion:1,
+        catalogVersion:migrated.catalogVersion,revision:migrated.revision}]
+      : [];
+    return validateWorld({...migrated,version:7,activations});
   }
   return validateWorld(state);
 }
@@ -120,10 +128,21 @@ function validateProject(project, worldId, worldRevision) {
     operationIds.add(operation.id);
   }
 }
+function validWorldActivation(activation) {
+  return exactKeys(activation,['id','operationId','capabilityId','action','actionVersion','catalogVersion','revision']) &&
+    typeof activation.id==='string' && worldIdPattern.test(activation.id) &&
+    typeof activation.operationId==='string' && worldIdPattern.test(activation.operationId) &&
+    typeof activation.capabilityId==='string' && /^[a-z][a-z0-9_-]{0,63}$/.test(activation.capabilityId) &&
+    typeof activation.action==='string' && /^[a-z][a-z0-9_-]{0,63}$/.test(activation.action) &&
+    Number.isSafeInteger(activation.actionVersion) && activation.actionVersion>=1 &&
+    Number.isSafeInteger(activation.catalogVersion) && activation.catalogVersion>=1 &&
+    Number.isSafeInteger(activation.revision) && activation.revision>=0;
+}
 export function validateWorld(state) {
-  if (!state || ![1,2,3,4,5,6].includes(state.version) || (state.version >= 2 && (typeof state.worldId !== 'string' || !worldIdPattern.test(state.worldId) || !Number.isSafeInteger(state.catalogVersion) || state.catalogVersion < 1 || !validCatalog(state.catalog))) ||
+  if (!state || ![1,2,3,4,5,6,7].includes(state.version) || (state.version >= 2 && (typeof state.worldId !== 'string' || !worldIdPattern.test(state.worldId) || !Number.isSafeInteger(state.catalogVersion) || state.catalogVersion < 1 || !validCatalog(state.catalog))) ||
       (state.version >= 3 && (!Array.isArray(state.projects) || state.projects.length > 1000)) ||
       (state.version >= 5 && (!Array.isArray(state.blueprints) || state.blueprints.length > 1000)) ||
+      (state.version >= 7 && (!Array.isArray(state.activations) || state.activations.length > 1000)) ||
       !Number.isSafeInteger(state.revision) || state.revision < 0 || !Array.isArray(state.objects) || state.objects.length > 5000 || !Array.isArray(state.players) || state.players.length > 1000) fail('invalid_state', 'Invalid saved world. Refusing to overwrite it.', 500);
   state = structuredClone(state);
   if (!Object.hasOwn(state,'lighting')) state.lighting = defaultLighting();
@@ -198,6 +217,15 @@ export function validateWorld(state) {
       blueprintIds.add(blueprint.id);
     }
   }
+  if (state.version >= 7) {
+    const activationIds=new Set(), operationIds=new Set(), actions=new Set();
+    for (const activation of state.activations) {
+      if (!validWorldActivation(activation) || activation.revision > state.revision || activationIds.has(activation.id) ||
+          operationIds.has(activation.operationId) || actions.has(`${activation.capabilityId}/${activation.action}`))
+        fail('invalid_state','Invalid saved capability activation.',500);
+      activationIds.add(activation.id);operationIds.add(activation.operationId);actions.add(`${activation.capabilityId}/${activation.action}`);
+    }
+  }
   return state;
 }
 function actionError(message) { fail('schema_mismatch',message); }
@@ -243,15 +271,71 @@ function configureLampRuleInputSchema() {
     expected:{type:'object',properties:{rule:{oneOf:[{type:'null'},buttonLampRuleSchema()]}},required:['rule'],additionalProperties:false},
   },required:['buttonId','rule','expectedVersion','expectedTargetVersion','expected'],additionalProperties:false};
 }
+export function worldActionVersion(capabilityId, action) {
+  return capabilityId==='lamp' && action==='build' ? 1 : null;
+}
+export function worldActivationView(activation) {
+  return {activationId:activation.id,capabilityId:activation.capabilityId,action:activation.action,
+    actionVersion:activation.actionVersion,catalogVersion:activation.catalogVersion,revision:activation.revision};
+}
+function worldActionIsActive(state,capabilityId,action) {
+  const version=worldActionVersion(capabilityId,action);
+  return version===null || (state.activations??[]).some(item=>item.capabilityId===capabilityId && item.action===action &&
+    item.actionVersion===version && item.catalogVersion===state.catalogVersion);
+}
+export function requireWorldActionActivation(state,capabilityId,action) {
+  const version=worldActionVersion(capabilityId,action);
+  if (version!==null && !worldActionIsActive(state,capabilityId,action))
+    fail('capability_not_activated',`The world must activate ${capabilityId}/${action} action version ${version} for catalog version ${state.catalogVersion}.`,409);
+}
 export function worldCatalog(state, catalog = state.catalog) {
-  return {worldId:state.worldId,catalogVersion:state.catalogVersion,capabilities:structuredClone(catalog)};
+  const capabilities=structuredClone(catalog).map(entry=>({...entry,actions:entry.actions.filter(action=>worldActionIsActive(state,entry.id,action))}));
+  return {worldId:state.worldId,catalogVersion:state.catalogVersion,capabilities,
+    activations:(state.activations??[]).map(worldActivationView)};
 }
 export function worldSchema(state, request, catalog = state.catalog) {
   requireWorldBinding(state,request,['worldId','catalogVersion','capabilityId','action']);
   const capability = catalog.find(entry => entry.id === request.capabilityId);
   if (!capability || !capability.actions.includes(request.action)) fail('unsupported_capability','This world action is not available.',409);
+  requireWorldActionActivation(state,request.capabilityId,request.action);
   const inputSchema=request.action==='build'?buildInputSchema(request.capabilityId):configureLampRuleInputSchema();
-  return {worldId:state.worldId,catalogVersion:state.catalogVersion,capabilityId:request.capabilityId,action:request.action,inputSchema};
+  const actionVersion=worldActionVersion(request.capabilityId,request.action);
+  return {worldId:state.worldId,catalogVersion:state.catalogVersion,capabilityId:request.capabilityId,action:request.action,
+    ...(actionVersion===null?{}:{actionVersion}),inputSchema};
+}
+export function activateWorldCapability(state, actor, request, catalog = state.catalog) {
+  if (!exactKeys(request,['operationId','worldId','catalogVersion','capabilityId','action','actionVersion']))
+    actionError('Activation must match the current world capability schema.');
+  if (typeof request.worldId!=='string') actionError('worldId is required.');
+  if (request.worldId!==state.worldId) fail('wrong_world','Request targets a different world.',409);
+  if (!Number.isSafeInteger(request.catalogVersion) || request.catalogVersion<1) actionError('catalogVersion must be a positive integer.');
+  if (typeof request.capabilityId!=='string' || typeof request.action!=='string') actionError('Capability and action are required.');
+  if (!Number.isSafeInteger(request.actionVersion) || request.actionVersion<1) actionError('actionVersion must be a positive integer.');
+  if (typeof request.operationId!=='string' || !worldIdPattern.test(request.operationId)) actionError('operationId must be a UUID.');
+  if (actor.role!=='admin') fail('forbidden','Only a world admin may activate a capability.',403);
+  const previous=state.activations.find(item=>item.operationId===request.operationId);
+  if (previous) {
+    if (previous.capabilityId!==request.capabilityId || previous.action!==request.action ||
+        previous.actionVersion!==request.actionVersion || previous.catalogVersion!==request.catalogVersion)
+      fail('operation_conflict','This activation operation ID was already used for different content.',409);
+    return {state,result:{worldId:state.worldId,activation:worldActivationView(previous)}};
+  }
+  if (request.catalogVersion!==state.catalogVersion)
+    fail('stale_version',`World activation requires catalog version ${state.catalogVersion}; request used ${request.catalogVersion}.`,409);
+  const supportedVersion=worldActionVersion(request.capabilityId,request.action);
+  if (supportedVersion===null) fail('unsupported_capability','This world action cannot be activated by this server.',409);
+  if (request.actionVersion!==supportedVersion)
+    fail('incompatible_action_version',`${request.capabilityId}/${request.action} requires action version ${supportedVersion}; request used ${request.actionVersion}.`,409);
+  const capability=catalog.find(entry=>entry.id===request.capabilityId);
+  if (!capability || !capability.actions.includes(request.action))
+    fail('unsupported_capability',`${request.capabilityId}/${request.action} action version ${supportedVersion} is not present in catalog version ${state.catalogVersion}.`,409);
+  const active=state.activations.find(item=>item.capabilityId===request.capabilityId && item.action===request.action);
+  if (active) fail('already_active',`${request.capabilityId}/${request.action} is already active at action version ${active.actionVersion} and catalog version ${active.catalogVersion}.`,409);
+  if (state.revision>=Number.MAX_SAFE_INTEGER) fail('revision_exhausted','World revision limit reached.',409);
+  const activation={id:randomUUID(),operationId:request.operationId,capabilityId:request.capabilityId,action:request.action,
+    actionVersion:request.actionVersion,catalogVersion:request.catalogVersion,revision:state.revision+1};
+  const next={...state,revision:activation.revision,activations:[...state.activations,activation]};
+  return {state:next,result:{worldId:state.worldId,activation:worldActivationView(activation)}};
 }
 function boundAction(state, payload, catalog) {
   requireWorldBinding(state,payload,['worldId','catalogVersion','capabilityId','action','input']);
@@ -625,6 +709,9 @@ function buildObject(actor, command, defaultsAllowed = true) {
 export function applyCommand(state, actor, command, deltaSeconds = 0.25, context = {}) {
   if (!command || typeof command !== 'object' || Array.isArray(command)) fail('invalid_command','Command must be an object.');
   if (!actor || !['viewer','builder','admin'].includes(actor.role)) fail('forbidden','Unknown role.',403);
+  if ((command.type==='build' && command.objectType==='lamp') ||
+      (command.type==='build_group' && Array.isArray(command.objects) && command.objects.some(object=>object?.objectType==='lamp')))
+    requireWorldActionActivation(state,'lamp','build');
   const next = structuredClone(state);
   let result = {}, changed = true;
   switch (command.type) {
