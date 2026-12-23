@@ -119,3 +119,27 @@ test('blueprint IPC exposes only collection, version, preview, and apply routes 
   const failure=registerWorldRequest(worldRequestHandlerSource(main),async()=>({ok:false,status:500,json:async()=>({error:'storage_error'})}));
   await assert.rejects(failure.requestHandler(request('/blueprints/'+id+'/apply','POST',placement)),/storage_error/);
 });
+
+test('blueprint panel Apply returns the exact payload without a model follow-up turn',async()=>{
+ const main=await readFile(new URL('../src/main.mjs',import.meta.url),'utf8');
+ const start=main.indexOf("  handle('codex:build-preview-decision',async value=>{");
+ const end=main.indexOf("\n  handle('codex:controls:read'",start);
+ assert.ok(start>=0&&end>start,'build preview decision handler is present');
+ let handler,sendCalls=0;
+ const session={decide(id,decision,threadId){
+   if(id==='blueprint-preview')return {blueprintApply:true,blueprintId:'11111111-1111-4111-8111-111111111111',memberCount:2,
+     body:{operationId:'22222222-2222-4222-8222-222222222222',worldId:'33333333-3333-4333-8333-333333333333',catalogVersion:4,blueprintVersion:2,anchor:{x:5,y:0,z:6},rotation:90}};
+   return {approved:true};
+ }};
+ const current={threadId:'thread-1',send:async text=>{sendCalls++;return {turn:{id:'turn-2'},text};}};
+ runInNewContext(main.slice(start,end),{
+   handle:(name,callback)=>{assert.equal(name,'codex:build-preview-decision');handler=callback;},
+   controlAction:async(threadId,action)=>{assert.equal(threadId,'thread-1');return action(current);},
+   gameToolSession:session,settings:async()=>({}),agentModelForThread:()=>({}),
+ });
+ const blueprint=await handler({previewId:'blueprint-preview',decision:'apply',threadId:'thread-1'});
+ assert.equal(blueprint.blueprintApply,true);assert.equal(blueprint.body.operationId,'22222222-2222-4222-8222-222222222222');
+ assert.equal(sendCalls,0,'blueprint Apply does not start a model turn');
+ const regular=await handler({previewId:'ordinary-preview',decision:'apply',threadId:'thread-1'});
+ assert.equal(regular.approved,true);assert.equal(sendCalls,1,'ordinary world_preview/world_apply flow remains intact');
+});

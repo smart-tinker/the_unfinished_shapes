@@ -5,7 +5,7 @@ import { fileURLToPath } from 'node:url';
 import { createRequire } from 'node:module';
 import { mkdirSync } from 'node:fs';
 import { createHash, randomBytes } from 'node:crypto';
-import { CodexBridge } from './codex.mjs';
+import { CodexBridge, toolResult } from './codex.mjs';
 import { createGameToolSession, captureSceneSnapshot } from './game-tools.mjs';
 import { createWorldServer } from './server.mjs';
 import { DATA_DIRECTORY, loadSettings, saveSettings, agentModelForThread } from './settings.mjs';
@@ -500,7 +500,10 @@ app.whenReady().then(async()=>{
       win?.webContents.send('codex:event',{type:'tool-start',...call});
       const result=await session.execute(event);
       if(currentBridge===bridge)win?.webContents.send('codex:event',{type:'tool-result',...call,result});
-      try{currentBridge.respond(event.id,result);}catch{/* Turn may have been interrupted. */}
+      const modelResult=event.name==='world_blueprint'&&event.arguments?.action==='preview'&&result.success
+        ? toolResult(true,{action:'preview',status:'awaiting_player_review_in_personal_blueprints_panel'})
+        : result;
+      try{currentBridge.respond(event.id,modelResult);}catch{/* Turn may have been interrupted. */}
     });
     bridge.on('error',error=>{win?.webContents.send('codex:event',{type:'error',message:error.message});});
     const result=await bridge.start({codexPath:s.codexPath,workspacePath:s.workspacePath,threadId:s.threadId||undefined,newGameThread:!!s.newGameThread});
@@ -513,6 +516,7 @@ app.whenReady().then(async()=>{
       const session=gameToolSession;if(!session)throw new Error('The game tool session is disconnected.');
       const decision=session.decide(value.previewId,value.decision,value.threadId);
       if(value.decision==='cancel')return decision;
+      if(decision?.blueprintApply===true)return decision;
       const options=agentModelForThread(await settings(),value.threadId);
       const result=await current.send('The player explicitly approved the complete in-game build preview '+value.previewId+'. Call world_apply exactly once with only {previewId: '+JSON.stringify(value.previewId)+'}. Do not add, remove, or alter objects.',options||{});
       return {approved:true,turnId:result.turn?.id||null};

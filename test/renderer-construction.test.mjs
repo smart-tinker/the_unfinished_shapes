@@ -8,6 +8,8 @@ import path from 'node:path';
 import {createWorldServer} from '../src/server.mjs';
 import {createGameToolSession} from '../src/game-tools.mjs';
 import {applyCommand,emptyWorld} from '../src/world.mjs';
+import {runInNewContext} from 'node:vm';
+import {toolResult} from '../src/codex.mjs';
 
 function prepareProjectRenderer(h,{storage,request,bridge,worldId,ownerId,includeProjects=true}={}) {
  h.context.localStorage=storage||{getItem:()=>null,setItem(){},removeItem(){}};
@@ -1710,4 +1712,109 @@ test('blueprint version refresh keeps newer messages and ignores stale selection
   assert.equal(h.run('personalBlueprintVersions.length'),0);
   assert.equal(h.element('personal-blueprint-version-select').value,'');
   assert.equal(h.element('personal-blueprint-message').textContent,clearedMessage);
+});
+
+test('agent blueprint preview uses the Personal Blueprints Apply and durable Resume path',async t=>{
+ const directory=await mkdtemp(path.join(tmpdir(),'tus-agent-blueprint-')),dataPath=path.join(directory,'world.json');
+ const actor={id:'alice',role:'builder'},token='test-only-alice-token',users={[token]:actor};
+ let server=await createWorldServer({dataPath,users}),url;
+ t.after(async()=>{if(server?.listening)await server.shutdown();await rm(directory,{recursive:true,force:true});});
+ await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));url='http://127.0.0.1:'+server.address().port;
+ const api=async(pathname,method='GET',body)=>{
+   const response=await fetch(url+pathname,{method,headers:{Authorization:'Bearer '+token,'Content-Type':'application/json'},body:method==='POST'?JSON.stringify(body):undefined,redirect:'error'});
+   return {status:response.status,value:await response.json()};
+ };
+ const built=await api('/command','POST',{type:'build',objectType:'block',position:{x:0,y:1,z:0},size:{x:2,y:2,z:2},color:'#123456'});
+ assert.equal(built.status,200);
+ let state=(await api('/state')).value;
+ const saved=await api('/blueprints','POST',{worldId:state.worldId,catalogVersion:state.catalogVersion,expectedRevision:state.revision,objectIds:[built.value.object.id]});
+ assert.equal(saved.status,200);const blueprint=saved.value,session=createGameToolSession({url,token}),storageValues=new Map(),storage={getItem:key=>storageValues.get(key)??null,setItem:(key,value)=>storageValues.set(key,value),removeItem:key=>storageValues.delete(key)};
+ let loseFirstApply=true,applyPosts=0,releaseCancel;const cancelGate=new Promise(resolve=>{releaseCancel=resolve;}),applyBodies=[],decisions=[];
+ const request=async(pathname,method='GET',body)=>{
+   const isApply=method==='POST'&&pathname.endsWith('/apply');
+   if(isApply){applyPosts++;applyBodies.push(structuredClone(body));}
+   const response=await fetch(url+pathname,{method,headers:{Authorization:'Bearer '+token,'Content-Type':'application/json'},body:method==='POST'?JSON.stringify(body):undefined,redirect:'error'});
+   const value=await response.json();assert.equal(response.ok,true);
+   if(isApply&&loseFirstApply){loseFirstApply=false;throw new Error('synthetic lost response');}
+   return value;
+ };
+ const bridge={decideBuildPreview(id,decision,threadId){decisions.push([id,decision,threadId]);return decision==='cancel'?cancelGate.then(()=>session.decide(id,decision,threadId)):Promise.resolve(session.decide(id,decision,threadId));}};
+ const prepare=async h=>{
+   prepareProjectRenderer(h,{storage,request,bridge,worldId:state.worldId,ownerId:'alice'});
+   h.context.worldState=state;h.context.role='builder';h.context.meId='alice';h.context.objectData=new Map(state.objects.map(object=>[object.id,object]));
+   h.context.selectedIds=new Set();h.context.scene={add(){},remove(){}};h.context.acceptedThreadId='thread-1';h.context.currentTurnId='turn-1';
+   h.context.retiredTurns=new Set();h.context.toolRows=new Map();h.context.moveStarts=new Map();
+   h.load('function activityRow(', 'function startActivity()');h.load('function toolArguments(', 'function notificationActivity(');
+   await h.run('syncPersonalBlueprintContext(worldState)');
+   return h;
+ };
+ const previewArgs={action:'preview',blueprintId:blueprint.id,blueprintVersion:1,worldId:state.worldId,catalogVersion:state.catalogVersion,anchor:{x:10,y:0,z:10},rotation:90};
+ const deliver=async(h,id)=>{
+   const result=await session.execute({name:'world_blueprint',threadId:'thread-1',arguments:previewArgs});
+   assert.equal(result.success,true);assert.doesNotMatch(result.contentItems[0].text,/operationId/);
+   h.context.busy=true;h.context.event={type:'tool-result',threadId:'thread-1',turnId:'turn-1',id,name:'world_blueprint',arguments:previewArgs,result};
+   h.run('toolActivity(event)');h.context.busy=false;
+   assert.equal(h.element('personal-blueprints').open,true);assert.equal(h.element('personal-blueprint-apply').disabled,false);
+ };
+ const h=await prepare(rendererHarness());
+ const before=(await api('/state')).value.objects.length;
+ await deliver(h,1);
+ const cancelling=h.element('personal-blueprint-cancel').listeners.click();
+ assert.equal(h.run('personalBlueprintPreview'),null,'Cancel clears the local preview before its best-effort main-process acknowledgement');
+ assert.equal(applyPosts,0,'Cancel never sends blueprint Apply');
+ releaseCancel();await cancelling;
+ assert.equal((await api('/state')).value.objects.length,before);
+ await deliver(h,2);
+ await h.element('personal-blueprint-apply').listeners.click();
+ assert.deepEqual(decisions.map(item=>item[1]),['cancel','apply']);
+ const message=h.element('personal-blueprint-message').textContent;
+ const outcome=/Placement outcome is unknown/i.test(message)?'unknown':
+   /The proposed Apply could not be prepared/i.test(message)?'decision-rejected':
+   /Recovery information could not be saved/i.test(message)?'persistence-rejected':
+   /world or catalog changed|conversation changed/i.test(message)?'stale-context':'other';
+ assert.equal(outcome,'unknown',`unexpected safe Apply outcome: ${outcome}`);
+ assert.equal(applyPosts,1);
+ const pendingKey='tus.personal-blueprint-pending:'+encodeURIComponent('alice')+':'+encodeURIComponent(state.worldId);
+ const pending=JSON.parse(storageValues.get(pendingKey));assert.equal(pending.blueprintId,blueprint.id);assert.equal(pending.memberCount,1);
+ const exactBody=structuredClone(pending.body);assert.deepEqual(applyBodies[0],exactBody);
+ const afterLost=(await api('/state')).value;assert.equal(afterLost.objects.length,before+1);
+ await server.shutdown();server=await createWorldServer({dataPath,users});await server.start();url='http://127.0.0.1:'+server.address().port;
+ state=(await api('/state')).value;
+ const h2=await prepare(rendererHarness());
+ assert.equal(applyPosts,1,'reload does not retry an unknown blueprint Apply automatically');
+ assert.equal(h2.element('personal-blueprint-resume').hidden,false);
+ await h2.element('personal-blueprint-resume').listeners.click();
+ assert.equal(applyPosts,2);assert.deepEqual(applyBodies[1],exactBody,'Resume sends the exact stored operation ID and payload');
+ assert.equal((await api('/state')).value.objects.length,before+1,'server receipt replay does not duplicate the blueprint group');
+ session.clear();
+});
+
+
+test('main dispatch keeps blueprint geometry in the renderer and sends only status to Codex',async()=>{
+ const main=readFileSync(new URL('../src/main.mjs',import.meta.url),'utf8');
+ const start=main.indexOf("    bridge.on('event',async event=>{");
+ const end=main.indexOf("\n    bridge.on('error'",start);
+ assert.ok(start>=0&&end>start,'the real main-process event dispatcher is present');
+ const geometry=[{objectType:'block',position:{x:42,y:2,z:17},size:{x:2,y:2,z:2},color:'#123456'}];
+ const blueprintResult=toolResult(true,{action:'preview',previewId:'preview-1',blueprintId:'11111111-1111-4111-8111-111111111111',
+   blueprintVersion:2,worldId:'22222222-2222-4222-8222-222222222222',catalogVersion:7,anchor:{x:40,y:0,z:15},rotation:90,objects:geometry});
+ const ordinaryResult=toolResult(true,{previewId:'ordinary-1',objects:geometry});
+ const session={execute:async event=>event.name==='world_blueprint'?blueprintResult:ordinaryResult};
+ const sent=[],responded=[],order=[];let listener;
+ const bridge={on:(name,callback)=>{assert.equal(name,'event');listener=callback;},
+   respond:(id,result)=>{order.push('respond');responded.push({id,result});}};
+ const win={webContents:{send:(channel,event)=>{order.push(event.type);sent.push({channel,event});}}};
+ runInNewContext(main.slice(start,end),{bridge,currentBridge:bridge,session,win,toolResult});
+ const rendererResults=()=>sent.filter(item=>item.event.type==='tool-result');
+ await listener({type:'tool',id:1,name:'world_blueprint',arguments:{action:'preview'},threadId:'thread-1',turnId:'turn-1'});
+ assert.deepEqual(JSON.parse(rendererResults()[0].event.result.contentItems[0].text),JSON.parse(blueprintResult.contentItems[0].text));
+ assert.deepEqual(JSON.parse(responded[0].result.contentItems[0].text),{
+   action:'preview',status:'awaiting_player_review_in_personal_blueprints_panel',
+ });
+ assert.deepEqual(order,['tool-start','tool-result','respond']);
+ await listener({type:'tool',id:2,name:'world_preview',arguments:{objects:geometry},threadId:'thread-1',turnId:'turn-1'});
+ assert.equal(rendererResults().length,2);
+ assert.deepEqual(responded[1].result,ordinaryResult,'independent ordinary construction with the same geometry keeps its existing reply');
+ assert.deepEqual(rendererResults()[1].event.result,ordinaryResult);
+ assert.deepEqual(order,['tool-start','tool-result','respond','tool-start','tool-result','respond']);
 });
