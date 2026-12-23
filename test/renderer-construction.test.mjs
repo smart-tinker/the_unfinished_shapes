@@ -32,6 +32,7 @@ test('construction palette exposes stairs, ramps, direction and preview/apply co
  assert.match(html,/id="build-apply"/);
  assert.match(html,/id="build-cancel"/);
   assert.match(html,/details id="personal-blueprints"/);assert.match(html,/id="personal-blueprint-form"/);assert.match(html,/id="personal-blueprint-resume"/);
+  assert.match(html,/id="personal-blueprint-version-select"/);assert.match(html,/id="personal-blueprint-verification"/);
  assert.match(html,/details id="personal-projects" class="activity-panel" open/);
  assert.match(html,/<label for="build-project-criterion">Apply to a personal project criterion \(optional\)<\/label>/);
  assert.match(html,/<select id="build-project-criterion" aria-describedby="build-project-help">/);
@@ -1520,10 +1521,10 @@ test('private blueprints preview locally, Cancel writes nothing, and lost Apply 
   const sourceButton=initial.objects.find(item=>item.type==='button'),sourceDoor=initial.objects.find(item=>item.type==='door');
   initial=applyCommand(initial,actor,{type:'update',id:sourceButton.id,targetId:sourceDoor.id,expected:{targetId:null}}).state;
   await writeFile(dataPath,JSON.stringify(initial));
-  const app=await createWorldServer({dataPath,users:{[token]:actor,[bobToken]:{id:'bob',role:'builder'}},port:0});
+  const users={[token]:actor,[bobToken]:{id:'bob',role:'builder'}};let app=await createWorldServer({dataPath,users,port:0});
   t.after(async()=>{if(app?.listening)await app.shutdown();await rm(directory,{recursive:true,force:true});});
   await app.start();
-  const url='http://127.0.0.1:'+app.address().port,headersFor=value=>({Authorization:'Bearer '+value,'Content-Type':'application/json'});
+  let url='http://127.0.0.1:'+app.address().port;const headersFor=value=>({Authorization:'Bearer '+value,'Content-Type':'application/json'});
   async function api(path,method='GET',body,auth=token){
     const response=await fetch(url+path,{method,headers:headersFor(auth),body:method==='POST'?JSON.stringify(body):undefined,redirect:'error'});
     return {status:response.status,value:await response.json()};
@@ -1542,11 +1543,11 @@ test('private blueprints preview locally, Cancel writes nothing, and lost Apply 
   };
   const initialState=(await api('/state')).value,baseObjectCount=initialState.objects.length;
   const storageValues=new Map(),storage={getItem:key=>storageValues.get(key)??null,setItem:(key,value)=>storageValues.set(key,value),removeItem:key=>storageValues.delete(key)};
-  function configured(){
+  function configured(state=initialState){
     const h=prepareProjectRenderer(rendererHarness(),{storage,request,worldId:initialState.worldId,ownerId:'alice'});
     const added=[],removed=[];
-    h.context.worldState=initialState;h.context.role='builder';h.context.meId='alice';
-    h.context.objectData=new Map(initialState.objects.map(object=>[object.id,object]));
+    h.context.worldState=state;h.context.role='builder';h.context.meId='alice';
+    h.context.objectData=new Map(state.objects.map(object=>[object.id,object]));
     h.context.selectedIds=new Set();h.context.scene={add:mesh=>added.push(mesh),remove:mesh=>removed.push(mesh)};
     return {h,added,removed};
   }
@@ -1599,6 +1600,54 @@ test('private blueprints preview locally, Cancel writes nothing, and lost Apply 
   assert.equal(placedButton.targetId,placedDoor.id,'the server remaps the internal link within the copied group');
   assert.equal((await api('/blueprints')).value.blueprints[0].placements.length,1);
   assert.deepEqual((await api('/blueprints','GET',undefined,bobToken)).value.blueprints,[],'blueprint lists stay private to the authenticated player');
+  assert.equal((await api('/blueprints/'+saved[0].id+'/versions','GET',undefined,bobToken)).status,404,'version records stay private too');
+  const extraBuild=await api('/command','POST',{type:'build',objectType:'block',position:{x:6,y:0,z:0}});
+  assert.equal(extraBuild.status,200);
+  const sourceExtra=extraBuild.value.object;
+  const beforeVersionSave=(await api('/state')).value;h2.context.worldState=beforeVersionSave;
+  h2.context.objectData=new Map(beforeVersionSave.objects.map(object=>[object.id,object]));h2.context.selectedIds=new Set([sourceButton.id,sourceDoor.id,sourceExtra.id]);
+  h2.element('personal-blueprint-select').value=saved[0].id;await h2.element('personal-blueprint-select').listeners.change();
+  assert.equal(h2.element('personal-blueprint-version-select').value,'1');
+  assert.equal(h2.element('personal-blueprint-message').textContent,'Blueprint versions loaded.');
+  assert.match(h2.element('personal-blueprint-verification').textContent,/Version 1: 1 server-confirmed placement/);
+  assert.equal(await h2.run('saveSelectedPersonalBlueprint()'),true);
+  const versionsAfterSave=(await api('/blueprints/'+saved[0].id+'/versions')).value;
+  assert.equal(versionsAfterSave.currentVersion,2);assert.deepEqual(versionsAfterSave.versions.map(item=>item.members.length),[2,3]);
+  h2.element('personal-blueprint-version-select').value='1';await h2.element('personal-blueprint-version-select').listeners.change();
+  assert.match(h2.element('personal-blueprint-verification').textContent,/Version 1: 1 server-confirmed placement/);
+  h2.element('personal-blueprint-version-select').value='2';await h2.element('personal-blueprint-version-select').listeners.change();
+  assert.equal(h2.element('personal-blueprint-version-select').value,'2');
+  assert.match(h2.element('personal-blueprint-verification').textContent,/No server-confirmed placements for version 2/);
+  for(const [id,value] of [['personal-blueprint-anchor-x','20'],['personal-blueprint-anchor-y','1'],['personal-blueprint-anchor-z','20']])h2.element(id).value=value;
+  h2.element('personal-blueprint-rotation').value='90';
+  await h2.element('personal-blueprint-form').listeners.submit({preventDefault(){}});
+  assert.equal(h2.run('personalBlueprintPreview.apply.blueprintVersion'),2,'preview is bound to the selected immutable version');
+  const beforeVersionCancel=(await api('/state')).value.objects.length,postsBeforeVersionCancel=applyPosts;
+  await h2.element('personal-blueprint-cancel').listeners.click();
+  assert.equal(applyPosts,postsBeforeVersionCancel);assert.equal((await api('/state')).value.objects.length,beforeVersionCancel);
+  await h2.element('personal-blueprint-form').listeners.submit({preventDefault(){}});loseApply=true;
+  await h2.element('personal-blueprint-apply').listeners.click();
+  assert.equal(applyPosts,4);assert.match(h2.element('personal-blueprint-message').textContent,/outcome is unknown/);
+  const pendingV2=JSON.parse(storageValues.get(pendingKey));assert.equal(pendingV2.body.blueprintVersion,2);
+  const beforeServerRestart=(await api('/state')).value,version2ApplyBody=applyBodies[3];
+  const version2Evidence=(await api('/blueprints/'+saved[0].id+'/versions')).value.versions.find(item=>item.version===2).verificationEvidence[0];
+  assert.equal(version2Evidence.operationId,version2ApplyBody.operationId);assert.equal(version2Evidence.objectIds.length,3);
+  assert.equal(beforeServerRestart.objects.length,baseObjectCount+2+1+3,'the first v2 request persisted one three-shape group');
+  await app.shutdown();app=await createWorldServer({dataPath,users,port:0});await app.start();url='http://127.0.0.1:'+app.address().port;
+  const afterServerRestart=(await api('/state')).value,h3=configured(afterServerRestart).h;
+  await h3.run('syncPersonalBlueprintContext(worldState)');
+  assert.equal(applyPosts,4,'renderer restart does not replay the unresolved v2 Apply automatically');
+  h3.element('personal-blueprint-select').value=saved[0].id;await h3.element('personal-blueprint-select').listeners.change();
+  assert.equal(h3.element('personal-blueprint-version-select').value,'2');
+  assert.match(h3.element('personal-blueprint-verification').textContent,/Version 2: 1 server-confirmed placement/);
+  assert.doesNotMatch(h3.element('personal-blueprint-verification').textContent,/Version 1/,'the selected version never displays another version’s evidence');
+  await h3.element('personal-blueprint-resume').listeners.click();
+  assert.equal(applyPosts,5);assert.deepEqual(applyBodies[4],version2ApplyBody,'recovery resends the exact v2 body and operation ID');
+  const afterV2Resume=(await api('/state')).value;assert.equal(afterV2Resume.objects.length,afterServerRestart.objects.length,'restart replay creates no duplicate group');
+  const version2Copies=version2Evidence.objectIds.map(id=>afterV2Resume.objects.find(object=>object.id===id));
+  assert.equal(version2Copies.find(item=>item.type==='button').targetId,version2Copies.find(item=>item.type==='door').id,
+    'the copied v2 button remains linked to the copied v2 door after server restart');
+  assert.match(h3.element('personal-blueprint-verification').textContent,/Version 2: 1 server-confirmed placement/);
   activeToken=bobToken;h2.context.worldConnectionGeneration++;
   const bobState=(await api('/state','GET',undefined,bobToken)).value;
   await h2.run('syncPersonalBlueprintContext('+JSON.stringify(bobState)+')');
@@ -1606,4 +1655,59 @@ test('private blueprints preview locally, Cancel writes nothing, and lost Apply 
   h2.context.role='admin';h2.context.meId='bob';h2.context.selectedIds=new Set([sourceButton.id]);
   await h2.run('renderPersonalBlueprints()');await h2.run('saveSelectedPersonalBlueprint()');
   assert.equal(h2.element('personal-blueprint-save').disabled,true,'admin cannot capture another player’s source objects');
+});
+
+
+test('blueprint version refresh keeps newer messages and ignores stale selection responses',async()=>{
+  const firstId='11111111-1111-4111-8111-111111111111',secondId='22222222-2222-4222-8222-222222222222';
+  const member={localId:'m0',objectType:'block',position:{x:0,y:0,z:0},size:{x:2,y:2,z:2},color:'#c8a570'};
+  const makeBlueprint=id=>({id,version:1,sourceWorldId:'world-a',ownerId:'alice',sourceRevision:1,requiredCapabilities:[],members:[member],placements:[]});
+  const blueprints=[makeBlueprint(firstId),makeBlueprint(secondId)];
+  const h=prepareProjectRenderer(rendererHarness(),{worldId:'world-a',ownerId:'alice'});
+  h.context.selectedIds=new Set();h.context.objectData=new Map();
+  const pending=[];let resolveBlueprintList,notifyVersionStart=null;
+  h.context.request=pathname=>{
+    if(pathname==='/blueprints')return new Promise(resolve=>{resolveBlueprintList=resolve;});
+    assert.ok(pathname==='/blueprints/'+firstId+'/versions'||pathname==='/blueprints/'+secondId+'/versions');
+    return new Promise((resolve,reject)=>{
+      pending.push({resolve,reject});
+      if(notifyVersionStart){const notify=notifyVersionStart;notifyVersionStart=null;notify();}
+    });
+  };
+  h.run("personalBlueprintOwnerId='alice';personalBlueprintWorldId='world-a';personalBlueprintRole='builder';personalBlueprintLoadAttempted=true;personalBlueprints="+JSON.stringify(blueprints)+";renderPersonalBlueprints();");
+  const versionsFor=blueprintId=>({blueprintId,currentVersion:1,versions:[{version:1,sourceRevision:1,requiredCapabilities:[],members:[member],verificationEvidence:[]}]});
+  const select=h.element('personal-blueprint-select');
+  select.value=firstId;const oldRead=select.listeners.change();
+  assert.equal(h.run('personalBlueprintVersionLoading'),true);
+  select.value=secondId;const currentRead=select.listeners.change();
+  assert.equal(pending.length,2);
+  h.run("personalBlueprintMessage='A placement warning from another operation.';renderPersonalBlueprints();");
+  pending[1].resolve(versionsFor(secondId));await currentRead;
+  assert.equal(h.run('selectedPersonalBlueprintId'),secondId);
+  assert.equal(h.run('personalBlueprintVersionsBlueprintId'),secondId);
+  assert.equal(h.element('personal-blueprint-message').textContent,'A placement warning from another operation.');
+  pending[0].resolve(versionsFor(firstId));await oldRead;
+  assert.equal(h.run('selectedPersonalBlueprintId'),secondId);
+  assert.equal(h.run('personalBlueprintVersionsBlueprintId'),secondId);
+
+  const versionStarted=new Promise(resolve=>{notifyVersionStart=resolve;});
+  const listRefresh=h.run('refreshPersonalBlueprints()');
+  resolveBlueprintList({blueprints});await versionStarted;
+  assert.equal(pending.length,3);
+  pending[2].reject(new Error('private rejection detail'));await listRefresh;
+  assert.equal(h.element('personal-blueprint-message').textContent,'Blueprint versions could not be loaded. Refresh to try again.');
+  assert.doesNotMatch(h.element('personal-blueprint-message').textContent,/private rejection detail/);
+
+  const staleRead=h.run('refreshPersonalBlueprintVersions()');
+  assert.equal(pending.length,4);
+  select.value='';await select.listeners.change();
+  const clearedMessage='Preview cleared because the selected blueprint changed.';
+  assert.equal(h.run('selectedPersonalBlueprintId'),null);
+  assert.equal(h.run('personalBlueprintVersionLoading'),false);
+  pending[3].resolve(versionsFor(secondId));await staleRead;
+  assert.equal(h.run('selectedPersonalBlueprintId'),null);
+  assert.equal(h.run('personalBlueprintVersionsBlueprintId'),null);
+  assert.equal(h.run('personalBlueprintVersions.length'),0);
+  assert.equal(h.element('personal-blueprint-version-select').value,'');
+  assert.equal(h.element('personal-blueprint-message').textContent,clearedMessage);
 });
