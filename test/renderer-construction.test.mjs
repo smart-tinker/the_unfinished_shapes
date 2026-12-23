@@ -1764,8 +1764,14 @@ test('agent blueprint preview uses the Personal Blueprints Apply and durable Res
  assert.equal((await api('/state')).value.objects.length,before);
  await deliver(h,2);
  await h.element('personal-blueprint-apply').listeners.click();
- assert.equal(applyPosts,1);assert.match(h.element('personal-blueprint-message').textContent,/outcome is unknown/i);
  assert.deepEqual(decisions.map(item=>item[1]),['cancel','apply']);
+ const message=h.element('personal-blueprint-message').textContent;
+ const outcome=/Placement outcome is unknown/i.test(message)?'unknown':
+   /The proposed Apply could not be prepared/i.test(message)?'decision-rejected':
+   /Recovery information could not be saved/i.test(message)?'persistence-rejected':
+   /world or catalog changed|conversation changed/i.test(message)?'stale-context':'other';
+ assert.equal(outcome,'unknown',`unexpected safe Apply outcome: ${outcome}`);
+ assert.equal(applyPosts,1);
  const pendingKey='tus.personal-blueprint-pending:'+encodeURIComponent('alice')+':'+encodeURIComponent(state.worldId);
  const pending=JSON.parse(storageValues.get(pendingKey));assert.equal(pending.blueprintId,blueprint.id);assert.equal(pending.memberCount,1);
  const exactBody=structuredClone(pending.body);assert.deepEqual(applyBodies[0],exactBody);
