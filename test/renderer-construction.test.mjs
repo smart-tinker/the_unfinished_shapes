@@ -2,11 +2,12 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
 import {rendererHarness} from './support/renderer-harness.mjs';
-import {mkdtemp,rm} from 'node:fs/promises';
+import {mkdtemp,rm,writeFile} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import path from 'node:path';
 import {createWorldServer} from '../src/server.mjs';
 import {createGameToolSession} from '../src/game-tools.mjs';
+import {applyCommand,emptyWorld} from '../src/world.mjs';
 
 function prepareProjectRenderer(h,{storage,request,bridge,worldId,ownerId,includeProjects=true}={}) {
  h.context.localStorage=storage||{getItem:()=>null,setItem(){},removeItem(){}};
@@ -1415,4 +1416,97 @@ test('late lighting Apply response cannot replace a newer polled world state',as
  assert.equal(h.context.worldState.revision,9);
  assert.deepEqual(JSON.parse(JSON.stringify(h.context.worldState.lighting)),{version:4,ambientIntensity:1.8,sunIntensity:2.2});
  assert.doesNotMatch(h.element('world-light-message').textContent,/shared world lighting saved/i);
+});
+
+test('agent lamp-rule proposal reaches one exact UI Apply while cancel and stale outcomes stay safe',async()=>{
+ const dir=await mkdtemp(path.join(tmpdir(),'tus-agent-lamp-rule-'));
+ const dataPath=path.join(dir,'world.json'),actor={id:'alice',role:'builder'};
+ let initial=applyCommand(emptyWorld(),actor,{type:'build',objectType:'button',position:{x:0,y:.25,z:0},size:{x:.5,y:.5,z:.25},color:'#445566'}).state;
+ initial=applyCommand(initial,actor,{type:'build',objectType:'lamp',position:{x:3,y:1,z:0},size:{x:.5,y:2,z:.5},color:'#667788'}).state;
+ await writeFile(dataPath,JSON.stringify(initial));
+ const token='builder-secret-12345',server=await createWorldServer({dataPath,users:{[token]:actor}});
+ await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));
+ const connection={url:'http://127.0.0.1:'+server.address().port,token,connectionId:'test-world'};
+ const session=createGameToolSession(connection),modelCalls=[],actionRequests=[],bridgeDecisions=[];
+ const request=async(pathname,method='GET',body)=>{
+  if(pathname==='/action')actionRequests.push({method,payload:structuredClone(body)});
+  const response=await fetch(connection.url+pathname,{method,headers:{Authorization:'Bearer '+token,'Content-Type':'application/json'},body:method==='GET'?undefined:JSON.stringify(body),redirect:'error'});
+  const value=await response.json();if(!response.ok)throw new Error(value.message||value.error);return value;
+ };
+ try{
+  const h=rendererHarness();
+  h.context.settings={threadId:'thread-1'};h.context.connected=true;h.context.busy=false;h.context.settingsGeneration=1;h.context.agentBuildPreview=null;
+  h.context.latestStateRevision=-1;h.context.SHAPE_TYPES=['stairs','ramp'];h.context.SHAPE_DIRECTIONS=['north','east','south','west'];
+  h.context.scene={add(){throw new Error('lamp-rule previews must not add ghost objects');},remove(){}};
+  h.context.updateWorldLighting=()=>{};h.context.poll=async()=>{};
+  h.context.bridge={decideBuildPreview(...args){bridgeDecisions.push(args);}};
+  h.context.request=request;h.context.acceptedThreadId='thread-1';h.context.currentTurnId='turn-1';
+  h.context.retiredTurns=new Set();h.context.toolRows=new Map();h.context.moveStarts=new Map();
+  h.load('function sameButtonLampRule(', 'function buttonLampRulePreviewCurrent(');
+  h.load('function addMessage(text, kind =','function updateChatControls()');
+  h.load('function clearAgentBuildPreview(', 'function buildDesign()');
+  h.load('function activityRow(', 'function startActivity()');
+  h.load('function toolArguments(', 'function notificationActivity(');
+  let eventId=0;
+  const deliver=(result,state)=>{
+   h.context.worldState=state;h.context.latestStateRevision=state.revision;h.context.busy=true;
+   h.context.event={type:'tool-result',threadId:'thread-1',turnId:'turn-1',id:++eventId,name:'world_action',result};
+   h.run('toolActivity(event)');
+   h.context.busy=false;h.run('updateAgentBuildPreviewControls()');
+   return h.element('chat').children.at(-1);
+  };
+  const modelProposal=async durationSeconds=>{
+   const call=async(name,args={})=>{modelCalls.push(name);return session.execute({name,arguments:args});};
+   const read=result=>JSON.parse(result.contentItems[0].text);
+   const state=read(await call('world_state'));
+   const catalog=read(await call('world_catalog'));
+   assert.ok(catalog.capabilities.find(item=>item.id==='button')?.actions.includes('configure_lamp_rule'));
+   const binding={worldId:catalog.worldId,catalogVersion:catalog.catalogVersion,capabilityId:'button',action:'configure_lamp_rule'};
+   const schema=read(await call('world_schema',binding));
+   assert.deepEqual(schema.inputSchema.required,['buttonId','rule','expectedVersion','expectedTargetVersion','expected']);
+   const button=state.objects.find(item=>item.type==='button'),lamp=state.objects.find(item=>item.type==='lamp');
+   const input={buttonId:button.id,rule:{lampId:lamp.id,durationSeconds,enabled:true},expectedVersion:button.version,
+    expectedTargetVersion:lamp.version,expected:{rule:button.rule??null}};
+   const result=await call('world_action',{...binding,input}),preview=read(result);
+   assert.equal(result.success,true);assert.deepEqual(preview.apply,{...binding,input});
+   return {state,result,preview};
+  };
+  const first=await modelProposal(10);
+  const altered=JSON.parse(first.result.contentItems[0].text);
+  altered.apply.input.rule.durationSeconds=11;
+  const mismatched={...first.result,contentItems:first.result.contentItems.map(item=>item.type==='inputText'?{...item,text:JSON.stringify(altered)}:item)};
+  await deliver(mismatched,first.state);
+  assert.equal(h.context.agentBuildPreview,null,'a visible preview cannot disagree with the returned exact action');
+  assert.equal(actionRequests.length,0);
+  const firstCard=deliver(first.result,first.state);
+  assert.ok(firstCard.textContent.includes(first.preview.preview.buttonId));
+  assert.ok(firstCard.textContent.includes(first.preview.preview.rule.lampId));
+  assert.match(firstCard.textContent,/10 seconds/);assert.match(firstCard.textContent,/timer starts when a player uses the button/i);
+  const apply=firstCard.children.find(node=>node.textContent==='Apply proposed lamp rule');
+  assert.ok(apply);assert.equal(apply.disabled,false);
+  await apply.listeners.click();
+  assert.equal(actionRequests.length,1);assert.equal(actionRequests[0].method,'POST');assert.deepEqual(actionRequests[0].payload,first.preview.apply);
+  let persisted=await request('/state');
+  assert.deepEqual(persisted.objects.find(item=>item.type==='button').rule,{lampId:first.preview.preview.rule.lampId,durationSeconds:10,enabled:true});
+  assert.deepEqual(bridgeDecisions,[],'UI Apply does not send an approval, follow-up turn or world_apply call');
+
+  const cancelled=await modelProposal(20),cancelCard=deliver(cancelled.result,cancelled.state);
+  const cancel=cancelCard.children.find(node=>node.textContent==='Cancel');assert.ok(cancel);
+  await cancel.listeners.click();
+  assert.equal(actionRequests.length,1,'Cancel sends no /action');
+  persisted=await request('/state');
+  assert.equal(persisted.objects.find(item=>item.type==='button').rule.durationSeconds,10);
+
+  const stale=await modelProposal(30),staleCard=deliver(stale.result,stale.state);
+  await request('/command','POST',{type:'update',id:stale.preview.apply.input.rule.lampId,intensity:2.5,expected:{intensity:2}});
+  const staleApply=staleCard.children.find(node=>node.textContent==='Apply proposed lamp rule');assert.ok(staleApply);
+  await staleApply.listeners.click();await staleApply.listeners.click();
+  assert.equal(actionRequests.length,2,'a stale one-shot Apply is not retried');
+  persisted=await request('/state');
+  assert.equal(persisted.objects.find(item=>item.type==='button').rule.durationSeconds,10);
+  assert.equal(persisted.objects.find(item=>item.type==='lamp').intensity,2.5);
+  assert.match(staleCard.textContent,/No retry was sent/);
+  assert.deepEqual(bridgeDecisions,[]);
+  assert.deepEqual(modelCalls,['world_state','world_catalog','world_schema','world_action','world_state','world_catalog','world_schema','world_action','world_state','world_catalog','world_schema','world_action']);
+ }finally{session.clear();await new Promise(resolve=>server.close(resolve));await rm(dir,{recursive:true,force:true});}
 });
