@@ -866,6 +866,7 @@ await withSmokeCleanup(async () => {
   const blueprintCopyIds = blueprintCopies.flatMap(copy => [copy.button.id, copy.lamp.id]);
   assert.equal(new Set(blueprintCopyIds).size, 4, 'each placement has independent object IDs');
   for (const copy of blueprintCopies) {
+    await moveAliceTo(copy.lamp.position.x);
     await select(alice, copy.lamp);
     await alice.page.waitForFunction(() => !document.querySelector('#edit-lamp-off').disabled);
     await alice.page.locator('#edit-lamp-off').click();
