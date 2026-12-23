@@ -328,7 +328,10 @@ test('a late personal project list cannot cross an owner or world switch',async(
  let resolveOld;
  const oldProject={id:'11111111-1111-4111-8111-111111111111',worldId:'world-a',ownerId:'alice',goal:'Alice private goal.',criteria:['Only Alice.'],status:'active',revision:0,operations:[]};
  const newProject={id:'22222222-2222-4222-8222-222222222222',worldId:'world-b',ownerId:'bob',goal:'Bob private goal.',criteria:['Only Bob.'],status:'active',revision:0,operations:[]};
+ const oldOperationId='33333333-3333-4333-8333-333333333333',pendingKey='tus.personal-project-apply:'+encodeURIComponent('alice')+':'+encodeURIComponent('world-a');
  stored.set(key,JSON.stringify({ownerId:'alice',worldId:'world-a',projectId:oldProject.id}));
+ stored.set(pendingKey,JSON.stringify({projectId:oldProject.id,operationId:oldOperationId,criterionIndex:0,body:{operationId:oldOperationId,worldId:'world-a',catalogVersion:1,criterionIndex:0,
+  actions:[{capabilityId:'block',action:'build',input:{}}]}}));
  h.context.localStorage={getItem:key=>stored.get(key)??null,setItem:(key,value)=>stored.set(key,value),removeItem:key=>stored.delete(key)};
  let reads=0;
  h.context.request=async()=>{
@@ -342,6 +345,7 @@ test('a late personal project list cannot cross an owner or world switch',async(
  assert.doesNotMatch(h.text(),/Alice private goal|Only Alice/);
  assert.match(h.text(),/Bob private goal/);
  assert.equal(stored.has(key),false,'the old selection pointer is removed on owner/world change');
+ assert.equal(stored.has(pendingKey),true,'switching owner/world preserves the old context pending operation for isolated reconciliation');
 });
 
 test('project errors expose fixed status copy, not server response text',async()=>{
@@ -360,7 +364,7 @@ test('project errors expose fixed status copy, not server response text',async()
  assert.doesNotMatch(h.text(),/private server detail sentinel/);
 });
 
-test('manual project Apply uses an explicit criterion, survives a lost response, and never replays the write',async t=>{
+test('manual project Apply reconciles a lost response on cancellation and allows later ordinary building',async t=>{
  const directory=await mkdtemp(path.join(tmpdir(),'shapes-manual-project-')),token='test-only-alice-token';
  let app;t.after(async()=>{if(app?.listening)await app.shutdown();await rm(directory,{recursive:true,force:true});});
  app=await createWorldServer({dataPath:path.join(directory,'world.json'),users:{[token]:{id:'alice',role:'builder'}},port:0});await app.start();
@@ -404,6 +408,16 @@ test('manual project Apply uses an explicit criterion, survives a lost response,
  assert.equal(h.element('build-apply').disabled,true,'an unresolved project Apply also blocks a new ordinary write');
  await h.element('build-apply').listeners.click();
  assert.equal(applyPosts,1,'the same pending project cannot be duplicated through ordinary Apply');
+ await h.element('personal-project-cancel').listeners.click();
+ assert.equal(values.has('tus.personal-project-apply:'+encodeURIComponent('alice')+':'+encodeURIComponent(state.worldId)),false,'the authoritative cancellation reconciles the one pending operation');
+ assert.equal(h.element('personal-project-status').textContent,'cancelled');
+ assert.match(h.element('personal-project-message').textContent,/previously submitted project Apply is confirmed/i);
+ h.element('build-project-criterion').value='';h.element('build-project-criterion').listeners.change();
+ assert.equal(h.element('build-apply').textContent,'Apply to world','the cancelled criterion is no longer a build target');
+ assert.equal(h.element('build-apply').disabled,false,'the same local preview can proceed as an ordinary build after cancellation');
+ await h.element('build-apply').listeners.click();
+ assert.equal(h.context.commands.length,1,'clearing only the project pending record allows a later ordinary build');
+ assert.equal(applyPosts,1,'cancellation and later building do not replay the project Apply');
  const persisted=(await api('/projects')).value.projects[0],linked=persisted.operations.find(operation=>operation.criterionIndex===1);
  assert.ok(linked,'the world server saved the selected criterion');
  assert.equal(linked.objectIds.length,1,'the manual preview is recorded as one approved action');
@@ -417,7 +431,7 @@ test('manual project Apply uses an explicit criterion, survives a lost response,
  await restarted.run("syncPersonalProjectContext({worldId:"+JSON.stringify(state.worldId)+",me:{id:'alice'}})");
  assert.equal(applyPosts,postsBeforeRestart,'restart does not replay a project write');
  assert.equal(restartedRequests.filter(item=>item.method==='POST').length,0,'project recovery is read-only');
- assert.equal(values.has('tus.personal-project-apply:'+encodeURIComponent('alice')+':'+encodeURIComponent(state.worldId)),false,'the server receipt reconciles the same pending operation');
+ assert.equal(values.has('tus.personal-project-apply:'+encodeURIComponent('alice')+':'+encodeURIComponent(state.worldId)),false,'cancellation reconciliation leaves no pending marker after reload');
  assert.equal(restarted.element('personal-project-select').value,project.id);
  await app.shutdown();app=null;
 });
@@ -642,6 +656,64 @@ test('project-linked Apply records the full selected group and restores a lost r
  await app.shutdown();app=null;
 });
 
+test('a cancelled project clears an absent pending Apply only after a read-only reload and preserves other contexts',async t=>{
+ const directory=await mkdtemp(path.join(tmpdir(),'shapes-project-cancel-')),token='test-only-alice-token';
+ let app;t.after(async()=>{if(app?.listening)await app.shutdown();await rm(directory,{recursive:true,force:true});});
+ app=await createWorldServer({dataPath:path.join(directory,'world.json'),users:{[token]:{id:'alice',role:'builder'}},port:0});await app.start();
+ const url='http://127.0.0.1:'+app.address().port,headers={Authorization:'Bearer '+token,'Content-Type':'application/json'};
+ const api=async(path,method='GET',body)=>{const response=await fetch(url+path,{method,headers,body:method==='POST'?JSON.stringify(body):undefined});return {status:response.status,value:await response.json()};};
+ const state=(await api('/state')).value,created=await api('/projects','POST',{goal:'Build a sheltered plaza.',criteria:['A player can enter.']});
+ assert.equal(created.status,200);const project=created.value,operationId='55555555-5555-4555-8555-555555555555';
+ const pending={projectId:project.id,operationId,criterionIndex:0,body:{operationId,worldId:state.worldId,catalogVersion:state.catalogVersion,criterionIndex:0,
+  actions:[{capabilityId:'block',action:'build',input:{position:{x:0,y:1,z:0},size:{x:2,y:2,z:2},color:'#123456'}}]}};
+ const key='tus.personal-project-apply:'+encodeURIComponent('alice')+':'+encodeURIComponent(state.worldId),
+  otherKey='tus.personal-project-apply:'+encodeURIComponent('bob')+':'+encodeURIComponent('other-world');
+ const otherOperationId='66666666-6666-4666-8666-666666666666',otherPending={projectId:'77777777-7777-4777-8777-777777777777',operationId:otherOperationId,criterionIndex:0,
+  body:{operationId:otherOperationId,worldId:'other-world',catalogVersion:1,criterionIndex:0,actions:[{capabilityId:'block',action:'build',input:{}}]}};
+ const values=new Map([['tus.personal-project-selection',JSON.stringify({ownerId:'alice',worldId:state.worldId,projectId:project.id})],[key,JSON.stringify(pending)],[otherKey,JSON.stringify(otherPending)]]);
+ const storage={getItem:name=>values.get(name)??null,setItem:(name,value)=>values.set(name,value),removeItem:name=>values.delete(name)};
+ let applyAttempts=0,cancelPosts=0;
+ const request=async(path,method='GET',body)=>{
+  if(method==='POST'&&path.endsWith('/apply')){applyAttempts++;throw new Error('synthetic lost Apply before server receipt');}
+  const response=await fetch(url+path,{method,headers,body:method==='POST'?JSON.stringify(body):undefined}),value=await response.json();
+  assert.equal(response.ok,true);
+  if(method==='POST'&&path.endsWith('/cancel')){cancelPosts++;throw new Error('synthetic lost cancellation response after commit');}
+  return value;
+ };
+ const h=prepareProjectRenderer(rendererHarness(),{storage,request,worldId:state.worldId,ownerId:'alice'});
+ await h.run("syncPersonalProjectContext({worldId:"+JSON.stringify(state.worldId)+",me:{id:'alice'}})");
+ assert.equal(h.element('personal-project-resume-apply').disabled,false,'the exact active pending operation is available for explicit resume before cancellation');
+ await h.element('personal-project-resume-apply').listeners.click();
+ assert.equal(applyAttempts,1);assert.equal(values.has(key),true,'an unknown Apply remains pending before cancellation is authoritative');
+ await h.element('personal-project-cancel').listeners.click();
+ assert.equal(cancelPosts,1);assert.equal(values.has(key),true,'a lost cancellation response cannot clear pending data');
+ const reloadRequests=[],reloaded=prepareProjectRenderer(rendererHarness(),{storage,worldId:state.worldId,ownerId:'alice',request:async(path,method='GET',body)=>{
+  reloadRequests.push({path,method,body});const response=await fetch(url+path,{method,headers,body:method==='POST'?JSON.stringify(body):undefined});
+  assert.equal(response.ok,true);return response.json();
+ }});
+ await reloaded.run("syncPersonalProjectContext({worldId:"+JSON.stringify(state.worldId)+",me:{id:'alice'}})");
+ assert.equal(values.has(key),false,'the fresh cancelled project with no matching operation is authoritative');
+ assert.equal(values.has(otherKey),true,'reconciliation clears only the current owner/world pending record');
+ assert.equal(reloaded.element('personal-project-status').textContent,'cancelled');
+ assert.match(reloaded.element('personal-project-message').textContent,/not recorded and will not be retried/i);
+ assert.equal(reloadRequests.some(call=>call.method==='POST'),false,'reload reconciles by read only');
+ assert.equal(applyAttempts,1,'reload does not replay the uncertain Apply');
+ const saved=(await api('/projects')).value.projects[0];assert.equal(saved.operations.length,0);
+ assert.equal((await api('/state')).value.objects.length,0,'cancellation does not create or remove world objects');
+ reloaded.context.worldState=state;reloaded.context.buildPreview=null;reloaded.context.editing=false;reloaded.context.selectedPreset='block';
+ reloaded.context.document.querySelectorAll=()=>[];reloaded.context.feedback=()=>{};reloaded.context.commands=[];
+ reloaded.context.command=async body=>{reloaded.context.commands.push(body);return {object:{id:'later-build',...body}};};
+ reloaded.load('function clearBuildPreview()','function clearAgentBuildPreview(');
+ reloaded.load('function buildDesign()','function pointerRay(');
+ reloaded.load("for (const button of document.querySelectorAll('[data-kind]'))","$('remove').addEventListener('click'");
+ reloaded.run('renderPersonalProjects()');reloaded.element('build-x').value='6';reloaded.element('build-z').value='4';
+ await reloaded.element('build-form').listeners.submit({preventDefault(){}});
+ assert.equal(reloaded.element('build-apply').disabled,false,'no matching operation after cancellation unlocks an ordinary build');
+ await reloaded.element('build-apply').listeners.click();
+ assert.equal(reloaded.context.commands.length,1,'the player can explicitly start another ordinary build');
+ assert.equal(applyAttempts,1,'the later build does not retry the cancelled project Apply');
+ await app.shutdown();app=null;
+});
 test('resuming an unknown project Apply is an explicit click with the same operation id and body',async()=>{
  const projectId='44444444-4444-4444-8444-444444444444',worldId='world-a',operationId='55555555-5555-4555-8555-555555555555';
  const body={operationId,worldId,catalogVersion:1,criterionIndex:0,actions:[{capabilityId:'block',action:'build',input:{position:{x:0,y:1,z:0},size:{x:2,y:2,z:2},color:'#123456'}}]};
@@ -671,6 +743,19 @@ test('resuming an unknown project Apply is an explicit click with the same opera
  assert.equal(storageValues.has('tus.personal-project-apply:'+encodeURIComponent('alice')+':'+encodeURIComponent(worldId)),false);
 });
 
+test('a cancelled project keeps pending recovery when its operation identity conflicts',async()=>{
+ const projectId='11111111-1111-4111-8111-111111111111',worldId='world-a',operationId='33333333-3333-4333-8333-333333333333';
+ const pending={projectId,operationId,criterionIndex:0,body:{operationId,worldId,catalogVersion:1,criterionIndex:0,
+  actions:[{capabilityId:'block',action:'build',input:{}}]}};
+ const project={id:projectId,worldId,ownerId:'alice',goal:'A private goal.',criteria:['Criterion one.','Criterion two.'],status:'cancelled',revision:2,
+  operations:[{id:operationId,criterionIndex:1,objectIds:['shape-a']}]};
+ const key='tus.personal-project-apply:'+encodeURIComponent('alice')+':'+encodeURIComponent(worldId),values=new Map([[key,JSON.stringify(pending)]]);
+ const storage={getItem:name=>values.get(name)??null,setItem:(name,value)=>values.set(name,value),removeItem:name=>values.delete(name)};
+ const h=prepareProjectRenderer(rendererHarness(),{storage,worldId,ownerId:'alice',request:async()=>({projects:[project]})});
+ await h.run("syncPersonalProjectContext({worldId:'world-a',me:{id:'alice'}})");
+ assert.equal(values.has(key),true,'the same operation ID with conflicting criterion data is ambiguous and must remain pending');
+ assert.doesNotMatch(h.element('personal-project-message').textContent,/confirmed|not recorded/i);
+});
 test('an operation in a different project cannot reconcile a pending Apply',async()=>{
  const projectId='11111111-1111-4111-8111-111111111111',otherProjectId='22222222-2222-4222-8222-222222222222',worldId='world-a',operationId='33333333-3333-4333-8333-333333333333';
  const body={operationId,worldId,catalogVersion:1,criterionIndex:0,actions:[{capabilityId:'block',action:'build',input:{position:{x:0,y:1,z:0},size:{x:2,y:2,z:2},color:'#123456'}}]};
