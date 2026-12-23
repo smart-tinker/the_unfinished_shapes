@@ -1711,3 +1711,73 @@ test('blueprint version refresh keeps newer messages and ignores stale selection
   assert.equal(h.element('personal-blueprint-version-select').value,'');
   assert.equal(h.element('personal-blueprint-message').textContent,clearedMessage);
 });
+
+test('agent blueprint preview uses the Personal Blueprints Apply and durable Resume path',async t=>{
+ const directory=await mkdtemp(path.join(tmpdir(),'tus-agent-blueprint-')),dataPath=path.join(directory,'world.json');
+ const actor={id:'alice',role:'builder'},token='test-only-alice-token',users={[token]:actor};
+ let server=await createWorldServer({dataPath,users}),url;
+ t.after(async()=>{if(server?.listening)await server.shutdown();await rm(directory,{recursive:true,force:true});});
+ await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));url='http://127.0.0.1:'+server.address().port;
+ const api=async(pathname,method='GET',body)=>{
+   const response=await fetch(url+pathname,{method,headers:{Authorization:'Bearer '+token,'Content-Type':'application/json'},body:method==='POST'?JSON.stringify(body):undefined,redirect:'error'});
+   return {status:response.status,value:await response.json()};
+ };
+ const built=await api('/command','POST',{type:'build',objectType:'block',position:{x:0,y:1,z:0},size:{x:2,y:2,z:2},color:'#123456'});
+ assert.equal(built.status,200);
+ let state=(await api('/state')).value;
+ const saved=await api('/blueprints','POST',{worldId:state.worldId,catalogVersion:state.catalogVersion,expectedRevision:state.revision,objectIds:[built.value.object.id]});
+ assert.equal(saved.status,200);const blueprint=saved.value,session=createGameToolSession({url,token}),storageValues=new Map(),storage={getItem:key=>storageValues.get(key)??null,setItem:(key,value)=>storageValues.set(key,value),removeItem:key=>storageValues.delete(key)};
+ let loseFirstApply=true,applyPosts=0,releaseCancel;const cancelGate=new Promise(resolve=>{releaseCancel=resolve;}),applyBodies=[],decisions=[];
+ const request=async(pathname,method='GET',body)=>{
+   const response=await fetch(url+pathname,{method,headers:{Authorization:'Bearer '+token,'Content-Type':'application/json'},body:method==='POST'?JSON.stringify(body):undefined,redirect:'error'});
+   const value=await response.json();assert.equal(response.ok,true);
+   if(method==='POST'&&pathname.endsWith('/apply')){
+     applyPosts++;applyBodies.push(structuredClone(body));
+     if(loseFirstApply){loseFirstApply=false;throw new Error('synthetic lost response');}
+   }
+   return value;
+ };
+ const bridge={decideBuildPreview(id,decision,threadId){decisions.push([id,decision,threadId]);return decision==='cancel'?cancelGate.then(()=>session.decide(id,decision,threadId)):Promise.resolve(session.decide(id,decision,threadId));}};
+ const prepare=async h=>{
+   prepareProjectRenderer(h,{storage,request,bridge,worldId:state.worldId,ownerId:'alice'});
+   h.context.worldState=state;h.context.role='builder';h.context.meId='alice';h.context.objectData=new Map(state.objects.map(object=>[object.id,object]));
+   h.context.selectedIds=new Set();h.context.scene={add(){},remove(){}};h.context.acceptedThreadId='thread-1';h.context.currentTurnId='turn-1';
+   h.context.retiredTurns=new Set();h.context.toolRows=new Map();h.context.moveStarts=new Map();
+   h.load('function activityRow(', 'function startActivity()');h.load('function toolArguments(', 'function notificationActivity(');
+   await h.run('syncPersonalBlueprintContext(worldState)');
+   return h;
+ };
+ const previewArgs={action:'preview',blueprintId:blueprint.id,blueprintVersion:1,worldId:state.worldId,catalogVersion:state.catalogVersion,anchor:{x:10,y:0,z:10},rotation:90};
+ const deliver=async(h,id)=>{
+   const result=await session.execute({name:'world_blueprint',threadId:'thread-1',arguments:previewArgs});
+   assert.equal(result.success,true);assert.doesNotMatch(result.contentItems[0].text,/operationId/);
+   h.context.busy=true;h.context.event={type:'tool-result',threadId:'thread-1',turnId:'turn-1',id,name:'world_blueprint',arguments:previewArgs,result};
+   h.run('toolActivity(event)');h.context.busy=false;
+   assert.equal(h.element('personal-blueprints').open,true);assert.equal(h.element('personal-blueprint-apply').disabled,false);
+ };
+ const h=await prepare(rendererHarness());
+ const before=(await api('/state')).value.objects.length;
+ await deliver(h,1);
+ const cancelling=h.element('personal-blueprint-cancel').listeners.click();
+ assert.equal(h.run('personalBlueprintPreview'),null,'Cancel clears the local preview before its best-effort main-process acknowledgement');
+ assert.equal(applyPosts,0,'Cancel never sends blueprint Apply');
+ releaseCancel();await cancelling;
+ assert.equal((await api('/state')).value.objects.length,before);
+ await deliver(h,2);
+ await h.element('personal-blueprint-apply').listeners.click();
+ assert.equal(applyPosts,1);assert.match(h.element('personal-blueprint-message').textContent,/outcome is unknown/i);
+ assert.deepEqual(decisions.map(item=>item[1]),['cancel','apply']);
+ const pendingKey='tus.personal-blueprint-pending:'+encodeURIComponent('alice')+':'+encodeURIComponent(state.worldId);
+ const pending=JSON.parse(storageValues.get(pendingKey));assert.equal(pending.blueprintId,blueprint.id);assert.equal(pending.memberCount,1);
+ const exactBody=structuredClone(pending.body);assert.deepEqual(applyBodies[0],exactBody);
+ const afterLost=(await api('/state')).value;assert.equal(afterLost.objects.length,before+1);
+ await server.shutdown();server=await createWorldServer({dataPath,users});await server.start();url='http://127.0.0.1:'+server.address().port;
+ state=(await api('/state')).value;
+ const h2=await prepare(rendererHarness());
+ assert.equal(applyPosts,1,'reload does not retry an unknown blueprint Apply automatically');
+ assert.equal(h2.element('personal-blueprint-resume').hidden,false);
+ await h2.element('personal-blueprint-resume').listeners.click();
+ assert.equal(applyPosts,2);assert.deepEqual(applyBodies[1],exactBody,'Resume sends the exact stored operation ID and payload');
+ assert.equal((await api('/state')).value.objects.length,before+1,'server receipt replay does not duplicate the blueprint group');
+ session.clear();
+});

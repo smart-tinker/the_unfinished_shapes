@@ -513,6 +513,7 @@ app.whenReady().then(async()=>{
       const session=gameToolSession;if(!session)throw new Error('The game tool session is disconnected.');
       const decision=session.decide(value.previewId,value.decision,value.threadId);
       if(value.decision==='cancel')return decision;
+      if(decision?.blueprintApply===true)return decision;
       const options=agentModelForThread(await settings(),value.threadId);
       const result=await current.send('The player explicitly approved the complete in-game build preview '+value.previewId+'. Call world_apply exactly once with only {previewId: '+JSON.stringify(value.previewId)+'}. Do not add, remove, or alter objects.',options||{});
       return {approved:true,turnId:result.turn?.id||null};

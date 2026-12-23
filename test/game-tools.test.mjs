@@ -384,3 +384,56 @@ test('scene snapshots validate and preserve versioned lighting and lamp access',
  assert.throws(()=>gameTools.captureSceneSnapshot({...state,lighting:{version:-1,ambientIntensity:1,sunIntensity:2}},sceneView(),'connection-1'),/lighting/i);
  assert.throws(()=>gameTools.captureSceneSnapshot({...state,objects:[{...lamp,range:0}]},sceneView(),'connection-1'),/lamp|light/i);
 });
+
+test('saved blueprint tools only list and preview; the player handoff carries the exact body outside model output',async t=>{
+ const dir=await mkdtemp(path.join(os.tmpdir(),'tus-blueprint-tool-')),dataPath=path.join(dir,'world.json');
+ const token='builder-secret-12345',viewer='viewer-secret-12345',users={[token]:{id:'alice',role:'builder'},[viewer]:{id:'bob',role:'viewer'}};
+ let server=await createWorldServer({dataPath,users}),url;
+ t.after(async()=>{if(server?.listening)await server.shutdown();await rm(dir,{recursive:true,force:true});});
+ await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));url='http://127.0.0.1:'+server.address().port;
+ const api=async(path,method='GET',body,auth=token)=>{
+   const response=await fetch(url+path,{method,headers:{Authorization:'Bearer '+auth,'Content-Type':'application/json'},body:method==='POST'?JSON.stringify(body):undefined,redirect:'error'});
+   return {status:response.status,value:await response.json()};
+ };
+ const built=await api('/command','POST',{type:'build',objectType:'block',position:{x:0,y:1,z:0},size:{x:2,y:2,z:2},color:'#123456'});
+ assert.equal(built.status,200);
+ const state=(await api('/state')).value;
+ const saved=await api('/blueprints','POST',{worldId:state.worldId,catalogVersion:state.catalogVersion,expectedRevision:state.revision,objectIds:[built.value.object.id]});
+ assert.equal(saved.status,200);const blueprint=saved.value,session=gameTools.createGameToolSession({url,token}),threadId='thread-1';
+ try{
+   const list=await session.execute({name:'world_blueprint',threadId,arguments:{action:'list'}});
+   const listing=JSON.parse(list.contentItems[0].text);assert.equal(list.success,true);
+   assert.deepEqual(listing,{action:'list',blueprints:[{blueprintId:blueprint.id,version:1,memberCount:1}]});
+   const versions=await session.execute({name:'world_blueprint',threadId,arguments:{action:'list',blueprintId:blueprint.id}});
+   assert.deepEqual(JSON.parse(versions.contentItems[0].text),{action:'list',blueprintId:blueprint.id,currentVersion:1,versions:[{version:1,memberCount:1}]});
+   const previewArgs={action:'preview',blueprintId:blueprint.id,blueprintVersion:1,worldId:state.worldId,catalogVersion:state.catalogVersion,anchor:{x:10,y:0,z:10},rotation:90};
+    const viewerSession=gameTools.createGameToolSession({url,token:viewer});
+    const viewerPreview=await viewerSession.execute({name:'world_blueprint',threadId,arguments:previewArgs});
+    assert.equal(viewerPreview.success,false,'the server remains the owner authorization boundary');
+    assert.doesNotMatch(viewerPreview.contentItems[0].text,new RegExp(blueprint.id));
+    viewerSession.clear();
+    assert.equal((await session.execute({name:'world_blueprint',threadId,arguments:{action:'apply',blueprintId:blueprint.id}})).success,false,'world_blueprint has no agent Apply action');
+   const before=(await api('/state')).value.objects.length;
+   const result=await session.execute({name:'world_blueprint',threadId,arguments:previewArgs});
+   assert.equal(result.success,true);const proposal=JSON.parse(result.contentItems[0].text);
+   assert.deepEqual(Object.keys(proposal),['action','previewId','blueprintId','blueprintVersion','worldId','catalogVersion','anchor','rotation','objects']);
+   assert.equal(Object.hasOwn(proposal,'operationId'),false);assert.equal(Object.hasOwn(proposal,'apply'),false);
+   assert.doesNotMatch(result.contentItems[0].text,/operationId|objectIds|ownerId|placements|verificationEvidence|fingerprint/);
+   assert.equal(Object.hasOwn(proposal.objects[0],'localId'),false);assert.equal(Object.hasOwn(proposal.objects[0],'link'),false);
+   assert.equal((await api('/state')).value.objects.length,before,'server preview creates no objects');
+   assert.equal((await session.execute({name:'world_apply',threadId,arguments:{previewId:proposal.previewId}})).success,false,'blueprint preview is not a world_apply preview');
+   assert.throws(()=>session.decide(proposal.previewId,'apply','other-thread'),/conversation/);
+   assert.deepEqual(session.decide(proposal.previewId,'cancel',threadId),{cancelled:true});
+   assert.equal((await api('/state')).value.objects.length,before,'Cancel creates no objects');
+   assert.throws(()=>session.decide(proposal.previewId,'apply',threadId),/no longer available/);
+   const afterCancel=await session.execute({name:'world_blueprint',threadId,arguments:previewArgs});
+   const second=JSON.parse(afterCancel.contentItems[0].text);
+   const apply=session.decide(second.previewId,'apply',threadId);
+   assert.equal(apply.blueprintApply,true);assert.equal(apply.blueprintId,blueprint.id);assert.equal(apply.memberCount,1);
+   assert.equal(apply.body.blueprintVersion,1);assert.equal(apply.body.worldId,state.worldId);assert.equal(apply.body.rotation,90);
+   assert.equal((await api('/state')).value.objects.length,before,'claiming the body for the renderer does not Apply');
+   assert.throws(()=>session.decide(second.previewId,'apply',threadId),/no longer available/);
+   assert.equal((await api('/blueprints','GET',undefined,viewer)).value.blueprints.length,0);
+   assert.equal(WORLD_TOOLS.find(tool=>tool.name==='world_blueprint').inputSchema.properties.action.enum.includes('apply'),false);
+ }finally{session.clear();}
+});

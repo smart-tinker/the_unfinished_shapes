@@ -54,7 +54,9 @@ test('connect initializes, starts workspace without invoking a model, and whitel
   assert.match(params.developerInstructions,/call world_state before acting/);
   assert.match(params.developerInstructions,/world_catalog.*world_schema.*world_action/);
   assert.match(params.developerInstructions,/button lamp timer.*configure_lamp_rule/);
-  assert.match(params.developerInstructions,/atomic set of 1–32 objects.*world_preview/);
+  assert.match(params.developerInstructions,/world_blueprint.*only to list or preview.*player.*Apply.*must not call world_apply or world_command/);
+  assert.match(params.developerInstructions,/never translate the blueprint to world_preview\/world_apply/);
+  assert.match(params.developerInstructions,/atomic set of 1–32 ordinary objects.*world_preview/);
   f.bridge.stop(); assert.equal(f.child.killed,true);
 });
 
@@ -290,9 +292,26 @@ test('fresh game thread registers dynamic tools without selecting arbitrary hist
   assert.equal(f.requests.some(m=>m.method==='thread/list'),false);
   const init=f.requests.find(m=>m.method==='initialize'); assert.equal(init.params.capabilities.experimentalApi,true);
   const start=f.requests.find(m=>m.method==='thread/start');
-  assert.deepEqual(start.params.dynamicTools.map(t=>t.name),['world_state','world_catalog','world_schema','world_action','world_preview','world_apply','world_command']);
+  assert.deepEqual(start.params.dynamicTools.map(t=>t.name),['world_state','world_catalog','world_schema','world_action','world_preview','world_blueprint','world_apply','world_command']);
+  const blueprintTool=start.params.dynamicTools.find(t=>t.name==='world_blueprint'),applyTool=start.params.dynamicTools.find(t=>t.name==='world_apply');
+  assert.deepEqual(blueprintTool.inputSchema.properties.action.enum,['list','preview']);
+  assert.match(applyTool.description,/ordinary.*never use this tool for a saved blueprint/);
   assert.ok(start.params.dynamicTools.every(t=>t.type==='function' && t.inputSchema.type==='object'));
   f.bridge.stop();
+});
+
+
+test('saved conversations keep legacy tools and cannot invoke world_blueprint',async()=>{
+ const f=fixture(),events=[];await f.start({threadId:'saved-thread'});f.bridge.on('event',event=>events.push(event));
+ const resume=f.requests.find(message=>message.method==='thread/resume');
+ assert.ok(resume);assert.equal(resume.params.dynamicTools,undefined);
+ await f.bridge.send('Read blueprint options');
+ const common={threadId:'saved-thread',turnId:'turn1',arguments:{action:'list'}};
+ f.reply({id:701,method:'item/tool/call',params:{...common,tool:'world_blueprint'}});
+ assert.equal(f.requests.at(-1).result.success,false);assert.equal(events.filter(event=>event.type==='tool').length,0);
+ f.reply({id:702,method:'item/tool/call',params:{...common,tool:'world_preview',arguments:{objects:[]}}});
+ assert.equal(events.filter(event=>event.type==='tool'&&event.name==='world_preview').length,1,'legacy construction tools remain available');
+ f.bridge.stop();
 });
 
 test('dynamic tools route separately with exact arguments and structured response',async()=>{
@@ -332,6 +351,9 @@ test('tool boundary observes fixed categories without affecting authorization', 
   f.reply({id:98,method:'item/tool/call',params:{...params,tool:'world_action'}});
   assert.deepEqual(seen.at(-1),{name:'world_action',outcome:'accepted'});
   assert.equal(events.filter(e=>e.type==='tool'&&e.id===98).length,1);
+  f.reply({id:99,method:'item/tool/call',params:{...params,tool:'world_blueprint',arguments:{action:'list'}}});
+  assert.deepEqual(seen.at(-1),{name:'world_blueprint',outcome:'accepted'});
+  assert.equal(events.filter(e=>e.type==='tool'&&e.id===99).length,1);
   f.bridge.stop();
 });
 

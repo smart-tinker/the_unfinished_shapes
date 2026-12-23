@@ -108,17 +108,89 @@ async function sendWorldCommand(command, connection) {
     const value=await response.json(); return toolResult(response.ok,value);
   } catch(error) { return toolResult(false,{error:error.message}); }
 }
+const blueprintIdPattern=/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+function blueprintVector(value,min,max){return exactKeys(value,['x','y','z'])&&['x','y','z'].every(axis=>inRange(value[axis],min,max));}
+async function blueprintRequest(connection,path,body){
+  const response=await fetch(connection.url+path,{method:body?'POST':'GET',headers:{Authorization:'Bearer '+connection.token,'Content-Type':'application/json'},
+    body:body?JSON.stringify(body):undefined,signal:AbortSignal.timeout(5000),redirect:'error'});
+  if(!response.ok)throw new Error('Saved blueprint request was refused.');
+  return response.json();
+}
+async function runBlueprintTool(event,connection){
+  const args=event.arguments;
+  if(typeof event.threadId!=='string'||!event.threadId||!record(args)||typeof args.action!=='string')return {result:toolResult(false,{error:'A saved blueprint action is required.'})};
+  try{
+    if(args.action==='list'&&(exactKeys(args,['action'])||exactKeys(args,['action','blueprintId']))){
+      if(Object.hasOwn(args,'blueprintId')&&!blueprintIdPattern.test(args.blueprintId))throw new Error('Invalid saved blueprint ID.');
+      if(!Object.hasOwn(args,'blueprintId')){
+        const value=await blueprintRequest(connection,'/blueprints');
+        if(!exactKeys(value,['blueprints'])||!Array.isArray(value.blueprints)||value.blueprints.length>1000)throw new Error('Invalid saved blueprint list.');
+        const blueprints=value.blueprints.map(item=>{
+          if(!record(item)||!blueprintIdPattern.test(item.id)||item.version!==1||!Array.isArray(item.members)||item.members.length<1||item.members.length>32)
+            throw new Error('Invalid saved blueprint list.');
+          return {blueprintId:item.id,version:item.version,memberCount:item.members.length};
+        });
+        return {result:toolResult(true,{action:'list',blueprints})};
+      }
+      const value=await blueprintRequest(connection,'/blueprints/'+args.blueprintId+'/versions');
+      if(!exactKeys(value,['blueprintId','currentVersion','versions'])||value.blueprintId!==args.blueprintId||!Number.isSafeInteger(value.currentVersion)||
+         value.currentVersion<1||!Array.isArray(value.versions)||value.versions.length!==value.currentVersion)
+        throw new Error('Invalid saved blueprint versions.');
+      const versions=value.versions.map(item=>{
+        if(!record(item)||!Number.isSafeInteger(item.version)||item.version<1||item.version>value.currentVersion||!Array.isArray(item.members)||
+           item.members.length<1||item.members.length>32)throw new Error('Invalid saved blueprint versions.');
+        return {version:item.version,memberCount:item.members.length};
+      });
+      if(versions.some((item,index)=>item.version!==index+1))throw new Error('Invalid saved blueprint versions.');
+      return {result:toolResult(true,{action:'list',blueprintId:value.blueprintId,currentVersion:value.currentVersion,versions})};
+    }
+    if(args.action!=='preview'||!exactKeys(args,['action','blueprintId','blueprintVersion','worldId','catalogVersion','anchor','rotation'])||
+       !blueprintIdPattern.test(args.blueprintId)||!blueprintIdPattern.test(args.worldId)||!Number.isSafeInteger(args.blueprintVersion)||args.blueprintVersion<1||
+       !Number.isSafeInteger(args.catalogVersion)||args.catalogVersion<1||!blueprintVector(args.anchor,-1000,1000)||![0,90,180,270].includes(args.rotation))
+      throw new Error('Invalid saved blueprint preview request.');
+    const body={worldId:args.worldId,catalogVersion:args.catalogVersion,blueprintVersion:args.blueprintVersion,anchor:args.anchor,rotation:args.rotation};
+    const value=await blueprintRequest(connection,'/blueprints/'+args.blueprintId+'/preview',body);
+    const preview=value?.preview,apply=value?.apply;
+    if(!exactKeys(value,['preview','apply'])||!exactKeys(preview,['blueprintId','blueprintVersion','worldId','catalogVersion','anchor','rotation','objects'])||
+       preview.blueprintId!==args.blueprintId||preview.blueprintVersion!==args.blueprintVersion||preview.worldId!==args.worldId||
+       preview.catalogVersion!==args.catalogVersion||preview.rotation!==args.rotation||!blueprintVector(preview.anchor,-1000,1000)||
+       !['x','y','z'].every(axis=>preview.anchor[axis]===args.anchor[axis])||!Array.isArray(preview.objects)||preview.objects.length<1||preview.objects.length>32||
+       !exactKeys(apply,['operationId','worldId','catalogVersion','blueprintVersion','anchor','rotation'])||!blueprintIdPattern.test(apply.operationId)||
+       apply.worldId!==args.worldId||apply.catalogVersion!==args.catalogVersion||apply.blueprintVersion!==args.blueprintVersion||apply.rotation!==args.rotation||
+       !blueprintVector(apply.anchor,-1000,1000)||!['x','y','z'].every(axis=>apply.anchor[axis]===args.anchor[axis]))
+      throw new Error('Invalid saved blueprint preview response.');
+    const objects=preview.objects.map(item=>buildDesign({objectType:item?.objectType,position:item?.position,size:item?.size,color:item?.color,
+      ...(Object.hasOwn(item||{},'direction')?{direction:item.direction}:{}),...(Object.hasOwn(item||{},'text')?{text:item.text}:{}),
+      ...(Object.hasOwn(item||{},'name')?{name:item.name}:{})}));
+    const previewId=randomUUID();
+    return {result:toolResult(true,{action:'preview',previewId,blueprintId:args.blueprintId,blueprintVersion:args.blueprintVersion,
+      worldId:args.worldId,catalogVersion:args.catalogVersion,anchor:preview.anchor,rotation:preview.rotation,objects}),
+      pending:{previewId,threadId:event.threadId,blueprintId:args.blueprintId,memberCount:objects.length,body:structuredClone(apply),
+        worldId:args.worldId,catalogVersion:args.catalogVersion,blueprintVersion:args.blueprintVersion,anchor:structuredClone(args.anchor),rotation:args.rotation}};
+  }catch{return {result:toolResult(false,{error:'The saved blueprint request could not be confirmed.'})};}
+}
 export function createGameToolSession(connection) {
-  let pending = null;
+  let pending = null, pendingBlueprint = null;
   return {
-    clear() { pending = null; },
+    clear() { pending = null; pendingBlueprint = null; },
     decide(previewId, decision, threadId) {
+      if (typeof previewId === 'string' && typeof threadId === 'string' && pendingBlueprint?.previewId === previewId && pendingBlueprint.threadId === threadId) {
+        if (decision === 'cancel') { pendingBlueprint = null; return {cancelled:true}; }
+        if (decision !== 'apply') throw new Error('Build preview decision is invalid or already used.');
+        const current = pendingBlueprint; pendingBlueprint = null;
+        return {blueprintApply:true,blueprintId:current.blueprintId,memberCount:current.memberCount,body:structuredClone(current.body)};
+      }
       if (typeof previewId !== 'string' || typeof threadId !== 'string' || !pending || pending.previewId !== previewId || pending.threadId !== threadId || pending.attempted) throw new Error('Build preview is no longer available for this conversation.');
       if (decision === 'cancel') { pending = null; return {cancelled:true}; }
       if (decision !== 'apply' || pending.approved) throw new Error('Build preview decision is invalid or already used.');
       pending.approved = true; return {approved:true};
     },
     async execute(event) {
+      if (event.name === 'world_blueprint') {
+        const result=await runBlueprintTool(event,connection);
+        if(result.pending)pendingBlueprint=result.pending;
+        return result.result;
+      }
       if (event.name === 'world_preview') {
         if (typeof event.threadId !== 'string' || !exactKeys(event.arguments,['objects']) || !Array.isArray(event.arguments.objects) || event.arguments.objects.length < 1 || event.arguments.objects.length > 32) return toolResult(false,{error:'world_preview requires 1–32 explicit object designs.'});
         try {
