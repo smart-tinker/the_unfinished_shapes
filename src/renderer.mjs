@@ -2002,7 +2002,7 @@ $('edit-form').addEventListener('submit', async event => {
       feedback(error.message, true);
     }
   }
-  finally { editing = false; const object = objectData.get(selectedId); $('edit-fields').disabled = !object || !(role === 'admin' || (role === 'builder' && object.ownerId === meId)); $('edit-interaction-fields').disabled = !object || !(role === 'admin' || object.ownerId === meId); $('edit-reset').disabled = !object || !(role === 'admin' || (role === 'builder' && object.ownerId === meId) || (['door','gate','button','lamp'].includes(object.type) && object.ownerId === meId)); }
+  finally { editing = false; const object = objectData.get(selectedId); $('edit-fields').disabled = !object || !(role === 'admin' || (role === 'builder' && object.ownerId === meId)); $('edit-interaction-fields').disabled = !object || !(role === 'admin' || object.ownerId === meId); $('edit-reset').disabled = !object || !(role === 'admin' || (role === 'builder' && object.ownerId === meId) || (['door','gate','button','lamp'].includes(object.type) && object.ownerId === meId)); if (selectedId === id && generation === settingsGeneration && !inspectorDirty) fillInspector(objectData.get(id)); }
 });
 function setFullscreenState(value) {
   isFullscreen = value === true;

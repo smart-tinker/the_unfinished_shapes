@@ -1149,6 +1149,22 @@ test('inspector submits access and button links with exact current values',async
 });
 
 
+test('saving lamp access refreshes its selected action after the edit lock clears',async()=>{
+ const h=rendererHarness(),sent=[];
+ const lamp={id:'lamp-1',type:'lamp',ownerId:'alice',color:'#ffe3a1',position:{x:2,y:.5,z:0},size:{x:.5,y:.5,z:.5},blocksMovement:false,supportsPlayer:false,on:true,intensity:1,range:8,usePolicy:'owner_admin',version:1};
+ h.context.role='viewer';h.context.meId='alice';h.context.editing=false;h.context.inspectorDirty=false;h.context.inspectorBase=structuredClone(lamp);
+ h.context.selectedId=lamp.id;h.context.selectedIds=new Set([lamp.id]);h.context.objectData=new Map([[lamp.id,structuredClone(lamp)]]);
+ h.context.worldState={objects:[lamp]};h.context.settingsGeneration=0;h.context.buttonLampRuleStatus=()=>'';
+ h.context.command=async body=>{sent.push(structuredClone(body));return {object:{...lamp,usePolicy:body.usePolicy,version:lamp.version+1}};};
+ h.context.clearMovePreview=()=>{};h.context.feedback=()=>{};
+ h.load('function fillInspector(object)','function updateMovePreviewFromInspector()');
+ h.run('fillInspector(inspectorBase)');h.element('edit-use-policy').value='all_players';
+ h.load("$('edit-form').addEventListener('submit'",'function setFullscreenState(');
+ await h.element('edit-form').listeners.submit({preventDefault(){}});
+ assert.deepEqual(sent,[{type:'update',id:lamp.id,usePolicy:'all_players',expected:{usePolicy:'owner_admin'}}]);
+ assert.equal(h.element('edit-lamp-off').disabled,false);
+});
+
 test('lamp and lighting controls are exposed in the client',()=>{
  const html=readFileSync(new URL('../src/index.html',import.meta.url),'utf8');
  assert.match(html,/data-kind="lamp"/);

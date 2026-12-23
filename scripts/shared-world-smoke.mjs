@@ -604,6 +604,7 @@ await withSmokeCleanup(async () => {
    await alice.page.waitForFunction(()=>document.querySelector('#world-message').textContent.includes('Shape added to the shared world.'));
    let lampState=await state();const lamp=lampState.objects.find(object=>object.type==='lamp');
    assert.ok(lamp);assert.equal(lamp.on,true);assert.equal(lamp.usePolicy,'owner_admin');
+   const originalLampUsePolicy=lamp.usePolicy;
    await Promise.all(clients.map(client=>client.page.waitForFunction(revision=>Number(document.querySelector('#revision').textContent.split(' ')[1])>=revision,lampState.revision)));
    await select(alice,lamp);
    await alice.page.locator('#edit-lamp-off').click();
@@ -623,6 +624,7 @@ await withSmokeCleanup(async () => {
   await alice.page.waitForFunction(()=>document.querySelector('#edit-message').textContent.includes('Changes saved on the server.'));
   lampState=await waitForState(snapshot=>snapshot.objects.find(object=>object.id===lamp.id)?.usePolicy==='all_players','lamp access for both players to be saved');
   await Promise.all(clients.map(client=>client.page.waitForFunction(revision=>Number(document.querySelector('#revision').textContent.split(' ')[1])>=revision,lampState.revision)));
+  assert.equal(await alice.page.locator('#edit-lamp-off').isDisabled(),false,'saving lamp access refreshes the selected action immediately');
   await select(alice,lampState.objects.find(object=>object.id===lamp.id));
   await alice.page.locator('#edit-lamp-off').click();
   await alice.page.waitForFunction(()=>document.querySelector('#world-message').textContent.includes('Interactive action applied.'));
@@ -734,6 +736,12 @@ await withSmokeCleanup(async () => {
   await Promise.all(clients.map(client=>client.page.waitForFunction(revision=>Number(document.querySelector('#revision').textContent.split(' ')[1])>=revision,afterTimerButtonRemoval.revision)));
   assert.equal(afterTimerButtonRemoval.objects.some(object=>object.id===timerButton.id),false);
   await select(alice,afterTimerButtonRemoval.objects.find(object=>object.id===lamp.id));
+  await alice.page.locator('#edit-use-policy').selectOption(originalLampUsePolicy);
+  await alice.page.locator('#edit-interaction-apply').click();
+  await alice.page.waitForFunction(()=>document.querySelector('#edit-message').textContent.includes('Changes saved on the server.'));
+  lampState=await waitForState(snapshot=>snapshot.objects.find(object=>object.id===lamp.id)?.usePolicy===originalLampUsePolicy,'the original lamp access policy to be restored');
+  await Promise.all(clients.map(client=>client.page.waitForFunction(revision=>Number(document.querySelector('#revision').textContent.split(' ')[1])>=revision,lampState.revision)));
+  assert.equal(await alice.page.locator('#edit-lamp-on').isDisabled(),false,'the selected lamp action remains available after access is restored');
   await alice.page.locator('#edit-lamp-on').click();
   await alice.page.waitForFunction(()=>document.querySelector('#world-message').textContent.includes('Interactive action applied.'));
   lampState=await waitForState(snapshot=>snapshot.objects.find(object=>object.id===lamp.id)?.on===true,'lamp on state to be restored for the existing restart gate');
