@@ -112,9 +112,9 @@ test('a stale catalog response after a world switch cannot activate either world
   const click=h.element('lamp-build-access-action').listeners.click();
   await waitForSignal(oldCatalogStarted,'Timed out waiting for the stale catalog request.');
   h.run('settings.serverUrl="http://world-b";worldConnectionGeneration=1;worldState='+JSON.stringify(stateB)+';role="admin";');
-  await h.run('updateLampBuildAccess(worldState)');
+  await waitForSignal(h.run('updateLampBuildAccess(worldState)'),'New-world catalog read did not settle within 5 seconds.');
   releaseOldCatalog(catalogA);
-  await click;
+  await waitForSignal(click,'Stale-world activation did not settle after the old catalog was released.');
   assert.equal(calls.some(call=>call.method==='POST'),false);
   assert.match(h.element('lamp-build-access-status').textContent,/does not support lamp\/build v1/i);
   assert.equal(h.element('lamp-build-access-action').hidden,true);
