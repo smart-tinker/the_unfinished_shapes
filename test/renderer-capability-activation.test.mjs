@@ -107,8 +107,8 @@ test('a stale catalog response after a world switch cannot activate either world
     return Promise.resolve(catalogB);
   };
   const h=activationUI('http://world-a','test-token',stateA,requestHandler);
-  h.context.lampBuildCatalogKey='0|world-a|1';h.context.lampBuildCatalog=catalogA;
-  await h.run('updateLampBuildAccess(worldState)');
+  h.run('lampBuildCatalogKey="0|world-a|1";lampBuildCatalog='+JSON.stringify(catalogA)+';');
+  await waitForSignal(h.run('updateLampBuildAccess(worldState)'),'Initial world access render did not settle.');
   const click=h.element('lamp-build-access-action').listeners.click();
   await waitForSignal(oldCatalogStarted,'Timed out waiting for the stale catalog request.');
   h.run('settings.serverUrl="http://world-b";worldConnectionGeneration=1;worldState='+JSON.stringify(stateB)+';role="admin";');
