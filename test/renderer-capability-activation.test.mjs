@@ -28,7 +28,7 @@ function activationUI(url,token,state,requestHandler) {
   h.context.crypto={randomUUID:()=> '22222222-2222-4222-8222-222222222222'};
   h.context.bridge={request:requestHandler};
   h.load("function request(path, method = 'GET', body) {",'function avatar(');
-  h.load('function updateLampBuildAccess(state=worldState) {','function labelTexture(');
+  h.load('function lampBuildActionInstalled(','function labelTexture(');
   return h;
 }
 const operationId='11111111-1111-4111-8111-111111111120';

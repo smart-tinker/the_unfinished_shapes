@@ -1280,7 +1280,7 @@ function renderWorld(state, movementVersion = localMovementVersion) {
   }
   for (const [id, mesh] of otherPlayers) if (!live.has(id)) { scene.remove(mesh); disposeGroup(mesh); otherPlayers.delete(id); }
   if(typeof renderPersonalBlueprints==='function')renderPersonalBlueprints();
-  updateLampBuildAccess(state);
+  if(typeof updateLampBuildAccess==='function')updateLampBuildAccess(state);
 }
 async function poll() {
   if(!bridge)return null;
@@ -2713,7 +2713,7 @@ async function saveSettings({ reconnecting = false } = {}) {
   }
   settings = next; settingsGeneration++;clearButtonLampRulePreview('Local timer preview discarded because settings changed.');if(worldConnectionChanged){worldConnectionGeneration++;pendingRemovals.clear();clearPersonalProjectState();}$('lighting-quality').value=settings.lightingQuality||'full';updateWorldLighting(worldState);
   const { token, ...persisted } = settings; await bridge.saveSettings(persisted);
-  worldRevision = -1; objectSnapshot = ''; worldState = { lighting:{version:0,ambientIntensity:2.6,sunIntensity:3.1}, objects: [] };updateLampBuildAccess(worldState);worldLightingPreview=null;lightingInputVersion=-1;lampLights.clear(); meId = null; playerPosition = { x: 0, y: 0, z: 0 }; playerVelocityY = 0; jumpRequested = false; lastPosition = ''; latestStateRevision = -1; localMovementVersion++; moveStarts.clear();
+  worldRevision = -1; objectSnapshot = ''; worldState = { lighting:{version:0,ambientIntensity:2.6,sunIntensity:3.1}, objects: [] };if(typeof updateLampBuildAccess==='function')updateLampBuildAccess(worldState);updateLampBuildAccess(worldState);worldLightingPreview=null;lightingInputVersion=-1;lampLights.clear(); meId = null; playerPosition = { x: 0, y: 0, z: 0 }; playerVelocityY = 0; jumpRequested = false; lastPosition = ''; latestStateRevision = -1; localMovementVersion++; moveStarts.clear();
   if (scene) { selectObject(null); objectData.clear(); for (const mesh of meshes.values()) { sceneRoot.remove(mesh); disposeGroup(mesh); } meshes.clear(); beaconLabels.clear();lampLights.clear(); for (const mesh of otherPlayers.values()) { scene.remove(mesh); disposeGroup(mesh); } otherPlayers.clear(); }
   await poll();
 }
