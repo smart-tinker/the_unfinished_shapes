@@ -1683,7 +1683,7 @@ test('private lamp build step waits for this world activation and applies once a
  const mismatched={...operation,operationId:'cccccccc-cccc-4ccc-8ccc-cccccccccccc',
   actions:[{...operation.actions[0],input:{...step.input,position:{...step.input.position,x:9}}}]};
  const mismatch=await request(urlA,'/projects/'+project.id+'/apply',mismatched);
- assert.equal(mismatch.status,409);assert.equal((await mismatch.json()).error,'schema_mismatch');
+ assert.equal(mismatch.status,400);assert.equal((await mismatch.json()).error,'schema_mismatch');
  assert.equal(await readFile(dataPath,'utf8'),beforePreview);
  await appA.shutdown();
  appA=await createWorldServer({dataPath,users,port:0});
