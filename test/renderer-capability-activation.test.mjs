@@ -13,6 +13,10 @@ function worldRequestHandlerSource(main) {
   assert.ok(start>=0&&end>start,'the main-process world request handler is present');
   return main.slice(start,end);
 }
+function waitForSignal(promise,label) {
+  let timer;
+  return Promise.race([promise,new Promise((_,reject)=>{timer=setTimeout(()=>reject(new Error(label)),5000);})]).finally(()=>clearTimeout(timer));
+}
 function registerWorldRequest(source,fetchImpl) {
   let requestHandler;
   runInNewContext(source,{
@@ -32,14 +36,15 @@ function activationUI(url,token,state,requestHandler) {
   return h;
 }
 const operationId='11111111-1111-4111-8111-111111111120';
-test('admin activation reaches the server once through UI and IPC; builder waits and a lost reply is reconciled without construction',async t=>{
+test('admin activation reaches the server once through UI and IPC; builder waits and a lost reply is reconciled without construction',{timeout:10000},async t=>{
   const dir=await mkdtemp(path.join(os.tmpdir(),'tus-lamp-activation-')),dataPath=path.join(dir,'world.json');
   const users={'activation-admin-token':{id:'local-admin',role:'admin'},'activation-builder-token':{id:'builder',role:'builder'}};
   const server=await createWorldServer({dataPath,users});
   await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));
-  t.after(async()=>{await new Promise(resolve=>server.close(resolve));await rm(dir,{recursive:true,force:true});});
+  let releaseAdminCatalog=()=>{};
+  t.after(async()=>{releaseAdminCatalog();await new Promise(resolve=>{server.close(resolve);server.closeAllConnections?.();});await rm(dir,{recursive:true,force:true});});
   const url='http://127.0.0.1:'+server.address().port,adminToken='activation-admin-token',builderToken='activation-builder-token',calls=[];
-  let loseNextAdminActivationReply=false,holdNextAdminCatalog=false,releaseAdminCatalog,markAdminCatalogStarted;
+  let loseNextAdminActivationReply=false,holdNextAdminCatalog=false,markAdminCatalogStarted;
   const adminCatalogStarted=new Promise(resolve=>{markAdminCatalogStarted=resolve;});
   const adminCatalogGate=new Promise(resolve=>{releaseAdminCatalog=resolve;});
   const main=await readFile(new URL('../src/main.mjs',import.meta.url),'utf8');
@@ -72,7 +77,7 @@ test('admin activation reaches the server once through UI and IPC; builder waits
   assert.equal(admin.element('lamp-build-access-action').hidden,false);
   holdNextAdminCatalog=true;loseNextAdminActivationReply=true;
   const click=admin.element('lamp-build-access-action').listeners.click();
-  await adminCatalogStarted;
+  await waitForSignal(adminCatalogStarted,'Timed out waiting for the controlled admin catalog request.');
   const duplicateClick=admin.element('lamp-build-access-action').listeners.click();
   assert.equal(admin.element('lamp-build-access-action').disabled,true);
   releaseAdminCatalog();
@@ -87,13 +92,14 @@ test('admin activation reaches the server once through UI and IPC; builder waits
   assert.equal(after.objects.length,0,'activation never starts construction');
 });
 
-test('a stale catalog response after a world switch cannot activate either world',async()=>{
+test('a stale catalog response after a world switch cannot activate either world',{timeout:10000},async t=>{
   const stateA={worldId:'world-a',catalogVersion:1,catalog:[],me:{id:'admin',role:'admin'}};
   const stateB={worldId:'world-b',catalogVersion:1,catalog:[],me:{id:'admin',role:'admin'}};
   const catalogA={worldId:'world-a',catalogVersion:1,installedActions:[{capabilityId:'lamp',action:'build',actionVersion:1}],capabilities:[{id:'lamp',actions:[]}],activations:[]};
   const catalogB={worldId:'world-b',catalogVersion:1,installedActions:[],capabilities:[{id:'lamp',actions:[]}],activations:[]};
-  let releaseOldCatalog,markOldCatalogStarted;
+  let releaseOldCatalog=()=>{},markOldCatalogStarted;
   const oldCatalogStarted=new Promise(resolve=>{markOldCatalogStarted=resolve;}),calls=[];
+  t.after(()=>releaseOldCatalog(catalogA));
   const requestHandler=request=>{
     calls.push({serverUrl:request.serverUrl,path:request.path,method:request.method});
     if(request.path!=='/catalog')return Promise.reject(new Error('unexpected test request'));
@@ -104,7 +110,7 @@ test('a stale catalog response after a world switch cannot activate either world
   h.context.lampBuildCatalogKey='0|world-a|1';h.context.lampBuildCatalog=catalogA;
   await h.run('updateLampBuildAccess(worldState)');
   const click=h.element('lamp-build-access-action').listeners.click();
-  await oldCatalogStarted;
+  await waitForSignal(oldCatalogStarted,'Timed out waiting for the stale catalog request.');
   h.run('settings.serverUrl="http://world-b";worldConnectionGeneration=1;worldState='+JSON.stringify(stateB)+';role="admin";');
   await h.run('updateLampBuildAccess(worldState)');
   releaseOldCatalog(catalogA);
