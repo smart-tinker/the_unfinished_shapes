@@ -446,7 +446,7 @@ app.whenReady().then(async()=>{
   handle('codex:find',()=>findCodex({appAsarStat:file=>originalFs.promises.stat(file)}));
   handle('path:choose',async(kind)=>{if(!['workspace','codex'].includes(kind)) throw new Error('Unsupported path choice');const result=await dialog.showOpenDialog(win,{title:kind==='workspace'?'Choose game repository':'Choose Codex executable',properties:[kind==='workspace'?'openDirectory':'openFile']});return result.canceled?null:result.filePaths[0];});
   handle('world:request', async({serverUrl:url,token,method='GET',path:route,body})=>{
-    const routes={'/state':'GET','/catalog':'GET','/command':'POST','/schema':'POST','/preview':'POST','/action':'POST'};
+    const routes={'/state':'GET','/catalog':'GET','/command':'POST','/schema':'POST','/preview':'POST','/action':'POST','/capabilities/activate':'POST'};
     const projectId='[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}';
     const projectCancel=typeof route==='string'&&method==='POST'&&new RegExp('^/projects/'+projectId+'/cancel$','i').test(route);
     const projectApply=typeof route==='string'&&method==='POST'&&new RegExp('^/projects/'+projectId+'/apply$','i').test(route);
@@ -466,6 +466,9 @@ app.whenReady().then(async()=>{
       }
       if(blueprintWrite&&response.status>=400&&response.status<500&&typeof result?.error==='string'&&/^[a-z][a-z0-9_]{0,63}$/.test(result.error))
         return {blueprintRefused:true,error:result.error};
+      if(route==='/capabilities/activate'&&method==='POST'&&response.status>=400&&response.status<500&&
+        ['already_active','forbidden','incompatible_action_version','operation_conflict','revision_exhausted','schema_mismatch','stale_version','unsupported_capability','wrong_world'].includes(result?.error))
+        return {activationRefused:true,error:result.error};
       throw new Error(result.message||result.error||('HTTP '+response.status));
     }
     return result;
