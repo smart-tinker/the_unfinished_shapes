@@ -70,7 +70,7 @@ function validateLighting(value) {
   if (!exactKeys(value,['version','ambientIntensity','sunIntensity']) || !Number.isSafeInteger(value.version) || value.version < 0 ||
       !inRange(value.ambientIntensity,0,4) || !inRange(value.sunIntensity,0,5)) fail('invalid_state','Invalid saved world lighting.',500);
 }
-export function emptyWorld() { return { version: 7, worldId: randomUUID(), catalogVersion: 1, catalog: defaultCatalog(), revision: 0, lighting:defaultLighting(), objects: [], players: [], projects: [], blueprints: [], activations: [] }; }
+export function emptyWorld() { return { version: 8, worldId: randomUUID(), catalogVersion: 1, catalog: defaultCatalog(), revision: 0, lighting:defaultLighting(), objects: [], players: [], projects: [], blueprints: [], activations: [] }; }
 export function migrateWorld(state) {
   if (state?.version === 1) return migrateWorld(validateWorld({...state,version:2,worldId:randomUUID(),catalogVersion:1,catalog:defaultCatalog()}));
   if (state?.version === 2) return migrateWorld({...validateWorld(state),version:3,projects:[]});
@@ -98,34 +98,67 @@ export function migrateWorld(state) {
       ? [{id:randomUUID(),operationId:randomUUID(),capabilityId:'lamp',action:'build',actionVersion:1,
         catalogVersion:migrated.catalogVersion,revision:migrated.revision}]
       : [];
-    return validateWorld({...migrated,version:7,activations});
+    return migrateWorld({...migrated,version:7,activations});
+  }
+  if (state?.version===7) {
+    const migrated=validateWorld(state);
+    return validateWorld({...migrated,version:8,projects:migrated.projects.map(project=>({...project,steps:[]}))});
   }
   return validateWorld(state);
 }
 function validLandmarkLabel(value, max, multiline = false) {
   return typeof value === 'string' && value.trim().length > 0 && [...value].length <= max && !/[\u0000-\u0008\u000b-\u001f\u007f]/.test(value) && (multiline || !/[\r\n]/.test(value));
 }
-function validateProject(project, worldId, worldRevision) {
-  const uuid = worldIdPattern;
-  const projectKeys=['id','worldId','ownerId','goal','criteria','status','revision','operations'];
+function validProjectTaskUrl(value) {
+  if (typeof value !== 'string' || value.length > 2048) return false;
+  try { const url = new URL(value); return url.protocol === 'https:' && !!url.hostname && !url.username && !url.password; }
+  catch { return false; }
+}
+function validProjectStep(step,worldId,criteriaLength) {
+  const keys=['stepId','worldId','catalogVersion','criterionIndex','capabilityId','action','actionVersion','input'];
+  if ((!exactKeys(step,keys)&&!exactKeys(step,[...keys,'taskUrl'])) ||
+      typeof step.stepId!=='string' || !worldIdPattern.test(step.stepId) || step.worldId!==worldId ||
+      !Number.isSafeInteger(step.catalogVersion) || step.catalogVersion<1 ||
+      !Number.isSafeInteger(step.criterionIndex) || step.criterionIndex<0 || step.criterionIndex>=criteriaLength ||
+      step.capabilityId!=='lamp' || step.action!=='build' || step.actionVersion!==1 ||
+      !exactKeys(step.input,['position','size','color']) || !exactKeys(step.input.position,['x','y','z']) ||
+      !exactKeys(step.input.size,['x','y','z']) || typeof step.input.color!=='string' || !/^#[a-f0-9]{6}$/i.test(step.input.color) ||
+      (Object.hasOwn(step,'taskUrl')&&!validProjectTaskUrl(step.taskUrl))) return false;
+  try { vector(step.input.position); vector(step.input.size,true); return true; } catch { return false; }
+}
+function validateProject(project, worldId, worldRevision, saveVersion) {
+  const uuid = worldIdPattern, versioned=saveVersion>=8;
+  const projectKeys=['id','worldId','ownerId','goal','criteria','status','revision','operations',...(versioned?['steps']:[])];
   if ((!exactKeys(project,projectKeys)&&!exactKeys(project,[...projectKeys,'siteNotes'])) ||
       (Object.hasOwn(project,'siteNotes')&&(typeof project.siteNotes!=='string'||[...project.siteNotes].length>1000||/[\u0000-\u0009\u000b-\u001f\u007f-\u009f]/.test(project.siteNotes)||(project.siteNotes.trim().length>0&&!validLandmarkLabel(project.siteNotes,1000,true)))) ||
       typeof project.id !== 'string' || !uuid.test(project.id) || project.worldId !== worldId ||
       typeof project.ownerId !== 'string' || !/^[a-zA-Z0-9_-]{1,64}$/.test(project.ownerId) ||
       !validLandmarkLabel(project.goal,2000,true) || !Array.isArray(project.criteria) || project.criteria.length < 1 || project.criteria.length > 32 ||
       project.criteria.some(item => !validLandmarkLabel(item,240)) || !['active','cancelled'].includes(project.status) ||
-      !Number.isSafeInteger(project.revision) || project.revision < 0 || !Array.isArray(project.operations) || project.operations.length > 1000)
+      !Number.isSafeInteger(project.revision) || project.revision < 0 || !Array.isArray(project.operations) || project.operations.length > 1000 ||
+      (versioned&&(!Array.isArray(project.steps)||project.steps.length>1000)))
     fail('invalid_state','Invalid saved project.',500);
-  const operationIds = new Set();
+  const stepIds=new Set();
+  if (versioned) for (const step of project.steps) {
+    if (!validProjectStep(step,worldId,project.criteria.length) || stepIds.has(step.stepId))
+      fail('invalid_state','Invalid saved project step.',500);
+    stepIds.add(step.stepId);
+  }
+  const operationIds = new Set(), linkedStepIds=new Set();
   for (const operation of project.operations) {
-    if ((!exactKeys(operation,['id','fingerprint','revision','objectIds'])&&!exactKeys(operation,['id','fingerprint','revision','objectIds','criterionIndex'])) || typeof operation.id !== 'string' || !uuid.test(operation.id) ||
+    const hasCriterionIndex=Object.hasOwn(operation,'criterionIndex'),hasStepId=Object.hasOwn(operation,'stepId');
+    const keys=['id','fingerprint','revision','objectIds',...(hasCriterionIndex?['criterionIndex']:[]),...(hasStepId?['stepId']:[])];
+    if (!exactKeys(operation,keys) || typeof operation.id !== 'string' || !uuid.test(operation.id) ||
         operationIds.has(operation.id) || typeof operation.fingerprint !== 'string' || !/^[a-f0-9]{64}$/.test(operation.fingerprint) ||
         !Number.isSafeInteger(operation.revision) || operation.revision < 0 || operation.revision > worldRevision ||
         !Array.isArray(operation.objectIds) || operation.objectIds.length < 1 || operation.objectIds.length > 32 ||
         operation.objectIds.some(id => typeof id !== 'string' || !uuid.test(id)) || new Set(operation.objectIds).size !== operation.objectIds.length ||
-        (Object.hasOwn(operation,'criterionIndex')&&(!Number.isSafeInteger(operation.criterionIndex)||operation.criterionIndex<0||operation.criterionIndex>=project.criteria.length)))
+        (hasCriterionIndex&&(!Number.isSafeInteger(operation.criterionIndex)||operation.criterionIndex<0||operation.criterionIndex>=project.criteria.length)) ||
+        (hasStepId&&(!versioned || !hasCriterionIndex || typeof operation.stepId!=='string' || !stepIds.has(operation.stepId) || linkedStepIds.has(operation.stepId) ||
+          project.steps.find(step=>step.stepId===operation.stepId)?.criterionIndex!==operation.criterionIndex)))
       fail('invalid_state','Invalid saved project operation.',500);
     operationIds.add(operation.id);
+    if(hasStepId)linkedStepIds.add(operation.stepId);
   }
 }
 function validWorldActivation(activation) {
@@ -139,7 +172,7 @@ function validWorldActivation(activation) {
     Number.isSafeInteger(activation.revision) && activation.revision>=0;
 }
 export function validateWorld(state) {
-  if (!state || ![1,2,3,4,5,6,7].includes(state.version) || (state.version >= 2 && (typeof state.worldId !== 'string' || !worldIdPattern.test(state.worldId) || !Number.isSafeInteger(state.catalogVersion) || state.catalogVersion < 1 || !validCatalog(state.catalog))) ||
+  if (!state || ![1,2,3,4,5,6,7,8].includes(state.version) || (state.version >= 2 && (typeof state.worldId !== 'string' || !worldIdPattern.test(state.worldId) || !Number.isSafeInteger(state.catalogVersion) || state.catalogVersion < 1 || !validCatalog(state.catalog))) ||
       (state.version >= 3 && (!Array.isArray(state.projects) || state.projects.length > 1000)) ||
       (state.version >= 5 && (!Array.isArray(state.blueprints) || state.blueprints.length > 1000)) ||
       (state.version >= 7 && (!Array.isArray(state.activations) || state.activations.length > 1000)) ||
@@ -204,7 +237,7 @@ export function validateWorld(state) {
   if (state.version >= 3) {
     const projectIds = new Set();
     for (const project of state.projects) {
-      validateProject(project,state.worldId,state.revision);
+      validateProject(project,state.worldId,state.revision,state.version);
       if (projectIds.has(project.id)) fail('invalid_state','Duplicate saved project.',500);
       projectIds.add(project.id);
     }
@@ -290,7 +323,8 @@ export function requireWorldActionActivation(state,capabilityId,action) {
 }
 export function worldCatalog(state, catalog = state.catalog) {
   const capabilities=structuredClone(catalog).map(entry=>({...entry,actions:entry.actions.filter(action=>worldActionIsActive(state,entry.id,action))}));
-  return {worldId:state.worldId,catalogVersion:state.catalogVersion,capabilities,
+  const installedActions=catalog.flatMap(entry=>entry.actions.map(action=>({capabilityId:entry.id,action,actionVersion:worldActionVersion(entry.id,action)}))).filter(item=>item.actionVersion!==null);
+  return {worldId:state.worldId,catalogVersion:state.catalogVersion,capabilities,installedActions,
     activations:(state.activations??[]).map(worldActivationView)};
 }
 export function worldSchema(state, request, catalog = state.catalog) {
@@ -365,6 +399,17 @@ function boundAction(state, payload, catalog) {
     ...(SHAPE_TYPES.includes(payload.capabilityId)?{direction:input.direction}:{}),
     ...(payload.capabilityId==='sign'?{text:input.text}:{}),
     ...(payload.capabilityId==='beacon'?{name:input.name}:{})};
+}
+export function validateProjectActionStep(state,step,criterionCount,catalog=state.catalog) {
+  if (step?.worldId!==state.worldId) fail('wrong_world','Project step targets a different world.',409);
+  if (!Number.isSafeInteger(step?.catalogVersion) || step.catalogVersion!==state.catalogVersion)
+    fail('stale_version','The world catalog changed. Read it again before saving.',409);
+  if (!Number.isSafeInteger(step?.actionVersion) || step.actionVersion!==worldActionVersion(step?.capabilityId,step?.action))
+    fail('stale_version','The installed action version changed. Read the catalog again.',409);
+  if (!validProjectStep(step,state.worldId,criterionCount))
+    actionError('Project step does not match the installed lamp/build action version or project criterion.');
+  boundAction(state,{worldId:step.worldId,catalogVersion:step.catalogVersion,capabilityId:step.capabilityId,action:step.action,input:step.input},catalog);
+  return structuredClone(step);
 }
 export function previewWorldAction(state, actor, payload, catalog = state.catalog) {
   const command = boundAction(state,payload,catalog);

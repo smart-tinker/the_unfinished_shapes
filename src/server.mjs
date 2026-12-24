@@ -4,7 +4,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createHash, randomUUID } from 'node:crypto';
 import { performance } from 'node:perf_hooks';
-import { applyCommand, applyWorldAction, applyWorldActions, applyBlueprintPlacement, activateWorldCapability, createWorldBlueprint, createWorldBlueprintVersion, emptyWorld, migrateWorld, validateBlueprintPlacementInput, validateCatalog, validateWorld, worldActionVersion, worldActivationView, worldCatalog, worldSchema, previewBlueprintPlacement, previewWorldAction, mechanics, WorldError } from './world.mjs';
+import { applyCommand, applyWorldAction, applyWorldActions, applyBlueprintPlacement, activateWorldCapability, createWorldBlueprint, createWorldBlueprintVersion, emptyWorld, migrateWorld, validateBlueprintPlacementInput, validateCatalog, validateWorld, validateProjectActionStep, worldActionVersion, worldActivationView, worldCatalog, worldSchema, previewBlueprintPlacement, previewWorldAction, mechanics, WorldError } from './world.mjs';
 
 const projectIdPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 function exactKeys(value,keys) { return value && typeof value === 'object' && !Array.isArray(value) && Object.keys(value).length === keys.length && keys.every(key=>Object.hasOwn(value,key)); }
@@ -51,33 +51,51 @@ function blueprintVersionsView(blueprint) {
 }
 function projectView(state,project) {
   const objects=new Set(state.objects.map(object=>object.id));
-  const steps=project.operations.filter(operation=>Object.hasOwn(operation,'criterionIndex')).map(operation=>{
+  const appliedSteps=project.operations.filter(operation=>Object.hasOwn(operation,'criterionIndex')).map(operation=>{
     const missingObjectIds=operation.objectIds.filter(id=>!objects.has(id));
-    return {stepId:operation.id,criterionIndex:operation.criterionIndex,objectIds:[...operation.objectIds],missingObjectIds,
+    return {stepId:operation.stepId??operation.id,criterionIndex:operation.criterionIndex,objectIds:[...operation.objectIds],missingObjectIds,
       status:missingObjectIds.length?'waiting':'verified',reason:missingObjectIds.length?'required_object_missing':null};
   });
+  const plannedSteps=(project.steps??[]).map(step=>{
+    const operation=project.operations.find(item=>item.stepId===step.stepId);
+    const missingObjectIds=operation?operation.objectIds.filter(id=>!objects.has(id)):[];
+    const installed=state.catalog.find(item=>item.id===step.capabilityId)?.actions.includes(step.action);
+    const stale=step.worldId!==state.worldId || step.catalogVersion!==state.catalogVersion ||
+      step.actionVersion!==worldActionVersion(step.capabilityId,step.action) || !installed;
+    const active=(state.activations??[]).some(item=>item.capabilityId===step.capabilityId && item.action===step.action &&
+      item.actionVersion===step.actionVersion && item.catalogVersion===step.catalogVersion);
+    const status=operation?'applied':project.status==='cancelled'?'cancelled':stale?'stale_version':active?'ready':'waiting';
+    const reason=operation?(missingObjectIds.length?'required_object_missing':null):
+      project.status==='cancelled'?'project_cancelled':stale?'stale_version':active?null:'capability_not_activated';
+    return {...structuredClone(step),status,reason,objectIds:operation?[...operation.objectIds]:[],
+      missingObjectIds,...(operation?{operationId:operation.id,revision:operation.revision}:{})};
+  });
   const criteria=project.criteria.map((_,index)=>{
-    const linked=steps.filter(step=>step.criterionIndex===index),verified=linked.some(step=>step.status==='verified');
+    const linked=appliedSteps.filter(step=>step.criterionIndex===index),verified=linked.some(step=>step.status==='verified');
     return {index,status:verified?'verified':linked.length?'waiting':'pending',stepIds:linked.map(step=>step.stepId),
       objectIds:[...new Set(linked.flatMap(step=>step.objectIds))],
       missingObjectIds:[...new Set(linked.flatMap(step=>step.missingObjectIds))],
       reason:!verified&&linked.length?'required_object_missing':null};
   });
-  const waiting=criteria.some(criterion=>criterion.status==='waiting');
+  const planWaiting=plannedSteps.find(step=>step.status==='waiting'||step.status==='stale_version');
+  const waiting=criteria.some(criterion=>criterion.status==='waiting')||!!planWaiting;
   const phase=project.status==='cancelled'?'cancelled':criteria.every(criterion=>criterion.status==='verified')?'completed':
-    waiting?'waiting':steps.length?'executing':'designing';
-  return {...structuredClone(project),siteNotes:project.siteNotes?.trim()?project.siteNotes:'',progress:{phase,reason:phase==='waiting'?'required_object_missing':null,criteria,steps}};
+    waiting?'waiting':appliedSteps.length?'executing':'designing';
+  return {...structuredClone(project),steps:plannedSteps,siteNotes:project.siteNotes?.trim()?project.siteNotes:'',
+    progress:{phase,reason:planWaiting?.reason??(phase==='waiting'?'required_object_missing':null),criteria,steps:appliedSteps}};
 }
 function validateProjectApply(input,criterionCount) {
   const keys=['operationId','worldId','catalogVersion','actions'];
+  const shapes=[keys,[...keys,'criterionIndex'],[...keys,'stepId','actionVersion'],[...keys,'stepId','actionVersion','criterionIndex']];
   const hasCriterionIndex=input&&typeof input==='object'&&Object.hasOwn(input,'criterionIndex');
-  if ((!exactKeys(input,keys)&&!exactKeys(input,[...keys,'criterionIndex'])) || typeof input.operationId !== 'string' ||
+  const hasStepId=input&&typeof input==='object'&&Object.hasOwn(input,'stepId');
+  if (!shapes.some(shape=>exactKeys(input,shape)) || typeof input.operationId !== 'string' ||
       !projectIdPattern.test(input.operationId) || typeof input.worldId !== 'string' || !Number.isSafeInteger(input.catalogVersion) ||
       input.catalogVersion < 1 || !Array.isArray(input.actions) || input.actions.length < 1 || input.actions.length > 32 ||
-      (hasCriterionIndex&&(!Number.isSafeInteger(input.criterionIndex)||input.criterionIndex<0||input.criterionIndex>=criterionCount)))
+      (hasCriterionIndex&&(!Number.isSafeInteger(input.criterionIndex)||input.criterionIndex<0||input.criterionIndex>=criterionCount)) ||
+      (hasStepId&&(typeof input.stepId!=='string'||!projectIdPattern.test(input.stepId)||!Number.isSafeInteger(input.actionVersion)||input.actionVersion<1)))
     throw new WorldError('schema_mismatch','Project Apply request is invalid.');
 }
-
 const defaultClock = {now:()=>Date.now(),setTimeout:(callback,delay)=>globalThis.setTimeout(callback,delay),clearTimeout:handle=>globalThis.clearTimeout(handle)};
 export async function createWorldServer({dataPath, users, host = '127.0.0.1', port = 4174, onPersistenceSample, catalogReader = state => state.catalog, clock = defaultClock} = {}) {
   if (!dataPath || typeof dataPath !== 'string') throw new Error('dataPath is required.');
@@ -95,7 +113,7 @@ export async function createWorldServer({dataPath, users, host = '127.0.0.1', po
   try {
     const saved = JSON.parse(await readFile(dataPath,'utf8'));
     state = migrateWorld(saved);
-    persistStartup = saved.version !== 7 || state.catalogVersion !== saved.catalogVersion;
+    persistStartup = saved.version !== 8 || state.catalogVersion !== saved.catalogVersion;
   } catch (error) { if (error.code === 'ENOENT') { state = emptyWorld(); persistStartup = true; } else throw error; }
   let queue = Promise.resolve();
   const limits = new Map();
@@ -223,6 +241,8 @@ export async function createWorldServer({dataPath, users, host = '127.0.0.1', po
         return;
       }
       const projectMatch=/^\/projects\/([0-9a-f-]{36})(?:\/(apply|cancel))?$/i.exec(req.url);
+      const projectStepsMatch=/^\/projects\/([0-9a-f-]{36})\/steps$/i.exec(req.url);
+      const projectStepPreviewMatch=/^\/projects\/([0-9a-f-]{36})\/steps\/([0-9a-f-]{36})\/preview$/i.exec(req.url);
       const blueprintMatch=/^\/blueprints\/([0-9a-f-]{36})(?:\/(preview|apply|versions))?$/i.exec(req.url);
       if (projectMatch && req.method === 'GET' && !projectMatch[2]) {
         json(res,200,projectView(state,ownedProject(state,actor,projectMatch[1])));
@@ -245,7 +265,7 @@ export async function createWorldServer({dataPath, users, host = '127.0.0.1', po
         json(res,200,catalog);return;
       }
       const routes = {'/command':'POST','/schema':'POST','/preview':'POST','/action':'POST','/capabilities/activate':'POST'};
-      const projectWrite=req.method==='POST'&&(req.url==='/projects'||(projectMatch&&['apply','cancel'].includes(projectMatch[2])));
+      const projectWrite=req.method==='POST'&&(req.url==='/projects'||(projectMatch&&['apply','cancel'].includes(projectMatch[2]))||projectStepsMatch||projectStepPreviewMatch);
       const blueprintWrite=req.method==='POST'&&(req.url==='/blueprints'||(blueprintMatch&&['preview','apply','versions'].includes(blueprintMatch[2])));
       if (routes[req.url] !== req.method && !projectWrite && !blueprintWrite) throw new WorldError('not_found','Unknown endpoint.',404);
       if (!req.headers['content-type']?.startsWith('application/json')) throw new WorldError('invalid_content_type','Use application/json.',415);
@@ -302,11 +322,46 @@ export async function createWorldServer({dataPath, users, host = '127.0.0.1', po
           if (state.projects.length >= 1000) throw new WorldError('project_capacity','Project capacity reached.',409);
           const next=structuredClone(state);
           const siteNotes=notesShape&&input.siteNotes.trim().length>0?input.siteNotes:undefined;
-          const project={id:randomUUID(),worldId:state.worldId,ownerId:actor.id,goal:input.goal,criteria:input.criteria,...(siteNotes?{siteNotes}:{}),status:'active',revision:0,operations:[]};
+          const project={id:randomUUID(),worldId:state.worldId,ownerId:actor.id,goal:input.goal,criteria:input.criteria,...(siteNotes?{siteNotes}:{}),status:'active',revision:0,operations:[],steps:[]};
           next.projects.push(project);
           await save(next);
           state=next;
           return projectView(state,project);
+        }
+        if (projectStepsMatch) {
+          const current=ownedProject(state,actor,projectStepsMatch[1]);
+          if (!input || typeof input!=='object' || Array.isArray(input) || typeof input.stepId!=='string')
+            throw new WorldError('schema_mismatch','Project step is invalid.');
+          const previous=current.steps.find(step=>step.stepId===input.stepId);
+          if (previous) {
+            if (stableJSON(previous)!==stableJSON(input)) throw new WorldError('conflict','This project step ID was already used for different content.',409);
+            return projectView(state,current);
+          }
+          if (current.status!=='active') throw new WorldError('project_cancelled','Cancelled projects cannot add steps.',409);
+          if (current.steps.length>=1000) throw new WorldError('project_capacity','Project step capacity reached.',409);
+          if (current.revision>=Number.MAX_SAFE_INTEGER) throw new WorldError('revision_exhausted','Project revision limit reached.',409);
+          const snapshot=state,catalog=await currentCatalog(snapshot);
+          const step=validateProjectActionStep(snapshot,input,current.criteria.length,catalog);
+          const next=structuredClone(state),project=ownedProject(next,actor,current.id);
+          project.steps.push(step);project.revision++;
+          await save(next);state=next;
+          return projectView(state,project);
+        }
+        if (projectStepPreviewMatch) {
+          if (!exactKeys(input,[])) throw new WorldError('schema_mismatch','Project step preview accepts an empty object.');
+          const current=ownedProject(state,actor,projectStepPreviewMatch[1]);
+          if (current.status!=='active') throw new WorldError('project_cancelled','Cancelled projects cannot preview new actions.',409);
+          const step=current.steps.find(item=>item.stepId===projectStepPreviewMatch[2]);
+          if (!step) throw new WorldError('not_found','Project step not found.',404);
+          if (current.operations.some(operation=>operation.stepId===step.stepId))
+            throw new WorldError('step_already_applied','This project step already has an Apply receipt.',409);
+          const snapshot=state,catalog=await currentCatalog(snapshot);
+          validateProjectActionStep(snapshot,step,current.criteria.length,catalog);
+          const result=previewWorldAction(snapshot,actor,{worldId:step.worldId,catalogVersion:step.catalogVersion,
+            capabilityId:step.capabilityId,action:step.action,input:step.input},catalog);
+          return {projectId:current.id,stepId:step.stepId,criterionIndex:step.criterionIndex,actionVersion:step.actionVersion,
+            preview:result.preview,apply:{stepId:step.stepId,actionVersion:step.actionVersion,worldId:step.worldId,
+              catalogVersion:step.catalogVersion,actions:[{capabilityId:step.capabilityId,action:step.action,input:structuredClone(step.input)}]}};
         }
         if (projectMatch && projectMatch[2]==='cancel') {
           if (!exactKeys(input,[])) throw new WorldError('schema_mismatch','Cancel accepts an empty object.');
@@ -334,13 +389,29 @@ export async function createWorldServer({dataPath, users, host = '127.0.0.1', po
           if (actor.role==='viewer') throw new WorldError('forbidden','Viewers cannot build.',403);
           if (input.worldId!==state.worldId) throw new WorldError('wrong_world','Request targets a different world.',409);
           if (input.catalogVersion!==state.catalogVersion) throw new WorldError('stale_version','The world catalog changed. Read it again before applying.',409);
+          let step=null;
+          if (Object.hasOwn(input,'stepId')) {
+            step=current.steps.find(item=>item.stepId===input.stepId);
+            if (!step) throw new WorldError('not_found','Project step not found.',404);
+            if (step.worldId!==state.worldId) throw new WorldError('wrong_world','Project step targets a different world.',409);
+            if (step.catalogVersion!==state.catalogVersion || step.actionVersion!==worldActionVersion(step.capabilityId,step.action) ||
+                input.actionVersion!==step.actionVersion)
+              throw new WorldError('stale_version','The project step or action version changed. Read it again before applying.',409);
+            if (Object.hasOwn(input,'criterionIndex')&&input.criterionIndex!==step.criterionIndex)
+              throw new WorldError('schema_mismatch','Project Apply criterion does not match the saved step.');
+            if (input.actions.length!==1 || stableJSON(input.actions[0])!==stableJSON({capabilityId:step.capabilityId,action:step.action,input:step.input}))
+              throw new WorldError('schema_mismatch','Project Apply actions must exactly match the saved step.');
+            if (current.operations.some(operation=>operation.stepId===step.stepId))
+              throw new WorldError('step_already_applied','This project step already has an Apply receipt.',409);
+          }
           const snapshot=state,catalog=await currentCatalog(snapshot);
           const update=applyWorldActions(snapshot,actor,{worldId:input.worldId,catalogVersion:input.catalogVersion,actions:input.actions},catalog);
           const created=update.result.object ? [update.result.object] : update.result.objects;
           const objectIds=created.map(object=>object.id);
           const next=update.state,project=ownedProject(next,actor,current.id);
           project.operations.push({id:input.operationId,fingerprint,revision:update.result.revision,objectIds,
-            ...(Object.hasOwn(input,'criterionIndex')?{criterionIndex:input.criterionIndex}:{})});
+            ...((step||Object.hasOwn(input,'criterionIndex'))?{criterionIndex:step?.criterionIndex??input.criterionIndex}:{}),
+            ...(step?{stepId:step.stepId}:{})});
           project.revision++;
           await save(next,created.length===1?'build':'build_group');
           state=next;
