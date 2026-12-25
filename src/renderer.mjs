@@ -1160,7 +1160,7 @@ function updateMovePreviewFromInspector() {
   draft.ghost.position.set(position.x, position.y, position.z);
   $('move-preview-status').textContent = 'Manual position preview. Apply changes to update the shared world.';
 }
-function pendingRemovalKey(id,generation=worldConnectionGeneration){return String(generation)+'^@'+String(id);}
+function pendingRemovalKey(id,generation=worldConnectionGeneration){return String(generation)+'\u0000'+String(id);}
 function updateRemoveButton(){
   const selected=[...selectedIds].map(id=>objectData.get(id)).filter(Boolean);
   $('remove').disabled=selected.length!==1||!canEditObject(selected[0])||pendingRemovals.has(pendingRemovalKey(selected[0].id));
@@ -1414,7 +1414,7 @@ function savePersonalProjectSelection(){
 function validPersonalProject(project,ownerId,worldId){
   return project&&typeof project.id==='string'&&personalProjectIdPattern.test(project.id)&&project.ownerId===ownerId&&project.worldId===worldId&&
     typeof project.goal==='string'&&Array.isArray(project.criteria)&&project.criteria.every(item=>typeof item==='string')&&
-    (project.siteNotes===undefined||(typeof project.siteNotes==='string'&&[...project.siteNotes].length<=1000&&!/[^@-\u0009\u000b-^_\u007f-^_]/.test(project.siteNotes)))&&
+    (project.siteNotes===undefined||(typeof project.siteNotes==='string'&&[...project.siteNotes].length<=1000&&!/[\u0000-\u0009\u000b-\u001f\u007f-\u009f]/.test(project.siteNotes)))&&
     ['active','cancelled'].includes(project.status)&&Number.isSafeInteger(project.revision)&&Array.isArray(project.operations)&&
     project.operations.every(operation=>Array.isArray(operation?.objectIds)&&operation.objectIds.every(id=>typeof id==='string'));
 }
@@ -1553,7 +1553,7 @@ function personalProjectGoalPreviewFor(project,context){
   if(!project||project.status!=='active'||!Number.isSafeInteger(project.revision)||typeof project.goal!=='string'||
      !project.goal.trim()||project.goal.length>2000||!Array.isArray(criteria)||criteria.length<1||criteria.length>32||
      !criteria.every(item=>typeof item==='string'&&item.length>0&&item.length<=240)||
-     typeof siteNotes!=='string'||[...siteNotes].length>1000||/[^@-\u0009\u000b-^_\u007f-^_]/.test(siteNotes)||
+     typeof siteNotes!=='string'||[...siteNotes].length>1000||/[\u0000-\u0009\u000b-\u001f\u007f-\u009f]/.test(siteNotes)||
      !Array.isArray(project.operations)||project.operations.length>1000||
      !progress||!['designing','executing','waiting','completed'].includes(progress.phase)||
      !(progress.reason===null||progress.reason==='required_object_missing')||
@@ -1749,7 +1749,7 @@ async function createPersonalProject(event){
   const goal=$('personal-project-goal').value.trim();
   const criteria=$('personal-project-criteria').value.split(/\r?\n/).map(item=>item.trim()).filter(Boolean);
   const siteNotes=$('personal-project-site-notes-input').value;
-  if(!goal||goal.length>2000||criteria.length<1||criteria.length>32||criteria.some(item=>item.length>240)||[...siteNotes].length>1000||/[^@-\u0009\u000b-^_\u007f-^_]/.test(siteNotes)){
+  if(!goal||goal.length>2000||criteria.length<1||criteria.length>32||criteria.some(item=>item.length>240)||[...siteNotes].length>1000||/[\u0000-\u0009\u000b-\u001f\u007f-\u009f]/.test(siteNotes)){
     personalProjectMessage='Enter a goal (up to 2,000 characters), 1–32 criteria (up to 240 characters each), and optional site and constraints text of up to 1,000 characters.';renderPersonalProjects();return;
   }
   const ownerId=personalProjectOwnerId,worldId=personalProjectWorldId,generation=worldConnectionGeneration,mutation={};
