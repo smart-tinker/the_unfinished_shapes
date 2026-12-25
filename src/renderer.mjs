@@ -682,14 +682,22 @@ async function applyPersonalProjectBuildPreview(preview,criterionIndex){
   if(!manual){
     try{await bridge.decideBuildPreview(preview.previewId,'cancel',preview.threadId);}
     catch{setStatus('The old group Apply approval could not be cleared. No project Apply was sent.');preview.attempted=false;updateAgentBuildPreviewControls();return;}
+    if(agentBuildPreview!==preview)return;
+    if(!connected||busy||settings.threadId!==preview.threadId||preview.projectApplySelect.value!=='criterion:'+criterionIndex){
+      clearAgentBuildPreview('The proposal changed. No project Apply was sent.');return;
+    }
   }
-  if(!personalProjectContextIsCurrent(ownerId,worldId,generation)||selectedPersonalProjectId!==project.id){
+  if(!personalProjectContextIsCurrent(ownerId,worldId,generation)||selectedPersonalProjectId!==project.id||
+     !personalProjects.includes(project)||worldState?.me?.id!==ownerId||worldState.worldId!==worldId||worldState.catalogVersion!==pending.body.catalogVersion){
     setStatus('The project selection changed; no shared-world change was sent.');
     if(manual)preview.attempted=false;else clearAgentBuildPreview('The project selection changed; no shared-world change was sent.');
     return;
   }
   try{savePendingPersonalProjectApply(ownerId,worldId,pending);}
   catch{
+    if(!manual&&(personalProjectMutation||readPendingPersonalProjectApply(ownerId,worldId))){
+      clearAgentBuildPreview('Another project action is unresolved. This proposal was not sent.');return;
+    }
     personalProjectMessage='The pending Apply could not be saved safely, so no project change was sent.';
     if(manual){setStatus('Recovery information could not be saved; no project Apply was sent.');preview.attempted=false;}
     else{clearAgentBuildPreview('Recovery information could not be saved; no shared-world change was sent.');renderPersonalProjects();}
@@ -1537,7 +1545,12 @@ function readPendingPersonalProjectApply(ownerId=personalProjectOwnerId,worldId=
   try{const raw=localStorage.getItem(personalProjectApplyKey(ownerId,worldId));if(!raw)return null;const value=JSON.parse(raw);return validPendingPersonalProjectApply(value,ownerId,worldId)?value:{invalid:true};}
   catch{return {invalid:true};}
 }
-function savePendingPersonalProjectApply(ownerId,worldId,value){localStorage.setItem(personalProjectApplyKey(ownerId,worldId),JSON.stringify(value));}
+function savePendingPersonalProjectApply(ownerId,worldId,value){
+  const key=personalProjectApplyKey(ownerId,worldId);
+  // An agent approval can yield to another Apply before this write.
+  if(personalProjectMutation||personalProjectsLoading||localStorage.getItem(key)!=null)throw new Error('Project recovery is busy.');
+  localStorage.setItem(key,JSON.stringify(value));
+}
 function clearPendingPersonalProjectApply(ownerId,worldId){try{localStorage.removeItem(personalProjectApplyKey(ownerId,worldId));}catch{}}
 function personalProjectApplyReceiptMatches(result,pending){
   return result?.projectId===pending.projectId&&result.operationId===pending.operationId&&Number.isSafeInteger(result.revision)&&result.revision>=0&&

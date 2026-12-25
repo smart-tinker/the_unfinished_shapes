@@ -380,6 +380,8 @@ test('personal lamp steps wait in their own world, preview locally and recover o
   await server.start();servers.set(name,server);return 'http://127.0.0.1:'+server.address().port;
  }
  let a=await start('a'),b=await start('b'),handler,dropSave=true,dropApply=true,delayPreview;
+ let releaseReply,markApplied;
+ const replyGate=new Promise(resolve=>{releaseReply=resolve;}),applied=new Promise(resolve=>{markApplied=resolve;});
  const main=readFileSync(new URL('../src/main.mjs',import.meta.url),'utf8');
  runInNewContext(main.slice(main.indexOf("  handle('world:request', async("),main.indexOf("  handle('codex:disconnect'")),{
   handle:(_,fn)=>{handler=fn;},serverUrl:url=>url,AbortSignal,
@@ -393,7 +395,7 @@ test('personal lamp steps wait in their own world, preview locally and recover o
   calls.push({path,method,body});
   const result=await send(a,path,method,body);
   if(path.endsWith('/steps')&&dropSave){dropSave=false;throw new Error('save reply lost');}
-  if(path.endsWith('/apply')&&dropApply){dropApply=false;throw new Error('apply reply lost');}
+  if(path.endsWith('/apply')&&dropApply){dropApply=false;markApplied();await replyGate;throw new Error('apply reply lost');}
   if(path.endsWith('/preview')&&delayPreview)await delayPreview();
   return result;
  };
@@ -481,7 +483,29 @@ test('personal lamp steps wait in their own world, preview locally and recover o
  assert.equal((await read()).operations.length,0);
  await click('project-lamp-preview');
  assert.equal(h.element('project-lamp-apply').hidden,false);
- await Promise.all([click('project-lamp-apply'),click('project-lamp-apply')]);
+ // B waits for IPC while the already previewed lamp A reaches the server.
+ const block={...lamp,objectType:'block'};
+ const proposal=await session.execute({name:'world_preview',threadId:'thread-1',arguments:{objects:[block]}});
+ assert.equal(proposal.success,true);
+ h.context.proposal=JSON.parse(proposal.contentItems[0].text);
+ assert.equal(h.run("showAgentBuildPreview(proposal,'thread-1')"),true);
+ let releaseDecision;
+ const decisionGate=new Promise(resolve=>{releaseDecision=resolve;});
+ bridge.decideBuildPreview=async(...args)=>{decisions.push(args);await decisionGate;return session.decide(...args);};
+ const other=h.context.agentBuildPreview;
+ other.projectApplySelect.value='criterion:0';other.projectApplySelect.listeners.change();
+ assert.equal(other.applyButton.disabled,false);
+ const applyingB=other.applyButton.listeners.click();
+ assert.deepEqual(decisions.at(-1),[h.context.proposal.previewId,'cancel','thread-1']);
+ assert.equal(h.element('project-lamp-apply').hidden,false);
+ const applyingA=Promise.all([click('project-lamp-apply'),click('project-lamp-apply')]);
+ await applied;
+ const original=h.run('readPendingPersonalProjectApply()');
+ assert.equal(original.body.stepId,step.stepId);
+ assert.equal(applyBodies[0],JSON.stringify(original.body));
+ releaseDecision();await applyingB;
+ assert.equal(JSON.stringify(h.run('readPendingPersonalProjectApply()')),JSON.stringify(original),'late B must not overwrite A');
+ releaseReply();await applyingA;
  const posts=()=>calls.filter(c=>c.path.endsWith('/apply'));
  assert.equal(posts().length,1);assert.equal(posts()[0].body.stepId,step.stepId);
  assert.match(h.element('personal-project-message').textContent,/unknown/i);
