@@ -579,6 +579,7 @@ function clearBuildPreview() {
   if (buildPreview?.mesh) { scene?.remove(buildPreview.mesh); disposeGroup(buildPreview.mesh); }
   if(buildPreview?.lampId){previewLampLights.delete(buildPreview.lampId);updateWorldLighting();}
   buildPreview = null;
+  $('build-save-step').hidden=true;
   $('build-preview-actions').hidden = true; $('build-project-target').hidden = true; $('build-project-criterion').replaceChildren();
   $('build-preview-status').hidden = true; $('build-preview-status').textContent = '';
   $('build-apply').textContent = 'Apply to world'; $('build-apply').disabled = false; $('build-cancel').disabled = false;
@@ -587,6 +588,7 @@ function clearAgentBuildPreview(message = 'Preview cleared. The shared world was
   const preview=agentBuildPreview;if(!preview)return;
   for(const mesh of preview.meshes){scene?.remove(mesh);disposeGroup(mesh);}
   clearPreviewLampLights(preview.lampIds);
+  if(preview.saveButton)preview.saveButton.hidden=true;
   preview.applyButton.disabled=true;preview.cancelButton.disabled=true;
   preview.status.textContent=message;agentBuildPreview=null;
 }
@@ -609,6 +611,10 @@ function updateAgentBuildPreviewControls() {
   const projectCurrent=!current.projectId||current.projectId===selectedProjectId;
   current.applyButton.disabled=!valid||busy||Boolean(pending)||!projectCurrent||(Boolean(current.projectApplySelect)&&!choice);
   current.cancelButton.disabled=!valid||busy;
+  if(current.saveButton){
+    current.saveButton.hidden=!projectCurrent||!choice?.startsWith('criterion:');
+    current.saveButton.disabled=current.applyButton.disabled||!canSaveLampStep(current);
+  }
   if(current.projectApplySelect)current.applyButton.textContent=choice?.startsWith('criterion:')?'Apply complete group to criterion':choice==='legacy'?'Approve and Apply unlinked':'Choose an Apply target';
 }
 function catalogActionMatchesPreview(design,apply) {
@@ -733,6 +739,12 @@ function showAgentBuildPreview(value, threadId = settings.threadId) {
   const cancelButton=document.createElement('button');cancelButton.type='button';cancelButton.textContent='Cancel';
   card.append(applyButton);card.append(cancelButton);
   const preview={previewId:value.previewId,threadId,meshes,lampIds,card,status,applyButton,cancelButton,applyPayload,projectId:project?.id||null,projectApplySelect,objects,attempted:false};agentBuildPreview=preview;
+  if(project&&objects.length===1&&objects[0].objectType==='lamp'){
+    Object.assign(preview,{ownerId,worldId,generation:worldConnectionGeneration,catalogVersion:worldState.catalogVersion});
+    const save=preview.saveButton=document.createElement('button');
+    save.type='button';save.dataset.action='save-lamp-step';save.textContent='Save lamp step without building';save.hidden=true;
+    save.addEventListener('click',()=>saveLampStep(preview));card.append(save);
+  }
   updateWorldLighting();
   cancelButton.addEventListener('click',async()=>{
     if(agentBuildPreview!==preview||preview.attempted)return;
@@ -817,13 +829,13 @@ function updateBuildProjectTarget(){
   target.hidden=!draft;select.disabled=!draft||draft.attempted||isEditing||blocked;
   $('build-apply').disabled=!draft||draft.attempted||isEditing||blocked;
   $('build-cancel').disabled=!draft||isEditing;
+  const save=$('build-save-step');
+  save.hidden=!project||draft.command.objectType!=='lamp'||!select.value;
+  save.disabled=save.hidden||select.disabled||!canSaveLampStep(draft);
   $('build-apply').textContent=select.value?'Apply to selected criterion':'Apply to world';
 }
-function previewSelectedBuild() {
-  if (editing) return;
-  clearBuildPreview();
-  if (!scene) { feedback('The 3D scene is not ready; the shared world was not changed.', true); return; }
-  const design = buildDesign(), object = { id: 'build-preview', type: design.objectType, position: design.position, size: design.size, color: design.color, direction: design.direction, text: design.text, name: design.name, ...(design.objectType==='lamp'?{on:true,intensity:2,range:8}:{}) };
+function buildGhost(design,id) {
+  const object = { id, type: design.objectType, position: design.position, size: design.size, color: design.color, direction: design.direction, text: design.text, name: design.name, ...(design.objectType==='lamp'?{on:true,intensity:2,range:8}:{}) };
   const mesh = objectMesh(object);
   mesh.traverse(child => {
     if (!child.material) return;
@@ -831,10 +843,17 @@ function previewSelectedBuild() {
   });
   scene.add(mesh);
   const lampId=object.type==='lamp'&&registerPreviewLampLight(object.id,object,mesh)?object.id:null;
+  return {mesh,lampId};
+}
+function previewSelectedBuild() {
+  if (editing) return;
+  clearBuildPreview();
+  if (!scene) { feedback('The 3D scene is not ready; the shared world was not changed.', true); return; }
+  const design=buildDesign(),{mesh,lampId}=buildGhost(design,'build-preview');
   const ownerId=typeof personalProjectOwnerId==='string'?personalProjectOwnerId:null,worldId=typeof personalProjectWorldId==='string'?personalProjectWorldId:null;
   const selectedId=typeof selectedPersonalProjectId==='string'?selectedPersonalProjectId:null,projects=typeof personalProjects==='undefined'?[]:personalProjects;
   const project=projects.find(item=>item.id===selectedId&&item.status==='active'&&item.ownerId===ownerId&&item.worldId===worldId);
-  buildPreview={manual:true,command:design,mesh,lampId,ownerId,worldId,generation:worldConnectionGeneration,projectId:project?.id||null,attempted:false};
+  buildPreview={manual:true,catalogVersion:typeof worldState==="undefined"?null:worldState.catalogVersion,command:design,mesh,lampId,ownerId,worldId,generation:worldConnectionGeneration,projectId:project?.id||null,attempted:false};
   updateWorldLighting();updateBuildProjectTarget();
   $('build-preview-actions').hidden = false; $('build-preview-status').hidden = false;
   const pending=ownerId&&worldId&&typeof readPendingPersonalProjectApply==='function'?readPendingPersonalProjectApply(ownerId,worldId):null;
@@ -1358,12 +1377,157 @@ const personalProjectIdPattern=/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab]
 const personalProjectSelectionKey='tus.personal-project-selection';
 const personalProjectApplyPrefix='tus.personal-project-apply:';
 let personalProjects=[],personalProjectOwnerId=null,personalProjectWorldId=null,selectedPersonalProjectId=null;
+let lampStepPreview=null,lampStepSave=null,lampProjectCatalog=null;
+function lampProjectCurrent(project){
+  return project?.status==='active'&&project.id===selectedPersonalProjectId&&personalProjects.includes(project)&&
+    project.ownerId===worldState?.me?.id&&project.worldId===worldState.worldId&&['builder','admin'].includes(worldState.me.role)&&
+    personalProjectContextIsCurrent(project.ownerId,project.worldId,worldConnectionGeneration);
+}
+function lampAction(step){
+  return {capabilityId:'lamp',action:'build',input:step.input};
+}
+function lampMatches(step,action,design={objectType:'lamp',...step.input}){
+  return step.capabilityId==='lamp'&&step.action==='build'&&step.actionVersion===1&&action?.capabilityId==='lamp'&&
+    Object.keys(action).sort().join(',')==='action,capabilityId,input'&&
+    catalogActionMatchesPreview(design,{worldId:step.worldId,catalogVersion:step.catalogVersion,...action})&&
+    catalogActionMatchesPreview(design,{worldId:step.worldId,catalogVersion:step.catalogVersion,...lampAction(step)});
+}
+function lampStepReady(project,step){
+  return lampProjectCurrent(project)&&step?.status==='ready'&&step.worldId===project.worldId&&
+    step.catalogVersion===worldState.catalogVersion&&lampBuildActionActiveInState(worldState)&&
+    personalProjectIdPattern.test(step.stepId)&&Number.isSafeInteger(step.criterionIndex)&&step.criterionIndex>=0&&
+    step.criterionIndex<project.criteria.length&&lampMatches(step,lampAction(step));
+}
+function canSaveLampStep(draft){
+  const project=personalProjects.find(p=>p.id===draft.projectId);
+  return lampProjectCurrent(project)&&draft.worldId===project.worldId&&draft.ownerId===project.ownerId&&
+    draft.generation===worldConnectionGeneration&&draft.catalogVersion===worldState.catalogVersion&&
+    !lampStepSave&&!personalProjectMutation&&!personalProjectsLoading&&!readPendingPersonalProjectApply();
+}
+async function saveLampStep(draft){
+  if(!draft||draft.attempted||!canSaveLampStep(draft))return;
+  if(draft.manual?draft!==buildPreview||editing:draft!==agentBuildPreview||!connected||busy||settings.threadId!==draft.threadId||draft.applyPayload||draft.objects.length!==1)return;
+  const choice=(draft.manual?$('build-project-criterion'):draft.projectApplySelect).value;
+  if(!/^criterion:\d+$/.test(choice))return;
+  const project=personalProjects.find(p=>p.id===draft.projectId),criterionIndex=Number(choice.slice(10));
+  const design=draft.manual?draft.command:draft.objects[0];
+  if(criterionIndex>=project.criteria.length||design.objectType!=='lamp')return;
+  const {position,size,color}=design;
+  const step={stepId:crypto.randomUUID(),worldId:project.worldId,catalogVersion:draft.catalogVersion,criterionIndex,
+    capabilityId:'lamp',action:'build',actionVersion:1,input:{position,size,color}};
+  if(!lampMatches(step,lampAction(step)))return;
+  draft.attempted=true;
+  if(draft.manual)clearBuildPreview();
+  else{
+    updateAgentBuildPreviewControls();
+    try{await bridge.decideBuildPreview(draft.previewId,'cancel',draft.threadId);}
+    catch{draft.status.textContent='Cannot release this proposal. No step saved.';draft.attempted=false;updateAgentBuildPreviewControls();return;}
+    if(draft!==agentBuildPreview)return;
+    clearAgentBuildPreview('Proposal released without building. Check Personal projects for the saved step.');
+    if(!canSaveLampStep(draft)||!lampProjectCurrent(project)||settings.threadId!==draft.threadId)return;
+  }
+  lampStepSave={projectId:project.id,step};
+  await submitLampStep();
+}
+async function submitLampStep(){
+  const project=personalProjects.find(p=>p.id===lampStepSave?.projectId);
+  if(!lampProjectCurrent(project)||personalProjectMutation||personalProjectsLoading||lampStepSave.step.catalogVersion!==worldState.catalogVersion)return;
+  const {step}=lampStepSave,mutation={};
+  personalProjectMutation=mutation;personalProjectMessage='Checking lamp support…';renderPersonalProjects();
+  const current=()=>personalProjectMutation===mutation&&lampProjectCurrent(project)&&worldState.catalogVersion===step.catalogVersion;
+  try{
+    const catalog=await request('/catalog');
+    if(!current())return;
+    if(catalog?.worldId!==step.worldId||catalog.catalogVersion!==step.catalogVersion||!lampBuildActionInstalled(catalog)){
+      lampStepSave=null;personalProjectMessage='This world does not support this lamp step. No build sent.';return;
+    }
+    const saved=await request('/projects/'+project.id+'/steps','POST',step);
+    if(!current())return;
+    if(saved?.stepRefused){lampStepSave=null;personalProjectMessage='Step refused. Refresh projects before continuing.';return;}
+    const match=saved?.steps?.find(item=>item.stepId===step.stepId);
+    if(!validPersonalProject(saved,project.ownerId,project.worldId)||saved.id!==project.id||match?.criterionIndex!==step.criterionIndex||
+       match.worldId!==step.worldId||match.catalogVersion!==step.catalogVersion||!lampMatches(match,lampAction(step)))throw new Error('Invalid step');
+    personalProjects=personalProjects.map(p=>p===project?saved:p);
+    lampStepSave=null;personalProjectMessage='Lamp step saved privately. Nothing built.';
+    renderPersonalProjects();$('project-lamp-step').value=step.stepId;
+  }catch{
+    if(current())personalProjectMessage='Save not confirmed. Refresh projects or retry the same step. No build sent.';
+  }finally{
+    if(personalProjectMutation===mutation){personalProjectMutation=null;renderPersonalProjects();}
+  }
+}
+function discardLampPreview(){
+  const ghost=lampStepPreview;lampStepPreview=null;
+  if(ghost?.mesh){scene.remove(ghost.mesh);disposeGroup(ghost.mesh);if(ghost.lampId)clearPreviewLampLights([ghost.lampId]);}
+}
+function renderLampSteps(project,pending){
+  const select=$('project-lamp-step'),previous=select.value,steps=project?.steps??[];
+  const saved=personalProjects.find(p=>p.id===lampStepSave?.projectId);
+  if(!personalProjectMutation&&saved&&(saved.status==='cancelled'||saved.steps?.some(s=>s.stepId===lampStepSave.step.stepId)))lampStepSave=null;
+  $('project-lamp-retry').hidden=!saved||saved!==project;
+  $('project-lamp-retry').disabled=Boolean(personalProjectMutation)||personalProjectsLoading;
+  $('project-lamp').hidden=!steps.length;select.replaceChildren();
+  for(const step of steps){
+    const option=document.createElement('option');option.value=step.stepId;
+    option.textContent='Criterion '+(step.criterionIndex+1)+' · '+step.status+' · '+step.stepId.slice(0,8);select.append(option);
+  }
+  const step=steps.find(s=>s.stepId===previous)??steps[0];select.value=step?.stepId??'';
+  const ready=Boolean(step&&lampStepReady(project,step)&&!pending&&!personalProjectMutation&&!personalProjectsLoading);
+  if(!ready||lampStepPreview?.step!==step)discardLampPreview();
+  const visible=Boolean(lampStepPreview?.mesh);
+  $('project-lamp-preview').disabled=!ready||Boolean(lampStepPreview);
+  $('project-lamp-apply').hidden=!visible;$('project-lamp-cancel').hidden=!lampStepPreview;
+  if(!step)return;
+  $('project-lamp-status').textContent=visible?'Local preview only. Apply builds one lamp for this criterion.':
+    lampStepPreview?'Loading a fresh preview…':step.status==='applied'?(step.missingObjectIds?.length?'Applied lamp is missing.':'Applied · '+step.objectIds.join(', ')):
+    project.status==='cancelled'?'Project cancelled.':step.status==='waiting'?'Waiting for a world admin to enable lamp building here.':
+    ready?'Ready. Preview before applying.':'Unavailable or stale. Refresh this world and project.';
+}
+async function previewLampStep(){
+  const project=personalProjects.find(p=>p.id===selectedPersonalProjectId);
+  const step=project?.steps?.find(s=>s.stepId===$('project-lamp-step').value);
+  if(!lampStepReady(project,step)||lampStepPreview||personalProjectMutation||personalProjectsLoading||readPendingPersonalProjectApply()||!scene)return;
+  const preview=lampStepPreview={project,step};renderPersonalProjects();
+  try{
+    const result=await request('/projects/'+project.id+'/steps/'+step.stepId+'/preview','POST',{});
+    if(lampStepPreview!==preview)return;
+    const apply=result?.apply;
+    if(!lampStepReady(project,step)||result?.projectId!==project.id||result.stepId!==step.stepId||result.criterionIndex!==step.criterionIndex||
+       result.actionVersion!==1||apply?.stepId!==step.stepId||apply.actionVersion!==1||apply.worldId!==step.worldId||
+       apply.catalogVersion!==step.catalogVersion||!Array.isArray(apply.actions)||apply.actions.length!==1||!result.preview||
+       !lampMatches(step,apply.actions[0],result.preview))throw new Error('Stale lamp preview');
+    Object.assign(preview,buildGhost(result.preview,'project-lamp-preview'));updateWorldLighting();
+    personalProjectMessage='Review the lamp in this world. Nothing built yet.';
+  }catch{
+    if(lampStepPreview!==preview)return;
+    discardLampPreview();personalProjectMessage='Preview unavailable. Refresh the project and check this world.';
+  }
+  renderPersonalProjects();
+}
+async function applyLampStep(){
+  if(!lampStepPreview?.mesh||personalProjectMutation||personalProjectsLoading||readPendingPersonalProjectApply())return;
+  const {project,step}=lampStepPreview;
+  if(!lampStepReady(project,step)||step.stepId!==$('project-lamp-step').value){discardLampPreview();renderPersonalProjects();return;}
+  const {stepId,actionVersion,worldId,catalogVersion,criterionIndex}=step,operationId=crypto.randomUUID();
+  const body={stepId,actionVersion,worldId,catalogVersion,criterionIndex,operationId,actions:[lampAction(step)]};
+  const pending={projectId:project.id,operationId,criterionIndex,body};
+  try{savePendingPersonalProjectApply(project.ownerId,worldId,pending);}
+  catch{personalProjectMessage='Recovery unavailable. Apply was not sent.';renderPersonalProjects();return;}
+  discardLampPreview();await submitPendingPersonalProjectApply(pending);
+}
+$('project-lamp-step').addEventListener('change',()=>{discardLampPreview();renderPersonalProjects();});
+$('project-lamp-preview').addEventListener('click',previewLampStep);
+$('project-lamp-apply').addEventListener('click',applyLampStep);
+$('project-lamp-cancel').addEventListener('click',()=>{discardLampPreview();personalProjectMessage='Preview cancelled. Saved step kept.';renderPersonalProjects();});
+$('project-lamp-retry').addEventListener('click',submitLampStep);
 function personalProjectApplyKey(ownerId,worldId){return personalProjectApplyPrefix+encodeURIComponent(ownerId)+':'+encodeURIComponent(worldId);}
 function validPendingPersonalProjectApply(value,ownerId,worldId){
-  const body=value?.body;
+  const body=value?.body,step=body&&Object.hasOwn(body,'stepId');
+  if(step&&(!personalProjectIdPattern.test(body.stepId)||body.actionVersion!==1||!Array.isArray(body.actions)||body.actions.length!==1||
+    !lampMatches({...body,capabilityId:'lamp',action:'build',input:body.actions[0]?.input},body.actions[0])))return false;
   return value&&Object.keys(value).sort().join(',')==='body,criterionIndex,operationId,projectId'&&
     typeof value.projectId==='string'&&personalProjectIdPattern.test(value.projectId)&&typeof value.operationId==='string'&&personalProjectIdPattern.test(value.operationId)&&
-    Number.isSafeInteger(value.criterionIndex)&&value.criterionIndex>=0&&body&&Object.keys(body).sort().join(',')==='actions,catalogVersion,criterionIndex,operationId,worldId'&&
+    Number.isSafeInteger(value.criterionIndex)&&value.criterionIndex>=0&&body&&Object.keys(body).sort().join(',')===(step?'actionVersion,actions,catalogVersion,criterionIndex,operationId,stepId,worldId':'actions,catalogVersion,criterionIndex,operationId,worldId')&&
     body.operationId===value.operationId&&body.worldId===worldId&&Number.isSafeInteger(body.catalogVersion)&&body.catalogVersion>0&&body.criterionIndex===value.criterionIndex&&
     Array.isArray(body.actions)&&body.actions.length>=1&&body.actions.length<=32&&body.actions.every(action=>action&&Object.keys(action).sort().join(',')==='action,capabilityId,input'&&
       typeof action.capabilityId==='string'&&action.action==='build'&&action.input&&typeof action.input==='object'&&!Array.isArray(action.input));
@@ -1380,7 +1544,7 @@ function personalProjectApplyReceiptMatches(result,pending){
     Array.isArray(result.objectIds)&&result.objectIds.length===pending.body.actions.length&&result.objectIds.every(id=>typeof id==='string'&&id.length>0);
 }
 function personalProjectOperationMatches(project,pending){
-  return project?.id===pending.projectId&&project.operations?.some(operation=>operation.id===pending.operationId&&operation.criterionIndex===pending.criterionIndex&&operation.objectIds.length===pending.body.actions.length)===true;
+  return project?.id===pending.projectId&&project.operations?.some(operation=>operation.id===pending.operationId&&operation.stepId===pending.body.stepId&&operation.criterionIndex===pending.criterionIndex&&operation.objectIds.length===pending.body.actions.length)===true;
 }
 function reconcilePendingPersonalProjectApply(projects,ownerId,worldId){
   const pending=readPendingPersonalProjectApply(ownerId,worldId);
@@ -1390,7 +1554,15 @@ function reconcilePendingPersonalProjectApply(projects,ownerId,worldId){
   const operations=project.operations.filter(operation=>operation?.id===pending.operationId);
   if(operations.length){
     if(operations.length!==1||!personalProjectOperationMatches(project,pending))return null;
+    if(pending.body.stepId){
+      const step=project.steps?.find(s=>s.stepId===pending.body.stepId);
+      if(step?.status!=='applied'||step.operationId!==pending.operationId||step.objectIds[0]!==operations[0].objectIds[0]||
+         step.criterionIndex!==pending.criterionIndex||step.catalogVersion!==pending.body.catalogVersion||!lampMatches(step,pending.body.actions[0]))return null;
+    }
     clearPendingPersonalProjectApply(ownerId,worldId);return 'confirmed';
+  }
+  if(pending.body.stepId&&project.steps?.some(s=>s.stepId===pending.body.stepId&&s.status==='applied')) {
+    clearPendingPersonalProjectApply(ownerId,worldId);return 'alreadyApplied';
   }
   if(project.status!=='cancelled')return null;
   clearPendingPersonalProjectApply(ownerId,worldId);return 'stopped';
@@ -1416,12 +1588,16 @@ function validPersonalProject(project,ownerId,worldId){
     typeof project.goal==='string'&&Array.isArray(project.criteria)&&project.criteria.every(item=>typeof item==='string')&&
     (project.siteNotes===undefined||(typeof project.siteNotes==='string'&&[...project.siteNotes].length<=1000&&!/[\u0000-\u0009\u000b-\u001f\u007f-\u009f]/.test(project.siteNotes)))&&
     ['active','cancelled'].includes(project.status)&&Number.isSafeInteger(project.revision)&&Array.isArray(project.operations)&&
+    (project.steps===undefined||Array.isArray(project.steps)&&project.steps.every(s=>s&&typeof s.stepId==='string'&&personalProjectIdPattern.test(s.stepId)&&
+      Number.isSafeInteger(s.criterionIndex)&&s.criterionIndex>=0&&s.criterionIndex<project.criteria.length&&
+      ['waiting','ready','stale_version','cancelled','applied'].includes(s.status)&&Array.isArray(s.objectIds)&&s.objectIds.every(id=>typeof id==='string')))&&
     project.operations.every(operation=>Array.isArray(operation?.objectIds)&&operation.objectIds.every(id=>typeof id==='string'));
 }
 function personalProjectContextIsCurrent(ownerId,worldId,generation){
   return generation===worldConnectionGeneration&&ownerId===personalProjectOwnerId&&worldId===personalProjectWorldId;
 }
 function clearPersonalProjectState(forgetSelection=false){
+  discardLampPreview();lampStepSave=null;lampProjectCatalog=null;
   if(typeof clearBuildPreview==='function')clearBuildPreview();
   if(typeof clearPersonalBlueprintState==='function')clearPersonalBlueprintState();
   personalProjectReadSequence++;personalProjects=[];selectedPersonalProjectId=null;personalProjectOwnerId=null;personalProjectWorldId=null;
@@ -1458,12 +1634,13 @@ function renderPersonalProjects(){
       const completeGroups=steps.filter(step=>step?.status==='verified').length,verified=criteriaProgress.filter(item=>item?.status==='verified').length;
       $('personal-project-progress').textContent=completeGroups+' complete linked group'+(completeGroups===1?'':'s')+'; '+verified+'/'+selected.criteria.length+' criteria verified; '+legacy+' legacy unlinked operation'+(legacy===1?'':'s')+' not counted; phase '+phase+'.';
     }else $('personal-project-progress').textContent=operations+' confirmed Apply operation'+(operations===1?'':'s')+'; '+objects+' shared object'+(objects===1?'':'s')+' created. Criteria completion is not reported by this server response.';
-    $('personal-project-waiting').textContent=selected.status==='cancelled'?'This project is cancelled; no further project actions are accepted.':progress?.reason==='required_object_missing'?'A required object from a linked group is missing.':phase==='waiting'?'A complete linked group is still required.':'The server has not reported a waiting reason.';
+    $('personal-project-waiting').textContent=selected.status==='cancelled'?'This project is cancelled; no further project actions are accepted.':progress?.reason==='capability_not_activated'?'Lamp building is not enabled in this world.':progress?.reason==='stale_version'?'Saved step version is stale.':progress?.reason==='required_object_missing'?'A required object from a linked group is missing.':phase==='waiting'?'A complete linked group is still required.':'The server has not reported a waiting reason.';
   }else{
     $('personal-project-status').textContent='';$('personal-project-goal-display').textContent='';$('personal-project-site-notes-display').textContent='';
     $('personal-project-criteria-display').replaceChildren();$('personal-project-progress').textContent='';$('personal-project-waiting').textContent='';
   }
   const pending=readPendingPersonalProjectApply(),resume=$('personal-project-resume-apply');
+  renderLampSteps(selected,pending);
   const pendingForSelected=Boolean(selected&&pending&&!pending.invalid&&pending.projectId===selected.id);
   if(selected&&pending?.invalid)$('personal-project-progress').textContent+=' Recovery data is unavailable; inspect the world before another Apply.';
   else if(pendingForSelected)$('personal-project-progress').textContent+=' Apply outcome is unknown; resume the same operation to reconcile safely.';
@@ -1502,6 +1679,7 @@ async function refreshPersonalProjects(){
     personalProjectMessage=personalProjects.length?'Saved projects loaded from the server.':'No saved projects yet.';
     const reconciliation=reconcilePendingPersonalProjectApply(result.projects,ownerId,worldId);
     if(reconciliation==='confirmed')personalProjectMessage='A previously submitted project Apply is confirmed by the server.';
+    else if(reconciliation==='alreadyApplied')personalProjectMessage='This step was applied by another operation. No retry sent.';
     else if(reconciliation==='stopped')personalProjectMessage='Project cancellation stopped the pending Apply; it was not recorded and will not be retried.';
     return true;
   }catch{
@@ -1519,6 +1697,11 @@ async function submitPendingPersonalProjectApply(pending){
   let confirmed=false;
   try{
     const result=await request('/projects/'+pending.projectId+'/apply','POST',pending.body);
+    if(personalProjectMutation!==mutation||!personalProjectContextIsCurrent(ownerId,worldId,generation))return;
+    if(pending.body.stepId&&result?.stepRefused){
+      clearPendingPersonalProjectApply(ownerId,worldId);
+      personalProjectMessage='Lamp Apply refused. Refresh projects to check the step.';return;
+    }
     if(!personalProjectApplyReceiptMatches(result,pending))throw new Error('invalid project Apply receipt');
     confirmed=true;clearPendingPersonalProjectApply(ownerId,worldId);
     if(personalProjectContextIsCurrent(ownerId,worldId,generation))personalProjectMessage='The complete group was recorded for the selected criterion.';
@@ -1533,6 +1716,14 @@ async function submitPendingPersonalProjectApply(pending){
 async function resumePendingPersonalProjectApply(){
   const pending=readPendingPersonalProjectApply(),project=personalProjects.find(item=>item.id===selectedPersonalProjectId);
   if(!pending||pending.invalid||!project||project.status!=='active'||pending.projectId!==project.id)return;
+  if(pending.body.stepId){
+    const step=project.steps?.find(s=>s.stepId===pending.body.stepId);
+    if(!lampStepReady(project,step)||personalProjectsLoading||step.criterionIndex!==pending.criterionIndex||
+       step.catalogVersion!==pending.body.catalogVersion||!lampMatches(step,pending.body.actions[0])||
+       project.operations.some(op=>op.id===pending.operationId)){
+      personalProjectMessage='Cannot resume safely. Refresh projects to check the receipt.';renderPersonalProjects();return;
+    }
+  }
   await submitPendingPersonalProjectApply(pending);
 }
 function syncPersonalProjectContext(state){
@@ -1546,7 +1737,15 @@ function syncPersonalProjectContext(state){
   }
   const saved=readPersonalProjectSelection();
   if(saved&&(saved.ownerId!==ownerId||saved.worldId!==worldId))try{localStorage.removeItem(personalProjectSelectionKey);}catch{}
-  if(!personalProjectLoadAttempted&&!personalProjectsLoading)return refreshPersonalProjects();
+  const catalog=JSON.stringify([state.catalogVersion,state.me.role,Array.isArray(state.catalog)&&state.catalog.some(c=>c.id==='lamp'&&c.actions?.includes('build'))]);
+  const changed=catalog!==lampProjectCatalog;
+  if(changed){
+    discardLampPreview();
+    if(lampStepSave&&lampStepSave.step.catalogVersion!==state.catalogVersion)lampStepSave=null;
+  }
+  if(!personalProjectsLoading&&!personalProjectMutation&&(!personalProjectLoadAttempted||changed)){
+    lampProjectCatalog=catalog;return refreshPersonalProjects();
+  }
 }
 function personalProjectGoalPreviewFor(project,context){
   const progress=project?.progress,criteria=project?.criteria,siteNotes=project?.siteNotes??'';
@@ -2457,6 +2656,7 @@ for (const button of document.querySelectorAll('[data-kind]')) button.addEventLi
 $('build-form').addEventListener('submit', event => { event.preventDefault(); previewSelectedBuild(); });
 $('build-project-criterion').addEventListener('change',updateBuildProjectTarget);
 $('build-apply').addEventListener('click', applyBuildPreview);
+$('build-save-step').addEventListener('click',()=>saveLampStep(buildPreview));
 $('build-cancel').addEventListener('click', () => {
   if (editing) return;
   const attempted = buildPreview?.attempted === true;

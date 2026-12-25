@@ -49,7 +49,7 @@ test('catalog, preview, Apply, and capability activation routes use only their f
   assert.equal(calls.length,5,'invalid route/method pairs never reach the server');
 });
 
-test('personal project IPC allows only list, create, cancel, and exact Apply routes',async()=>{
+test('personal project IPC allows only list, create, cancel, exact step and Apply routes',async()=>{
   const main=await readFile(new URL('../src/main.mjs',import.meta.url),'utf8'),calls=[];
   const {requestHandler}=registerWorldRequest(worldRequestHandlerSource(main),async(url,init)=>{
     calls.push({url,init});return {ok:true,status:200,json:async()=>({ok:true})};
@@ -57,15 +57,19 @@ test('personal project IPC allows only list, create, cancel, and exact Apply rou
   const id='11111111-1111-4111-8111-111111111111';
   const create={goal:'Make a sheltered plaza.',criteria:['A player can enter.']};
   const apply={operationId:'22222222-2222-4222-8222-222222222222',worldId:'world-1',catalogVersion:1,criterionIndex:0,actions:[{capabilityId:'block',action:'build',input:{position:{x:0,y:0,z:0},size:{x:2,y:2,z:2},color:'#123456'}}]};
-  for(const input of [request('/projects'),request('/projects','POST',create),request('/projects/'+id+'/cancel','POST',{}),request('/projects/'+id+'/apply','POST',apply)])
+  for(const input of [request('/projects'),request('/projects','POST',create),request('/projects/'+id+'/cancel','POST',{}),request('/projects/'+id+'/apply','POST',apply),
+    request('/projects/'+id+'/steps','POST',{}),request('/projects/'+id+'/steps/'+id+'/preview','POST',{})])
     assert.deepEqual(JSON.parse(JSON.stringify(await requestHandler(input))),{ok:true});
   assert.deepEqual(calls.map(({url,init})=>[url,init.method]),[
     ['https://world.example/projects','GET'],['https://world.example/projects','POST'],['https://world.example/projects/'+id+'/cancel','POST'],['https://world.example/projects/'+id+'/apply','POST'],
+    ['https://world.example/projects/'+id+'/steps','POST'],['https://world.example/projects/'+id+'/steps/'+id+'/preview','POST'],
   ]);
   assert.equal(calls[0].init.body,undefined);assert.deepEqual(JSON.parse(calls[1].init.body),create);assert.deepEqual(JSON.parse(calls[2].init.body),{});assert.deepEqual(JSON.parse(calls[3].init.body),apply);
-  for(const input of [request('/projects','DELETE'),request('/projects/11111111-1111-4111-8111-111111111111'),request('/projects/'+id+'/cancel'),request('/projects/'+id+'/apply'),request('/projects/'+id+'/apply','GET',apply),request('/projects/not-an-id/cancel','POST',{}),request('/projects/not-an-id/apply','POST',apply)])
+  for(const input of [request('/projects','DELETE'),request('/projects/11111111-1111-4111-8111-111111111111'),request('/projects/'+id+'/cancel'),request('/projects/'+id+'/apply'),request('/projects/'+id+'/apply','GET',apply),request('/projects/not-an-id/cancel','POST',{}),request('/projects/not-an-id/apply','POST',apply),
+    request('/projects/'+id+'/steps'),request('/projects/'+id+'/steps/'+id+'/preview'),request('/projects/'+id+'/steps/bad/preview','POST',{}),
+    request('/projects/'+id+'/steps/'+id+'/apply','POST',{})])
     await assert.rejects(requestHandler(input),/Unsupported world request/);
-  assert.equal(calls.length,4,'unapproved project paths and methods never reach the server');
+  assert.equal(calls.length,6,'unapproved project paths and methods never reach the server');
 });
 
 test('only an explicit client Remove HTTP 4xx becomes a structured refusal',async()=>{

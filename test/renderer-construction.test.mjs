@@ -1,4 +1,5 @@
 import test from 'node:test';
+import {randomUUID} from 'node:crypto';
 import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
 import {rendererHarness} from './support/renderer-harness.mjs';
@@ -367,6 +368,135 @@ test('project errors expose fixed status copy, not server response text',async()
  await h.element('personal-project-form').listeners.submit({preventDefault(){}});
  assert.match(h.element('personal-project-message').textContent,/could not be confirmed/i);
  assert.doesNotMatch(h.text(),/private server detail sentinel/);
+});
+
+test('personal lamp steps wait in their own world, preview locally and recover once through IPC after restart',{timeout:15000},async t=>{
+ const dir=await mkdtemp(path.join(tmpdir(),'shapes-step-'));
+ const users={'test-alice-token':{id:'alice',role:'builder'},'test-admin-token':{id:'admin',role:'admin'},'test-viewer-token':{id:'viewer',role:'viewer'}};
+ const servers=new Map(),calls=[],values=new Map();
+ t.after(async()=>{for(const server of servers.values())if(server.listening)await server.shutdown();await rm(dir,{recursive:true,force:true});});
+ async function start(name){
+  const server=await createWorldServer({dataPath:path.join(dir,name+'.json'),users,port:0});
+  await server.start();servers.set(name,server);return 'http://127.0.0.1:'+server.address().port;
+ }
+ let a=await start('a'),b=await start('b'),handler,dropSave=true,dropApply=true,delayPreview;
+ const main=readFileSync(new URL('../src/main.mjs',import.meta.url),'utf8');
+ runInNewContext(main.slice(main.indexOf("  handle('world:request', async("),main.indexOf("  handle('codex:disconnect'")),{
+  handle:(_,fn)=>{handler=fn;},serverUrl:url=>url,AbortSignal,fetch,
+ });
+ const send=(serverUrl,path,method='GET',body,token='test-alice-token')=>handler({serverUrl,token,path,method,body});
+ const request=async(path,method='GET',body)=>{
+  calls.push({path,method,body});
+  const result=await send(a,path,method,body);
+  if(path.endsWith('/steps')&&dropSave){dropSave=false;throw new Error('save reply lost');}
+  if(path.endsWith('/apply')&&dropApply){dropApply=false;throw new Error('apply reply lost');}
+  if(path.endsWith('/preview')&&delayPreview)await delayPreview();
+  return result;
+ };
+ const storage={getItem:key=>values.get(key)??null,setItem:(key,value)=>values.set(key,value),removeItem:key=>values.delete(key)};
+ const project=await send(a,'/projects','POST',{goal:'Light the gate',criteria:['Gate','Lamp']});
+ const root='/projects/'+project.id,read=async()=> (await send(a,'/projects')).projects[0];
+ const session=createGameToolSession({url:a,token:'test-alice-token'}),decisions=[];
+ const bridge={decideBuildPreview:(...args)=>{decisions.push(args);return session.decide(...args);}};
+ const sync=async(h,state)=>{h.context.worldState=state;await h.run('syncPersonalProjectContext(worldState)');};
+ async function client(){
+  const h=prepareProjectRenderer(rendererHarness(),{storage,request,bridge,worldId:project.worldId,ownerId:'alice'});
+  Object.assign(h.context,{buildPreview:null,editing:false,selectedPreset:'lamp',SHAPE_TYPES:['stairs','ramp'],feedback(){},crypto:{randomUUID}});
+  h.context.document.querySelectorAll=()=>[];
+  h.load('function lampBuildActionInstalled(','function lampBuildAccessKey(');
+  h.load('function clearBuildPreview()','function clearAgentBuildPreview(');
+  h.load('function buildDesign()','function pointerRay(');
+  h.load("for (const button of document.querySelectorAll('[data-kind]'))","$('remove').addEventListener('click'");
+  await sync(h,await send(a,'/state'));
+  return h;
+ }
+ const activate=async url=>{
+  const {worldId,catalogVersion}=await send(url,'/catalog');
+  const result=await send(url,'/capabilities/activate','POST',{operationId:randomUUID(),worldId,catalogVersion,capabilityId:'lamp',action:'build',actionVersion:1},'test-admin-token');
+  assert.ok(result.activation);
+ };
+ let h=await client();
+ const click=id=>h.element(id).listeners.click();
+ const select=()=>{h.element('personal-project-select').value=project.id;h.element('personal-project-select').listeners.change();};
+ select();
+ h.element('build-x').value='6';h.element('build-z').value='4';
+ h.element('build-form').listeners.submit({preventDefault(){}});
+ h.element('build-project-criterion').value='criterion:1';h.element('build-project-criterion').listeners.change();
+ assert.equal(h.element('build-save-step').disabled,false);
+ await click('build-save-step');
+ assert.equal(h.element('project-lamp-retry').hidden,false);
+ await click('project-lamp-retry');
+ const saves=calls.filter(c=>c.path.endsWith('/steps'));
+ assert.equal(saves.length,2);assert.deepEqual(saves[0].body,saves[1].body);
+ const waiting=await read(),step=waiting.steps[0];
+ assert.equal(waiting.steps.length,1);assert.equal(step.status,'waiting');assert.equal(step.criterionIndex,1);
+ assert.match(h.element('project-lamp-status').textContent,/waiting for a world admin/i);
+ assert.equal((await send(a,'/state')).objects.length,0);
+ for(const token of ['test-admin-token','test-viewer-token']){
+  assert.equal((await send(a,'/projects','GET',undefined,token)).projects.length,0);
+  assert.equal((await send(a,root+'/steps','POST',saves[0].body,token)).stepRefused,true);
+ }
+ await activate(b);await click('personal-project-refresh');
+ assert.equal(h.element('project-lamp-preview').disabled,true);
+ await click('project-lamp-preview');assert.equal(calls.some(c=>c.path.endsWith('/preview')),false);
+ const lamp={objectType:'lamp',position:{x:9,y:1,z:2},size:{x:1,y:2,z:1},color:'#aabbcc'};
+ for(const objects of [[lamp,lamp],[lamp]]){
+  const tool=await session.execute({name:'world_preview',threadId:'thread-1',arguments:{objects}});
+  h.context.proposal=JSON.parse(tool.contentItems[0].text);
+  assert.equal(h.run("showAgentBuildPreview(proposal,'thread-1')"),true);
+  const preview=h.context.agentBuildPreview;
+  if(objects.length===2){assert.equal(preview.saveButton,undefined);continue;}
+  preview.projectApplySelect.value='criterion:0';preview.projectApplySelect.listeners.change();
+  assert.equal(preview.saveButton.disabled,false);await preview.saveButton.listeners.click();
+  assert.deepEqual(decisions,[[h.context.proposal.previewId,'cancel','thread-1']]);
+ }
+ assert.equal((await read()).steps.length,2);
+ assert.equal((await read()).steps[1].input.position.x,9);
+ await activate(a);const active=await send(a,'/state');await sync(h,active);
+ assert.equal(active.objects.length,0);assert.equal(h.element('project-lamp-preview').disabled,false);
+ h.element('project-lamp-step').value=step.stepId;h.element('project-lamp-step').listeners.change();
+ await click('project-lamp-preview');
+ assert.equal(h.run('lampStepPreview.mesh.object.position.x'),6);
+ await click('project-lamp-cancel');await click('project-lamp-apply');
+ assert.equal((await read()).operations.length,0);
+ let release,started;
+ const entered=new Promise(resolve=>{started=resolve;});
+ delayPreview=()=>new Promise(resolve=>{release=resolve;started();});
+ const late=click('project-lamp-preview');await entered;
+ await sync(h,await send(b,'/state'));release();await late;delayPreview=null;
+ assert.equal(h.run('lampStepPreview'),null);assert.equal(h.element('project-lamp-apply').hidden,true);
+ await sync(h,active);select();await click('project-lamp-preview');
+ await sync(h,{...active,catalogVersion:active.catalogVersion+1});await click('project-lamp-apply');
+ assert.equal(h.run('lampStepPreview'),null);
+ await sync(h,active);await click('project-lamp-preview');
+ await sync(h,{...active,me:{id:'viewer',role:'viewer'}});await click('project-lamp-apply');
+ assert.equal(h.run('lampStepPreview'),null);
+ await sync(h,active);select();
+ assert.equal((await read()).operations.length,0);
+ await click('project-lamp-preview');
+ assert.equal(h.element('project-lamp-apply').hidden,false);
+ await Promise.all([click('project-lamp-apply'),click('project-lamp-apply')]);
+ const posts=()=>calls.filter(c=>c.path.endsWith('/apply'));
+ assert.equal(posts().length,1);assert.equal(posts()[0].body.stepId,step.stepId);
+ assert.match(h.element('personal-project-message').textContent,/unknown/i);
+ const pending=h.run('readPendingPersonalProjectApply()');
+ assert.equal(pending.operationId,posts()[0].body.operationId);
+ await servers.get('a').shutdown();a=await start('a');
+ // The first client still has its last ready snapshot. Only an explicit Resume may replay it.
+ dropApply=true;
+ await click('personal-project-resume-apply');
+ assert.equal(posts().length,2);assert.deepEqual(posts()[1].body,posts()[0].body);
+ h=await client();
+ assert.equal(h.run('readPendingPersonalProjectApply()'),null);assert.equal(posts().length,2);
+ const saved=await read(),world=await send(a,'/state','GET',undefined,'test-admin-token');
+ assert.equal(saved.operations.length,1);assert.equal(saved.steps[0].status,'applied');
+ assert.equal(saved.operations[0].stepId,step.stepId);assert.equal(saved.operations[0].criterionIndex,1);
+ assert.equal(world.objects.length,1);assert.equal(world.objects[0].type,'lamp');
+ assert.equal(world.objects[0].id,saved.operations[0].objectIds[0]);assert.equal((await send(b,'/state')).objects.length,0);
+ assert.equal(calls.some(c=>['/command','/action','/preview'].includes(c.path)),false);
+ h.element('project-lamp-step').value=saved.steps[1].stepId;h.element('project-lamp-step').listeners.change();
+ await click('project-lamp-preview');await click('personal-project-cancel');await click('project-lamp-apply');
+ assert.equal((await read()).status,'cancelled');assert.equal(posts().length,2);
 });
 
 test('manual project Apply reconciles a lost response on cancellation and allows later ordinary building',async t=>{

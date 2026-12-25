@@ -450,6 +450,7 @@ app.whenReady().then(async()=>{
     const projectId='[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}';
     const projectCancel=typeof route==='string'&&method==='POST'&&new RegExp('^/projects/'+projectId+'/cancel$','i').test(route);
     const projectApply=typeof route==='string'&&method==='POST'&&new RegExp('^/projects/'+projectId+'/apply$','i').test(route);
+    const projectStep=typeof route==='string'&&method==='POST'&&new RegExp('^/projects/'+projectId+'/steps(?:/'+projectId+'/preview)?$','i').test(route);
     const projectCollection=route==='/projects'&&['GET','POST'].includes(method);
     const blueprintCollection=route==='/blueprints'&&['GET','POST'].includes(method);
     const blueprintPreview=typeof route==='string'&&method==='POST'&&new RegExp('^/blueprints/'+projectId+'/preview$','i').test(route);
@@ -457,13 +458,16 @@ app.whenReady().then(async()=>{
     const blueprintVersionRoute=typeof route==='string'&&new RegExp('^/blueprints/'+projectId+'/versions$','i').test(route);
     const blueprintVersions=blueprintVersionRoute&&['GET','POST'].includes(method);
     const blueprintWrite=method==='POST'&&(route==='/blueprints'||blueprintPreview||blueprintApply||blueprintVersions);
-    if(routes[route]!==method&&!projectCollection&&!projectCancel&&!projectApply&&!blueprintCollection&&!blueprintPreview&&!blueprintApply&&!blueprintVersions) throw new Error('Unsupported world request');
+    if(routes[route]!==method&&!projectCollection&&!projectCancel&&!projectApply&&!projectStep&&!blueprintCollection&&!blueprintPreview&&!blueprintApply&&!blueprintVersions) throw new Error('Unsupported world request');
     const response=await fetch(serverUrl(url)+route,{method,headers:{Authorization:`Bearer ${token}`,'Content-Type':'application/json'},body:method==='POST'?JSON.stringify(body):undefined,signal:AbortSignal.timeout(5000),redirect:'error'});
     const result=await response.json();
     if(!response.ok){
       if(route==='/command'&&method==='POST'&&body?.type==='remove'&&response.status>=400&&response.status<500&&typeof result?.error==='string'){
         return {commandRefused:true,error:result.error,message:typeof result.message==='string'?result.message:result.error};
       }
+      if((projectStep||(projectApply&&body?.stepId))&&response.status>=400&&response.status<500&&
+         ['forbidden','not_found','wrong_world','stale_version','project_cancelled','step_already_applied','capability_not_activated','schema_mismatch','project_capacity'].includes(result?.error))
+        return {stepRefused:true,error:result.error};
       if(blueprintWrite&&response.status>=400&&response.status<500&&typeof result?.error==='string'&&/^[a-z][a-z0-9_]{0,63}$/.test(result.error))
         return {blueprintRefused:true,error:result.error};
       if(route==='/capabilities/activate'&&method==='POST'&&response.status>=400&&response.status<500&&
