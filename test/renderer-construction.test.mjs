@@ -18,7 +18,7 @@ function prepareProjectRenderer(h,{storage,request,bridge,worldId,ownerId,includ
  h.context.settingsGeneration=0;h.context.worldConnectionGeneration=0;h.context.worldState={worldId,catalogVersion:1,me:{id:ownerId}};
  h.context.crypto={randomUUID:()=> '33333333-3333-4333-8333-333333333333'};
  h.context.scene={add(){},remove(){}};h.context.previewLampLights=new Map();
- h.context.objectMesh=object=>({object,userData:{},traverse(callback){callback({material:{clone(){return {color:{set(){}},transparent:false,opacity:1,depthWrite:true};}}});}});
+ h.context.objectMesh=object=>({object,userData:object.type==='lamp'?{lampLight:{},lampEmitter:{}}:{},traverse(callback){callback({material:{clone(){return {color:{set(){}},transparent:false,opacity:1,depthWrite:true};}}});}});
  h.context.disposeGroup=()=>{};h.context.updateWorldLighting=()=>{};
  h.context.addMessage=text=>{const card=h.context.document.createElement('article');card.textContent=text;h.element('chat').append(card);return card;};
  if(request)h.context.request=request;if(bridge)h.context.bridge=bridge;
@@ -457,7 +457,9 @@ test('personal lamp steps wait in their own world, preview locally and recover o
  h.element('project-lamp-step').value=step.stepId;h.element('project-lamp-step').listeners.change();
  await click('project-lamp-preview');
  assert.equal(h.run('lampStepPreview.mesh.object.position.x'),6);
+ assert.equal(h.context.previewLampLights.size,1);
  await click('project-lamp-cancel');await click('project-lamp-apply');
+ assert.equal(h.context.previewLampLights.size,0);
  assert.equal((await read()).operations.length,0);
  let release,started;
  const entered=new Promise(resolve=>{started=resolve;});
