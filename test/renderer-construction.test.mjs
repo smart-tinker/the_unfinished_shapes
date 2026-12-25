@@ -373,7 +373,7 @@ test('project errors expose fixed status copy, not server response text',async()
 test('personal lamp steps wait in their own world, preview locally and recover once through IPC after restart',{timeout:15000},async t=>{
  const dir=await mkdtemp(path.join(tmpdir(),'shapes-step-'));
  const users={'test-alice-token':{id:'alice',role:'builder'},'test-admin-token':{id:'admin',role:'admin'},'test-viewer-token':{id:'viewer',role:'viewer'}};
- const servers=new Map(),calls=[],values=new Map();
+ const servers=new Map(),calls=[],values=new Map(),applyBodies=[];
  t.after(async()=>{for(const server of servers.values())if(server.listening)await server.shutdown();await rm(dir,{recursive:true,force:true});});
  async function start(name){
   const server=await createWorldServer({dataPath:path.join(dir,name+'.json'),users,port:0});
@@ -382,7 +382,11 @@ test('personal lamp steps wait in their own world, preview locally and recover o
  let a=await start('a'),b=await start('b'),handler,dropSave=true,dropApply=true,delayPreview;
  const main=readFileSync(new URL('../src/main.mjs',import.meta.url),'utf8');
  runInNewContext(main.slice(main.indexOf("  handle('world:request', async("),main.indexOf("  handle('codex:disconnect'")),{
-  handle:(_,fn)=>{handler=fn;},serverUrl:url=>url,AbortSignal,fetch,
+  handle:(_,fn)=>{handler=fn;},serverUrl:url=>url,AbortSignal,
+  fetch:(url,init)=>{
+   if(url.endsWith('/apply'))applyBodies.push(init.body);
+   return fetch(url,init);
+  },
  });
  const send=(serverUrl,path,method='GET',body,token='test-alice-token')=>handler({serverUrl,token,path,method,body});
  const request=async(path,method='GET',body)=>{
@@ -487,7 +491,7 @@ test('personal lamp steps wait in their own world, preview locally and recover o
  // The first client still has its last ready snapshot. Only an explicit Resume may replay it.
  dropApply=true;
  await click('personal-project-resume-apply');
- assert.equal(posts().length,2);assert.deepEqual(posts()[1].body,posts()[0].body);
+ assert.equal(posts().length,2);assert.deepEqual(applyBodies,[JSON.stringify(pending.body),JSON.stringify(pending.body)]);
  h=await client();
  assert.equal(h.run('readPendingPersonalProjectApply()'),null);assert.equal(posts().length,2);
  const saved=await read(),world=await send(a,'/state','GET',undefined,'test-admin-token');
