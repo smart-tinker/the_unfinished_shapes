@@ -107,7 +107,7 @@ test('a stale catalog response after a world switch cannot activate either world
     return Promise.resolve(catalogB);
   };
   const h=activationUI('http://world-a','test-token',stateA,requestHandler);
-  h.run('lampBuildCatalogKey="0|world-a|1";lampBuildCatalog='+JSON.stringify(catalogA)+';');
+  h.run('lampBuildCatalogKey=lampBuildAccessKey(worldState);lampBuildCatalog='+JSON.stringify(catalogA)+';');
   await waitForSignal(h.run('updateLampBuildAccess(worldState)'),'Initial world access render did not settle.');
   const click=h.element('lamp-build-access-action').listeners.click();
   await waitForSignal(oldCatalogStarted,'Timed out waiting for the stale catalog request.');
@@ -118,6 +118,47 @@ test('a stale catalog response after a world switch cannot activate either world
   assert.equal(calls.some(call=>call.method==='POST'),false);
   assert.match(h.element('lamp-build-access-status').textContent,/does not support lamp\/build v1/i);
   assert.equal(h.element('lamp-build-access-action').hidden,true);
+});
+
+test('changing only codexPath keeps a delayed or unknown activation read-only for the same player and world',{timeout:10000},async()=>{
+  const state={worldId:'world-a',catalogVersion:1,catalog:[],me:{id:'admin',role:'admin'}};
+  const catalog={worldId:state.worldId,catalogVersion:1,installedActions:[{capabilityId:'lamp',action:'build',actionVersion:1}],capabilities:[{id:'lamp',actions:[]}],activations:[]};
+  const calls=[];
+  let started,release;
+  const sending=new Promise(resolve=>{started=resolve;}),reply=new Promise(resolve=>{release=resolve;});
+  const h=activationUI('http://world-a','test-token',state,async request=>{
+    calls.push(request.method+' '+request.path);
+    if(request.path==='/catalog')return catalog;
+    if(request.path==='/capabilities/activate'){started();await reply;throw new Error('lost response');}
+    throw new Error('unexpected request');
+  });
+  h.run("Object.assign(settings,{workspacePath:'/workspace',codexPath:'/old'});let connected=false,busy=false,editing=false,inspectorDirty=false,scene=null,moveStarts=new Map();function updateChatControls(){}");
+  h.load('function readSettings() {', "$('save-world').addEventListener");
+  h.context.bridge.disconnectCodex=async()=>{};
+  h.context.bridge.saveSettings=async()=>{};
+  h.context.poll=()=>h.run('worldState='+JSON.stringify(state)+';updateLampBuildAccess(worldState)');
+  h.element('workspace').value='/workspace';
+  h.element('server-url').value='http://world-a';
+  h.element('token').value='test-token';
+  await h.context.poll();
+  const button=h.element('lamp-build-access-action'),click=button.listeners.click();
+  await waitForSignal(sending,'activation was not sent');
+  for(const path of ['/new','/newer']){
+    h.element('codex').value=path;
+    await h.run('saveSettings()');
+    assert.equal(h.run('settings.codexPath'),path);
+    assert.equal(button.hidden,false);
+    assert.equal(button.disabled,false);
+    assert.equal(button.textContent,'Check activation');
+    assert.match(h.element('lamp-build-access-status').textContent,/unknown/i);
+    release();await click;
+    const before=calls.length;
+    await button.listeners.click();
+    assert.deepEqual(calls.slice(before),['GET /catalog']);
+  }
+  assert.deepEqual(calls.filter(call=>call!=='GET /catalog'),['POST /capabilities/activate'],'one activation and no construction');
+  await h.run("worldState.me.id='other-admin';updateLampBuildAccess(worldState)");
+  assert.equal(button.textContent,'Enable lamp building');
 });
 
 test('world capability activation is not exposed to game agents',()=>{

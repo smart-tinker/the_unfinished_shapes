@@ -369,15 +369,21 @@ function lampBuildActionActive(catalog) {
 function lampBuildActionActiveInState(state) {
   return Array.isArray(state?.catalog)&&state.catalog.some(item=>item?.id==='lamp'&&Array.isArray(item.actions)&&item.actions.includes('build'));
 }
-function updateLampBuildAccess(state=worldState) {
+function lampBuildAccessKey(state) {
+  return JSON.stringify([worldConnectionGeneration,state.worldId,state.catalogVersion,state.me?.id]);
+}
+function updateLampBuildAccess(state=worldState,preservePending=false) {
   const status=$('lamp-build-access-status'),action=$('lamp-build-access-action');
   if(typeof state?.worldId!=='string'||!Number.isSafeInteger(state.catalogVersion)){
-    lampBuildCatalogKey=null;lampBuildCatalog=null;lampBuildCatalogLoading=false;lampBuildCatalogError=false;lampBuildCatalogPromise=null;lampBuildActivationPending=null;lampBuildAccessFeedback=null;
+    lampBuildCatalogKey=null;lampBuildCatalog=null;lampBuildCatalogLoading=false;lampBuildCatalogError=false;lampBuildCatalogPromise=null;lampBuildAccessFeedback=null;
+    // A settings refresh can interrupt a POST without changing the world connection.
+    lampBuildActivationPending=preservePending&&lampBuildActivationPending?{...lampBuildActivationPending,phase:'unknown'}:null;
     status.textContent='Connect to a world to check lamp building.';action.hidden=true;action.disabled=true;return;
   }
-  const key=worldConnectionGeneration+'|'+state.worldId+'|'+state.catalogVersion;
+  const key=lampBuildAccessKey(state);
   if(key!==lampBuildCatalogKey){
-    lampBuildCatalogKey=key;lampBuildCatalog=null;lampBuildCatalogLoading=false;lampBuildCatalogError=false;lampBuildCatalogPromise=null;lampBuildActivationPending=null;lampBuildAccessFeedback=null;
+    lampBuildCatalogKey=key;lampBuildCatalog=null;lampBuildCatalogLoading=false;lampBuildCatalogError=false;lampBuildCatalogPromise=null;lampBuildAccessFeedback=null;
+    if(lampBuildActivationPending?.key!==key)lampBuildActivationPending=null;
   }
   if(lampBuildActionActiveInState(state)){
     lampBuildActivationPending=null;lampBuildAccessFeedback=null;status.textContent='Lamp building is enabled in this world.';action.hidden=true;action.disabled=true;return;
@@ -413,9 +419,10 @@ async function refreshLampBuildCatalog(key=lampBuildCatalogKey) {
   if(!key||key!==lampBuildCatalogKey||typeof state?.worldId!=='string'||!Number.isSafeInteger(state.catalogVersion))return null;
   if(lampBuildCatalogLoading&&lampBuildCatalogPromise)return lampBuildCatalogPromise;
   const connectionGeneration=worldConnectionGeneration,worldId=state.worldId,catalogVersion=state.catalogVersion;
-  const isCurrent=()=>connectionGeneration===worldConnectionGeneration&&key===lampBuildCatalogKey&&worldState?.worldId===worldId&&worldState?.catalogVersion===catalogVersion;
+  let read;
+  const isCurrent=()=>read===lampBuildCatalogPromise&&connectionGeneration===worldConnectionGeneration&&key===lampBuildCatalogKey&&worldState?.worldId===worldId&&worldState?.catalogVersion===catalogVersion;
   lampBuildCatalogLoading=true;lampBuildCatalogError=false;updateLampBuildAccess(worldState);
-  const read=(async()=>{
+  read=(async()=>{
     try{
       const catalog=await request('/catalog');
       if(!isCurrent())return null;
@@ -452,7 +459,7 @@ async function reconcileLampBuildActivation(operation,isCurrent) {
 async function activateLampBuildAccess() {
   const state=worldState;
   if(typeof state?.worldId!=='string'||!Number.isSafeInteger(state.catalogVersion))return;
-  const key=worldConnectionGeneration+'|'+state.worldId+'|'+state.catalogVersion;
+  const key=lampBuildAccessKey(state);
   if(key!==lampBuildCatalogKey){updateLampBuildAccess(state);return;}
   const generation=worldConnectionGeneration,worldId=state.worldId,catalogVersion=state.catalogVersion;
   const isCurrent=()=>generation===worldConnectionGeneration&&key===lampBuildCatalogKey&&worldState?.worldId===worldId&&worldState?.catalogVersion===catalogVersion;
@@ -1153,7 +1160,7 @@ function updateMovePreviewFromInspector() {
   draft.ghost.position.set(position.x, position.y, position.z);
   $('move-preview-status').textContent = 'Manual position preview. Apply changes to update the shared world.';
 }
-function pendingRemovalKey(id,generation=worldConnectionGeneration){return String(generation)+'\u0000'+String(id);}
+function pendingRemovalKey(id,generation=worldConnectionGeneration){return String(generation)+'^@'+String(id);}
 function updateRemoveButton(){
   const selected=[...selectedIds].map(id=>objectData.get(id)).filter(Boolean);
   $('remove').disabled=selected.length!==1||!canEditObject(selected[0])||pendingRemovals.has(pendingRemovalKey(selected[0].id));
@@ -1407,7 +1414,7 @@ function savePersonalProjectSelection(){
 function validPersonalProject(project,ownerId,worldId){
   return project&&typeof project.id==='string'&&personalProjectIdPattern.test(project.id)&&project.ownerId===ownerId&&project.worldId===worldId&&
     typeof project.goal==='string'&&Array.isArray(project.criteria)&&project.criteria.every(item=>typeof item==='string')&&
-    (project.siteNotes===undefined||(typeof project.siteNotes==='string'&&[...project.siteNotes].length<=1000&&!/[\u0000-\u0009\u000b-\u001f\u007f-\u009f]/.test(project.siteNotes)))&&
+    (project.siteNotes===undefined||(typeof project.siteNotes==='string'&&[...project.siteNotes].length<=1000&&!/[^@-\u0009\u000b-^_\u007f-^_]/.test(project.siteNotes)))&&
     ['active','cancelled'].includes(project.status)&&Number.isSafeInteger(project.revision)&&Array.isArray(project.operations)&&
     project.operations.every(operation=>Array.isArray(operation?.objectIds)&&operation.objectIds.every(id=>typeof id==='string'));
 }
@@ -1546,7 +1553,7 @@ function personalProjectGoalPreviewFor(project,context){
   if(!project||project.status!=='active'||!Number.isSafeInteger(project.revision)||typeof project.goal!=='string'||
      !project.goal.trim()||project.goal.length>2000||!Array.isArray(criteria)||criteria.length<1||criteria.length>32||
      !criteria.every(item=>typeof item==='string'&&item.length>0&&item.length<=240)||
-     typeof siteNotes!=='string'||[...siteNotes].length>1000||/[\u0000-\u0009\u000b-\u001f\u007f-\u009f]/.test(siteNotes)||
+     typeof siteNotes!=='string'||[...siteNotes].length>1000||/[^@-\u0009\u000b-^_\u007f-^_]/.test(siteNotes)||
      !Array.isArray(project.operations)||project.operations.length>1000||
      !progress||!['designing','executing','waiting','completed'].includes(progress.phase)||
      !(progress.reason===null||progress.reason==='required_object_missing')||
@@ -1742,7 +1749,7 @@ async function createPersonalProject(event){
   const goal=$('personal-project-goal').value.trim();
   const criteria=$('personal-project-criteria').value.split(/\r?\n/).map(item=>item.trim()).filter(Boolean);
   const siteNotes=$('personal-project-site-notes-input').value;
-  if(!goal||goal.length>2000||criteria.length<1||criteria.length>32||criteria.some(item=>item.length>240)||[...siteNotes].length>1000||/[\u0000-\u0009\u000b-\u001f\u007f-\u009f]/.test(siteNotes)){
+  if(!goal||goal.length>2000||criteria.length<1||criteria.length>32||criteria.some(item=>item.length>240)||[...siteNotes].length>1000||/[^@-\u0009\u000b-^_\u007f-^_]/.test(siteNotes)){
     personalProjectMessage='Enter a goal (up to 2,000 characters), 1–32 criteria (up to 240 characters each), and optional site and constraints text of up to 1,000 characters.';renderPersonalProjects();return;
   }
   const ownerId=personalProjectOwnerId,worldId=personalProjectWorldId,generation=worldConnectionGeneration,mutation={};
@@ -2713,7 +2720,7 @@ async function saveSettings({ reconnecting = false } = {}) {
   }
   settings = next; settingsGeneration++;clearButtonLampRulePreview('Local timer preview discarded because settings changed.');if(worldConnectionChanged){worldConnectionGeneration++;pendingRemovals.clear();clearPersonalProjectState();}$('lighting-quality').value=settings.lightingQuality||'full';updateWorldLighting(worldState);
   const { token, ...persisted } = settings; await bridge.saveSettings(persisted);
-  worldRevision = -1; objectSnapshot = ''; worldState = { lighting:{version:0,ambientIntensity:2.6,sunIntensity:3.1}, objects: [] };if(typeof updateLampBuildAccess==='function')updateLampBuildAccess(worldState);worldLightingPreview=null;lightingInputVersion=-1;lampLights.clear(); meId = null; playerPosition = { x: 0, y: 0, z: 0 }; playerVelocityY = 0; jumpRequested = false; lastPosition = ''; latestStateRevision = -1; localMovementVersion++; moveStarts.clear();
+  worldRevision = -1; objectSnapshot = ''; worldState = { lighting:{version:0,ambientIntensity:2.6,sunIntensity:3.1}, objects: [] };if(typeof updateLampBuildAccess==='function')updateLampBuildAccess(worldState,!worldConnectionChanged);worldLightingPreview=null;lightingInputVersion=-1;lampLights.clear(); meId = null; playerPosition = { x: 0, y: 0, z: 0 }; playerVelocityY = 0; jumpRequested = false; lastPosition = ''; latestStateRevision = -1; localMovementVersion++; moveStarts.clear();
   if (scene) { selectObject(null); objectData.clear(); for (const mesh of meshes.values()) { sceneRoot.remove(mesh); disposeGroup(mesh); } meshes.clear(); beaconLabels.clear();lampLights.clear(); for (const mesh of otherPlayers.values()) { scene.remove(mesh); disposeGroup(mesh); } otherPlayers.clear(); }
   await poll();
 }
