@@ -17,9 +17,16 @@ const users = Object.fromEntries(Object.entries(tokens).map(([id, token]) => [to
 const dataPath = path.join(dir, 'world.json');
 const clients = [];
 let server, port, url;
-async function startServer() {
-  server = spawn(process.execPath, ['src/server.mjs'], { env: { ...process.env, WORLD_DATA_PATH: dataPath, WORLD_USERS_JSON: JSON.stringify(users), WORLD_PORT: String(port || 0) }, stdio: ['ignore', 'pipe', 'pipe'] });
-  await new Promise((resolve, reject) => {
+async function startServer(file = dataPath) {
+  server = spawnWorld(file, port || 0);
+  port = await listeningPort(server);
+  url = 'http://127.0.0.1:' + port;
+}
+function spawnWorld(file, requestedPort) {
+  return spawn(process.execPath, ['src/server.mjs'], { env: { ...process.env, WORLD_DATA_PATH: file, WORLD_USERS_JSON: JSON.stringify(users), WORLD_PORT: String(requestedPort) }, stdio: ['ignore', 'pipe', 'pipe'] });
+}
+function listeningPort(server) {
+  return new Promise((resolve, reject) => {
     const timeout = setTimeout(() => reject(new Error('Shared server did not start')), 15000);
     let output = '';
     server.once('error', error => { clearTimeout(timeout); reject(error); });
@@ -27,7 +34,7 @@ async function startServer() {
     server.stdout.on('data', chunk => {
       output = (output + chunk).slice(-4096);
       const match = output.match(/World server listening on 127\.0\.0\.1:(\d+)/);
-      if (match) { clearTimeout(timeout); port = Number(match[1]); url = 'http://127.0.0.1:' + port; resolve(); }
+      if (match) { clearTimeout(timeout); resolve(Number(match[1])); }
     });
     server.stderr.resume();
   });
@@ -436,9 +443,9 @@ async function connect(client, returningProfile = false) {
   await page.evaluate(() => document.activeElement?.blur());
   assert.equal(await page.locator('#role').textContent(), 'Role: builder');
 }
-async function launch(id, returningProfile = false) {
+async function launch(id, returningProfile = false, profile = id) {
   const executable = process.env.TUS_SMOKE_EXECUTABLE;
-  const app = await electron.launch({ ...(executable ? { executablePath: path.resolve(executable) } : {}), args: [...(executable ? [] : ['.']), '--no-sandbox', '--use-gl=angle', '--use-angle=swiftshader', '--tus-smoke-confirm-quit'], env: { ...process.env, TUS_DATA_DIR: path.join(dir, id) }, timeout: 30000 });
+  const app = await electron.launch({ ...(executable ? { executablePath: path.resolve(executable) } : {}), args: [...(executable ? [] : ['.']), '--no-sandbox', '--use-gl=angle', '--use-angle=swiftshader', '--tus-smoke-confirm-quit'], env: { ...process.env, TUS_DATA_DIR: path.join(dir, profile) }, timeout: 30000 });
   const client = { id, app }; clients.push(client);
   client.page = await app.firstWindow();
   client.graphics = await observeGraphics(client.page, { label: id });
@@ -518,24 +525,167 @@ async function close(client) {
   const app = client.app; client.app = null;
   await closeSmokeApp(app, client.graphics, 'shared scenario complete');
 }
-await withSmokeCleanup(async () => {
-  await startServer();
+async function activateLamp(endpoint, step, sameWorld) {
   const adminHeaders = { Authorization: 'Bearer ' + tokens.admin, 'Content-Type': 'application/json' };
-  const catalogResponse = await fetch(url + '/catalog', { headers: adminHeaders, signal: AbortSignal.timeout(5000) });
+  const catalogResponse = await fetch(endpoint + '/catalog', { headers: adminHeaders, signal: AbortSignal.timeout(5000) });
   assert.equal(catalogResponse.status, 200);
   const catalog = await catalogResponse.json(), lampCapability = catalog.capabilities.find(item => item.id === 'lamp');
   assert.ok(lampCapability);
   assert.equal(lampCapability.actions.includes('build'), false, 'lamp/build is unavailable before activation');
-  const activationResponse = await fetch(url + '/capabilities/activate', { method: 'POST', headers: adminHeaders,
+  if (step) {
+    assert.equal(catalog.worldId === step.worldId, sameWorld);
+    assert.equal(catalog.catalogVersion, step.catalogVersion);
+  }
+  const activationResponse = await fetch(endpoint + '/capabilities/activate', { method: 'POST', headers: adminHeaders,
     body: JSON.stringify({ operationId: '00000000-0000-4000-8000-000000000120', worldId: catalog.worldId,
       catalogVersion: catalog.catalogVersion, capabilityId: 'lamp', action: 'build', actionVersion: 1 }), signal: AbortSignal.timeout(5000) });
   assert.equal(activationResponse.status, 200);
-  const activeCatalogResponse = await fetch(url + '/catalog', { headers: adminHeaders, signal: AbortSignal.timeout(5000) });
+  const activeCatalogResponse = await fetch(endpoint + '/catalog', { headers: adminHeaders, signal: AbortSignal.timeout(5000) });
   assert.equal(activeCatalogResponse.status, 200);
   const activeCatalog = await activeCatalogResponse.json();
   assert.equal(activeCatalog.worldId, catalog.worldId);
   assert.equal(activeCatalog.catalogVersion, catalog.catalogVersion);
   assert.equal(activeCatalog.capabilities.find(item => item.id === 'lamp')?.actions.includes('build'), true);
+}
+
+async function demonstrateLampStep() {
+  const worldA = path.join(dir, 'lamp-a.json');
+  await startServer(worldA);
+  const alice = await launch('alice', false, 'lamp-alice');
+  const bob = await launch('bob', false, 'lamp-bob');
+  const page = alice.page;
+  await focus(alice);
+  alice.graphics.phase('private lamp step waiting in A');
+  const initial = await waitForState(s => s.players.length === 2, 'both builders in A');
+  const click = id => page.locator('#' + id).click();
+  const status = text => page.locator('#project-lamp-status').filter({ hasText: text }).waitFor();
+  await page.locator('#personal-project-goal').fill('Light the shared island.');
+  await page.locator('#personal-project-criteria').fill('Build one lamp.');
+  await click('personal-project-create');
+  await page.getByText('Project saved privately on the server.', { exact: true }).waitFor();
+  const projectId = await page.locator('#personal-project-select').inputValue();
+  assert.ok(projectId);
+  const read = async () => {
+    const response = await projectRead('alice', projectId);
+    assert.equal(response.status, 200);
+    return response.json();
+  };
+  await page.locator('[data-kind="lamp"]').click();
+  await page.locator('#build-x').fill('2');
+  await page.locator('#build-z').fill('0');
+  await click('build-preview');
+  await page.locator('#build-project-criterion').selectOption('criterion:0');
+  await click('build-save-step');
+  const waiting = 'Waiting for a world admin to enable lamp building here.';
+  await status(waiting);
+  const saved = await read();
+  assert.equal(saved.steps.length, 1);
+  const [step] = saved.steps;
+  assert.equal(step.status, 'waiting');
+  assert.equal(step.reason, 'capability_not_activated');
+  assert.deepEqual(step.input.position, { x: 2, y: 1, z: 0 });
+  assert.deepEqual(saved.operations, []);
+  assert.equal((await projectRead('bob', projectId)).status, 404);
+
+  const other = spawnWorld(path.join(dir, 'lamp-b.json'), 0);
+  try {
+    const otherUrl = 'http://127.0.0.1:' + await listeningPort(other);
+    await activateLamp(otherUrl, step, false);
+    await click('personal-project-refresh');
+    await page.getByText('Saved projects loaded from the server.', { exact: true }).waitFor();
+    await status(waiting);
+    assert.ok(await page.locator('#project-lamp-preview').isDisabled());
+    assert.deepEqual(await read(), saved);
+    assert.equal((await state()).revision, initial.revision);
+  } finally {
+    await stopServerProcess(other);
+  }
+  alice.graphics.phase('A activated, preview and cancel');
+  await activateLamp(url, step, true);
+  const ready = 'Ready. Preview before applying.';
+  await status(ready);
+  const active = await state();
+  assert.equal(active.revision, initial.revision + 1);
+  assert.deepEqual(active.objects, []);
+  const preview = async () => {
+    await click('project-lamp-preview');
+    await status('Local preview only. Apply builds one lamp for this criterion.');
+    const snapshot = await state('bob');
+    assert.equal(snapshot.revision, active.revision);
+    assert.deepEqual(snapshot.objects, []);
+    const project = await read();
+    assert.equal(project.steps[0].status, 'ready');
+    assert.deepEqual(project.operations, []);
+  };
+  await preview();
+  await click('project-lamp-cancel');
+  await status(ready);
+  assert.ok(await page.locator('#project-lamp-apply').isHidden());
+  await preview();
+  await click('project-lamp-apply');
+  await page.locator('#personal-project-progress').filter({ hasText: '1/1 criteria verified' }).waitFor();
+  const applied = await read();
+  assert.equal(applied.operations.length, 1);
+  const [receipt] = applied.operations;
+  assert.equal(receipt.stepId, step.stepId);
+  assert.equal(receipt.criterionIndex, 0);
+  assert.equal(receipt.revision, active.revision + 1);
+  assert.equal(receipt.objectIds.length, 1);
+  const [id] = receipt.objectIds;
+  assert.equal(applied.steps[0].operationId, receipt.id);
+  assert.equal(applied.progress.criteria[0].status, 'verified');
+  assert.deepEqual(applied.progress.criteria[0].objectIds, [id]);
+  await status('Applied · ' + id);
+  const shared = await state('bob');
+  assert.equal(shared.objects.length, 1);
+  const [lamp] = shared.objects;
+  assert.equal(lamp.id, id);
+  assert.equal(lamp.ownerId, 'alice');
+  assert.equal(lamp.type, 'lamp');
+  assert.deepEqual(lamp.position, step.input.position);
+  assert.equal(Object.hasOwn(shared, 'projects'), false);
+  await bob.page.waitForFunction(revision => Number(document.querySelector('#revision').textContent.split(' ')[1]) >= revision, receipt.revision);
+  await focus(bob);
+  await bob.page.locator('#personal-project-refresh').click();
+  await bob.page.getByText('No saved projects yet.', { exact: true }).waitFor();
+  // The new world has one object. Select the visible scene without aiming at its mesh.
+  await bob.page.locator('#box-select-toggle').click();
+  const left = await bob.page.locator('.build-panel').boundingBox();
+  const right = await bob.page.locator('.agent-panel').boundingBox();
+  await bob.page.mouse.move(left.x + left.width + 1, right.y + right.height / 4);
+  await bob.page.mouse.down();
+  await bob.page.mouse.move(right.x - 1, right.y + right.height);
+  await bob.page.mouse.up();
+  await bob.page.locator('#selection-label').filter({ hasText: 'lamp · ' + id.slice(0, 12) + ' · Read only' }).waitFor();
+  assert.ok(await bob.page.locator('#remove').isDisabled());
+
+  alice.graphics.phase('restart A and replay the accepted lamp operation');
+  await stopServer();
+  for (const client of clients) await client.page.waitForFunction(() => document.querySelector('#connection').textContent.includes('offline'));
+  await startServer(worldA);
+  for (const client of clients) await client.page.waitForFunction(() => document.querySelector('#connection').textContent.includes('World connected'));
+  await focus(alice);
+  await click('personal-project-refresh');
+  await page.getByText('Saved projects loaded from the server.', { exact: true }).waitFor();
+  await status('Applied · ' + id);
+  assert.deepEqual(await read(), applied);
+  const { stepId, actionVersion, worldId, catalogVersion, criterionIndex, capabilityId, action, input } = step;
+  const body = { stepId, actionVersion, worldId, catalogVersion, criterionIndex, operationId: receipt.id, actions: [{ capabilityId, action, input }] };
+  const replay = await fetch(url + '/projects/' + projectId + '/apply', {
+    method: 'POST', headers: { Authorization: 'Bearer ' + tokens.alice, 'Content-Type': 'application/json' },
+    body: JSON.stringify(body), signal: AbortSignal.timeout(5000),
+  });
+  assert.equal(replay.status, 200);
+  assert.deepEqual(await replay.json(), { projectId, operationId: receipt.id, revision: receipt.revision, objectIds: [id] });
+  assert.deepEqual(await read(), applied);
+  assert.deepEqual((await state('bob')).objects, [lamp]);
+  assert.equal((await projectRead('bob', projectId)).status, 404);
+  console.log('Lamp step passed: B kept A waiting, A ready, Cancel, Apply, Bob read-only, restart and replay preserved one lamp and receipt.');
+}
+
+await withSmokeCleanup(async () => {
+  await startServer();
+  await activateLamp(url);
   const alice = await launch('alice'), bob = await launch('bob');
   await focus(alice);
   const ready = await waitForState(snapshot => ['alice', 'bob'].every(id => snapshot.players.some(player => player.id === id)), 'both clients to publish their initial position');
@@ -1375,6 +1525,12 @@ await withSmokeCleanup(async () => {
   await waitForState(snapshot => snapshot.onlinePlayerIds.includes('bob'), 'Bob to reconnect');
   assert.deepEqual((await state('alice')).players.find(player => player.id === 'bob').position, savedBobPosition, 'reconnect restores Bob at his saved position');
   await reconnectedBob.graphics.assertHealthy();
+
+  await Promise.all(clients.map(close));
+  clients.length = 0;
+  await stopServer();
+  port = 0;
+  await demonstrateLampStep();
 
   console.log('Shared-world acceptance passed: two real clients, UI build/select/edit/remove, owner permissions, server and client restart, shared persistence.');
 }, ...[() => Promise.allSettled(clients.map(close)).then(results => {
