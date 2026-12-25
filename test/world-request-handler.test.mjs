@@ -22,28 +22,31 @@ function registerWorldRequest(source, fetchImpl) {
 const request=(path,method='GET',body)=>({
   serverUrl:'https://world.example/',token:'ipc-test-token',path,method,body,
 });
-test('catalog preview and Apply routes use only their fixed methods',async()=>{
+test('catalog, preview, Apply, and capability activation routes use only their fixed methods',async()=>{
   const main=await readFile(new URL('../src/main.mjs',import.meta.url),'utf8'),calls=[];
   const {requestHandler}=registerWorldRequest(worldRequestHandlerSource(main),async(url,init)=>{
     calls.push({url,init});return {ok:true,status:200,json:async()=>({ok:true})};
   });
   const binding={worldId:'world-1',catalogVersion:1,capabilityId:'block',action:'build'};
+  const activation={operationId:'11111111-1111-4111-8111-111111111111',worldId:binding.worldId,catalogVersion:binding.catalogVersion,capabilityId:'lamp',action:'build',actionVersion:1};
   const inputs=[
     request('/catalog'),
     request('/schema','POST',binding),
     request('/preview','POST',{...binding,input:{}}),
     request('/action','POST',{...binding,input:{}}),
+    request('/capabilities/activate','POST',activation),
   ];
   for(const input of inputs)assert.deepEqual(JSON.parse(JSON.stringify(await requestHandler(input))),{ok:true});
   assert.deepEqual(calls.map(call=>[call.url,call.init.method]),[
     ['https://world.example/catalog','GET'],['https://world.example/schema','POST'],
     ['https://world.example/preview','POST'],['https://world.example/action','POST'],
+    ['https://world.example/capabilities/activate','POST'],
   ]);
   assert.equal(calls[0].init.body,undefined);
   for(let index=1;index<inputs.length;index++)assert.deepEqual(JSON.parse(calls[index].init.body),inputs[index].body);
-  for(const invalid of [request('/catalog','POST',{}),request('/schema'),request('/preview','GET'),request('/action','GET')])
+  for(const invalid of [request('/catalog','POST',{}),request('/schema'),request('/preview','GET'),request('/action','GET'),request('/capabilities/activate','GET')])
     await assert.rejects(requestHandler(invalid),/Unsupported world request/);
-  assert.equal(calls.length,4,'invalid route/method pairs never reach the server');
+  assert.equal(calls.length,5,'invalid route/method pairs never reach the server');
 });
 
 test('personal project IPC allows only list, create, cancel, and exact Apply routes',async()=>{

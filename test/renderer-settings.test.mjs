@@ -20,7 +20,9 @@ const bridge = {
   saveSettings: async () => calls.push('save'),
 };
 function updateChatControls() {}
-async function poll() { calls.push('poll'); }`);
+async function poll() { calls.push('poll'); }
+let lampBuildAccessUpdateCount=0;
+function updateLampBuildAccess() { lampBuildAccessUpdateCount++; }`);
     h.load('function readSettings() {', 'const updateStatus');
   h.element('workspace').value = '/new-workspace';
   h.element('codex').value = '/codex';
@@ -121,6 +123,7 @@ test('an idle conversation can disconnect after fresh state confirms no active G
   assert.equal(h.run('cancelCount'), 1, 'a confirmed connection change discards the local proposal');
   assert.equal(h.run('movePreview'), null);
   assert.equal(h.run('JSON.stringify(calls)'), '["read:game-thread","disconnect","save","poll"]');
+  assert.equal(h.run('lampBuildAccessUpdateCount'), 1, 'settings reset refreshes lamp access once');
 });
 
 
