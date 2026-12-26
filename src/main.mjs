@@ -12,6 +12,10 @@ import { DATA_DIRECTORY, loadSettings, saveSettings, agentModelForThread } from 
 import { findCodex } from './codex-discovery.mjs';
 import { createQuitConfirmation, createQuitStateReader, installQuitGuard, isSmokeAutoConfirmQuit } from './quit-guard.mjs';
 import { listPublishedReleases, releaseRelation, selectReleaseAsset, startupUpdateOptions, safeReleaseCheckErrorCode, safeUpdaterModuleFailureName } from './update-release.mjs';
+import { createLab } from './opencode.mjs';
+import { launchWindows, newLabProfile } from './opencode-windows.mjs';
+let stopLab;
+const labProfile=newLabProfile(process.env.TUS_DATA_DIR);
 const userData = process.env.TUS_DATA_DIR ? path.resolve(process.env.TUS_DATA_DIR) : path.join(app.getPath('appData'),DATA_DIRECTORY);
 mkdirSync(userData,{recursive:true});
 app.setPath('userData',userData);
@@ -58,7 +62,7 @@ const attachQuitGuard = installQuitGuard({
   confirm: confirmQuit,
   onQuitApproved: () => { if (pendingRelaunch) app.relaunch({ execPath: pendingRelaunch, args: [] }); pendingRelaunch = null; },
   onQuitCancelled: () => { pendingRelaunch = null; win?.webContents.send('updates:progress', { state: 'launch-cancelled' }); },
-  cleanup: () => { bridge?.stop(); localServer?.close(); },
+  cleanup: () => { stopLab?.(); bridge?.stop(); localServer?.close(); },
 });
 function assertSender(event) { if(event.sender !== win.webContents) throw new Error('Untrusted sender'); }
 function handle(name, fn) { ipcMain.handle(name, (event,...args) => { assertSender(event); return fn(...args); }); }
@@ -142,8 +146,19 @@ app.whenReady().then(async()=>{
     return true;
   });
   const localUrl = `http://127.0.0.1:${localServer.address().port}`;
+  const lab=labProfile ? createLab({url:localUrl,token:localToken},
+    (config,signal)=>launchWindows(userData,config,signal)) : null;
+  stopLab=()=>lab?.stop();
+  handle('opencode:lab',async(action,value)=>{
+    if (action==='available') return !!lab;
+    if (!lab) throw new Error('Synthetic profile required.');
+    if (action==='stop') return lab.stop();
+    if (bridge || value?.url!==localUrl || value?.token!==localToken) throw new Error('Local lab only.');
+    if (action==='start') return lab.start(value.consent);
+    return lab.decide(value.id,action);
+  });
   handle('settings:load', async()=>{const current=await settings();return {...current,serverUrl:current.serverUrl||localUrl,token:current.serverUrl?'':localToken};});
-  handle('settings:save', async(s)=>{ const clean={...s,serverUrl:serverUrl(s.serverUrl||localUrl) === localUrl ? '' : serverUrl(s.serverUrl)}; await saveSettings(app.getPath('userData'),clean); });
+  handle('settings:save', async(s)=>{ stopLab(); const clean={...s,serverUrl:serverUrl(s.serverUrl||localUrl) === localUrl ? '' : serverUrl(s.serverUrl)}; await saveSettings(app.getPath('userData'),clean); });
   handle('updates:startup-check', async () => {
     try { return { status: 'checked', options: startupUpdateOptions(await listPublishedReleasesForSmoke('startup'), app.getVersion()) }; }
     catch (error) { return { status: 'unavailable', errorCode: safeReleaseCheckErrorCode(error) }; }
@@ -482,6 +497,7 @@ app.whenReady().then(async()=>{
     await bridge?.stop();bridge=null;connectedWorld=null;
   });
   handle('codex:connect',async(s)=>{
+    stopLab();
     const previousBridge=bridge;
     if(previousBridge?.starting)throw new Error('Codex is still connecting; wait before reconnecting.');
     if(previousBridge?.process){
@@ -609,6 +625,8 @@ app.whenReady().then(async()=>{
   win=new BrowserWindow({width:1440,height:940,minWidth:1000,minHeight:700,backgroundColor:'#131c24',webPreferences:{preload:path.join(here,'preload.cjs'),contextIsolation:true,nodeIntegration:false,sandbox:true,additionalArguments:updaterSmokeBoundary?['--tus-smoke-provenance-diagnostic']:[]}});
   attachQuitGuard(win);
   win.webContents.setWindowOpenHandler(()=>({action:'deny'}));
+  win.webContents.on('did-start-loading',stopLab);
+  win.webContents.on('render-process-gone',stopLab);
   win.webContents.on('will-navigate',(event)=>event.preventDefault());
   win.on('enter-full-screen', () => {
     if (process.platform === 'darwin' && !fullscreenRestoreBounds) fullscreenRestoreBounds = win.getNormalBounds();

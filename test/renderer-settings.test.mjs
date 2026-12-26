@@ -127,6 +127,45 @@ test('an idle conversation can disconnect after fresh state confirms no active G
 });
 
 
+for (const lost of [false,true]) test('OpenCode Apply survives settings saves with '+(lost?'unknown':'confirmed')+' result',async()=>{
+  const h=settingsHarness(null);
+  h.run('connected=false; settings.threadId=""; scene={remove(){}};');
+  h.element('workspace').value='/old-workspace';
+  h.load('function setupOpenCode()', 'try { initScene();');
+  let attempts=0;
+  const reply=Promise.withResolvers();
+  Object.assign(h.context,{
+    buildGhost:()=>({mesh:{}}),disposeGroup:()=>{},
+    invoke:async(action,value)=>{
+      if(action==='start')return {id:'preview-1',preview:{}};
+      if(action==='apply' && value.id==='preview-1'){attempts++;return reply.promise;}
+      throw Error('Unexpected decision');
+    },
+  });
+  h.run('bridge.openCode=invoke; resetOpenCode=setupOpenCode();');
+  const consent=h.element('oc-consent'),send=h.element('oc-send'),apply=h.element('oc-apply'),status=h.element('oc-status');
+  consent.checked=true;consent.onchange();
+  await send.onclick();
+  const pending=apply.onclick();
+  try {
+    assert.equal(attempts,1);
+    h.run('scene=null');
+    h.element('codex').value='/new-codex';
+    await h.run('saveSettings()');
+    assert.match(status.textContent,/Applying once/);
+    await apply.onclick();
+    assert.ok(send.disabled && consent.disabled);
+  } finally {
+    if(lost)reply.reject(Error('reply lost'));else reply.resolve('block-1');
+    await pending;
+  }
+  await h.run('saveSettings()');
+  assert.match(status.textContent,lost?/Local Apply unconfirmed/:/Built local block block-1/);
+  assert.ok(send.disabled && consent.disabled && apply.hidden);
+  await apply.onclick();
+  assert.equal(attempts,1);
+});
+
 test('a disconnected Codex path can be changed while preserving the saved conversation', async () => {
   const h = settingsHarness(null);
   h.run('connected = false');
@@ -468,7 +507,7 @@ test('failed Codex connection restores only submitter focus after disable blur',
     h.run("bridge.connectCodex = function() { return new Promise(function(resolve, reject) { calls.push('connect'); globalThis.finishConnect = { resolve, reject }; globalThis.signalConnectStarted(); }); };");
     h.context.document.activeElement = h.element(scenario.initialFocus);
     const submission = h.element('settings-form').listeners.submit({ preventDefault() {} });
-    await connectStarted;
+    await Promise.race([connectStarted,submission.then(()=>{throw Error('Submission ended before Connect');})]);
     assert.equal(connect.disabled, true);
     assert.equal(h.context.document.activeElement, scenario.initialFocus === 'connect' ? body : h.element(scenario.initialFocus), 'disabling Connect models the browser blur');
     if (scenario.moveFocus) h.context.document.activeElement = h.element(scenario.moveFocus);
