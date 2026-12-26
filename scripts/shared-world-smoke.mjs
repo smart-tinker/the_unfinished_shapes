@@ -644,20 +644,27 @@ async function demonstrateLampStep() {
   assert.equal(lamp.type, 'lamp');
   assert.deepEqual(lamp.position, step.input.position);
   assert.equal(Object.hasOwn(shared, 'projects'), false);
-  await bob.page.waitForFunction(revision => Number(document.querySelector('#revision').textContent.split(' ')[1]) >= revision, receipt.revision);
-  await focus(bob);
-  await bob.page.locator('#personal-project-refresh').click();
-  await bob.page.getByText('No saved projects yet.', { exact: true }).waitFor();
-  // The new world has one object. Select the visible scene without aiming at its mesh.
-  await bob.page.locator('#box-select-toggle').click();
-  const left = await bob.page.locator('.build-panel').boundingBox();
-  const right = await bob.page.locator('.agent-panel').boundingBox();
-  await bob.page.mouse.move(left.x + left.width + 1, right.y + right.height / 4);
-  await bob.page.mouse.down();
-  await bob.page.mouse.move(right.x - 1, right.y + right.height);
-  await bob.page.mouse.up();
-  await bob.page.locator('#selection-label').filter({ hasText: 'lamp · ' + id.slice(0, 12) + ' · Read only' }).waitFor();
-  assert.ok(await bob.page.locator('#remove').isDisabled());
+  async function checkBobView(bob) {
+    const list = await projectRead('bob');
+    assert.equal(list.status, 200);
+    assert.deepEqual((await list.json()).projects, []);
+    assert.equal((await projectRead('bob', projectId)).status, 404);
+    await bob.page.waitForFunction(revision => Number(document.querySelector('#revision').textContent.split(' ')[1]) >= revision, receipt.revision);
+    await focus(bob);
+    await bob.page.locator('#personal-project-refresh').click();
+    await bob.page.getByText('No saved projects yet.', { exact: true }).waitFor();
+    // The new world has one object. Select the visible scene without aiming at its mesh.
+    await bob.page.locator('#box-select-toggle').click();
+    const left = await bob.page.locator('.build-panel').boundingBox();
+    const right = await bob.page.locator('.agent-panel').boundingBox();
+    await bob.page.mouse.move(left.x + left.width + 1, right.y + right.height / 4);
+    await bob.page.mouse.down();
+    await bob.page.mouse.move(right.x - 1, right.y + right.height);
+    await bob.page.mouse.up();
+    await bob.page.locator('#selection-label').filter({ hasText: 'lamp · ' + id.slice(0, 12) + ' · Read only' }).waitFor();
+    assert.ok(await bob.page.locator('#remove').isDisabled());
+  }
+  await checkBobView(bob);
 
   alice.graphics.phase('restart A and replay the accepted lamp operation');
   await stopServer();
@@ -680,7 +687,34 @@ async function demonstrateLampStep() {
   assert.deepEqual(await read(), applied);
   assert.deepEqual((await state('bob')).objects, [lamp]);
   assert.equal((await projectRead('bob', projectId)).status, 404);
-  console.log('Lamp step passed: B kept A waiting, A ready, Cancel, Apply, Bob read-only, restart and replay preserved one lamp and receipt.');
+
+  await Promise.all(clients.map(close));
+  clients.length = 0;
+  await stopServer();
+  await startServer(worldA);
+  const coldAlice = await launch('alice', true, 'lamp-alice');
+  const coldBob = await launch('bob', true, 'lamp-bob');
+  coldAlice.graphics.phase('cold restart of world A and both lamp clients');
+  await focus(coldAlice);
+  const fresh = coldAlice.page;
+  await fresh.locator('#personal-project-refresh').click();
+  await fresh.getByText('Saved projects loaded from the server.', { exact: true }).waitFor();
+  await fresh.locator('#personal-project-select').selectOption(projectId);
+  assert.equal(await fresh.locator('#project-lamp-step').inputValue(), stepId);
+  await fresh.locator('#project-lamp-status').filter({ hasText: 'Applied · ' + id }).waitFor();
+  await fresh.locator('#personal-project-progress').filter({ hasText: '1/1 criteria verified' }).waitFor();
+
+  const restored = await read();
+  assert.deepEqual(restored, applied);
+  assert.equal(restored.steps.length, 1);
+  assert.equal(restored.steps[0].status, 'applied');
+  assert.equal(restored.steps[0].operationId, receipt.id);
+  const restoredWorld = await state('bob');
+  assert.equal(restoredWorld.worldId, worldId);
+  assert.deepEqual(restoredWorld.objects, [lamp]);
+  assert.equal(Object.hasOwn(restoredWorld, 'projects'), false);
+  await checkBobView(coldBob);
+  console.log('Lamp step passed: B kept A waiting, A ready, Cancel, Apply, Bob read-only, reconnect, replay and cold restart preserved one lamp and receipt.');
 }
 
 await withSmokeCleanup(async () => {
