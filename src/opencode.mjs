@@ -14,8 +14,9 @@ const tools = [
 const vector={type:'object',additionalProperties:false,required:['x','y','z'],
   properties:{x:{type:'number'},y:{type:'number'},z:{type:'number'}}};
 const workshopTools=[tools[0],{
-  name:'world_preview',description:'Preview only the requested group: workshop blocks first, a button and lamp only on explicit continuation. Hex colors. No writes.',
-  inputSchema:{type:'object',additionalProperties:false,required:['objects'],properties:{
+  name:'world_preview',description:'Preview a requested group with objects, or only durationSeconds for the explicit timer request. No writes.',
+  inputSchema:{type:'object',additionalProperties:false,properties:{
+    durationSeconds:{type:'integer',minimum:1,maximum:86400},
     objects:{type:'array',minItems:2,maxItems:12,items:{type:'object',additionalProperties:false,
       required:['objectType','position','size','color'],properties:{
         objectType:{type:'string',enum:['block','button','lamp']},position:vector,size:vector,color:{type:'string'}
@@ -45,6 +46,10 @@ async function workshopPreview(session,threadId,args,pair) {
     Object.values(o.position).every(n=>Math.abs(n)<=20) && Object.values(o.size).every(n=>n<=12)) &&
     new Set(objects.map(o=>[o.position.x,o.position.y,o.position.z].join(','))).size===objects.length);
   return objects;
+}
+
+function reachable(p,q) {
+  return Math.hypot(p.x-q.x,p.y-q.y,p.z-q.z)<=3+1e-7;
 }
 
 function requireLab(ok) {
@@ -216,6 +221,18 @@ export function createLab(connection, launch, expected=model) {
       }
     }
     requireLab(ids.size===state.objects.length);
+    turn.position=state.players.find(p=>p.id===t.ownerId)?.position??{x:0,y:0,z:0};
+    if (turn.records.length===2) {
+      const pair=state.objects.filter(o=>turn.records[1].receipt.objectIds.includes(o.id));
+      const button=pair.find(o=>o.type==='button'), lamp=pair.find(o=>o.type==='lamp');
+      requireLab(pair.length===2 && button?.targetId===null && button.rule===undefined &&
+        lamp?.on===true && pair.every(o=>o.version===0 && o.usePolicy==='owner_admin') &&
+        reachable(turn.position,button.position) && state.revision===turn.records[1].receipt.revision);
+      const controls={button,lamp,objects:state.objects,project};
+      if (turn.controls) requireLab(isDeepStrictEqual(turn.controls,controls));
+      else turn.controls=controls;
+    }
+
     const lamp=state.activations.find(a=>a.capabilityId==='lamp' && a.action==='build' &&
       a.catalogVersion===t.catalogVersion && a.actionVersion===1);
     const revision=turn.records.at(-1).receipt.revision;
@@ -224,7 +241,7 @@ export function createLab(connection, launch, expected=model) {
     turn.controller.signal.throwIfAborted();
     return state.revision;
   }
-  async function confirm(id,receipt) {
+  async function confirm(id,receipt,keepTimer) {
     const turn=current;
     requireLab(turn?.waiting && turn.waiting===id);
     turn.waiting=null;
@@ -236,6 +253,10 @@ export function createLab(connection, launch, expected=model) {
       turn.target={...t,projectRevision:t.projectRevision+1};
       const revision=await verify(turn,turn.pair);
       if (turn.pair) {
+        if (keepTimer===true) {
+          turn.timerKey=randomUUID();
+          return {complete:true,timerKey:turn.timerKey,revision};
+        }
         await finish(turn);
         return {complete:true};
       }
@@ -255,12 +276,67 @@ export function createLab(connection, launch, expected=model) {
       turn.pair=true;
       turn.proposal=null;
       turn.seen=turn.requested=false;
-      await turn.ask(4,'Continue this workshop. Call tus_world_state, then tus_world_preview once with exactly one button and one lamp near the workshop, no other objects. Use position, size and #rrggbb color. No timer or link. Finish after preview.');
+      await turn.ask(4,'Continue this workshop. Call tus_world_state, then tus_world_preview once with exactly one button and one lamp near the workshop, no other objects. Keep the button center within three units of the origin. Use position, size and #rrggbb color. No timer or link. Finish after preview.');
       requireLab(await verify(turn,true)===revision);
       turn.ready=randomUUID();
       return {id:turn.ready,preview:turn.proposal.preview};
     } catch(error) { await finish(turn); throw error; }
     finally { clearTimeout(timer); }
+  }
+  async function timerPreview(id,consent) {
+    const turn=current;
+    requireLab(turn?.timerKey && turn.timerKey===id && consent===true);
+    turn.timerKey=null;
+    const timer=setTimeout(()=>turn.controller.abort(),90000);
+    try {
+      await verify(turn,true);
+      turn.proposal=null;
+      turn.requested=false;
+      turn.timing=true;
+      await turn.ask(5,'Propose a short timer for the confirmed button and lamp. Call tus_world_preview once with only durationSeconds, a whole number from 1 to 86400. Finish after preview.');
+      await verify(turn,true);
+      const {button,lamp}=turn.controls;
+      const {durationSeconds}=turn.proposal;
+      const {worldId,catalogVersion}=turn.target;
+      const rule={lampId:lamp.id,durationSeconds,enabled:true};
+      const binding={worldId,catalogVersion,capabilityId:'button',action:'configure_lamp_rule'};
+      const body={...binding,input:{buttonId:button.id,rule,expectedVersion:button.version,
+        expectedTargetVersion:lamp.version,expected:{rule:null}}};
+      const result=await read('world_action',body);
+      requireLab(isDeepStrictEqual(result.preview,{kind:'button_lamp_rule',buttonId:button.id,rule}) &&
+        isDeepStrictEqual(result.apply,body));
+      await verify(turn,true);
+      turn.timerApply={id:randomUUID(),body:result.apply};
+      return {id:turn.timerApply.id,durationSeconds};
+    } catch(error) { await finish(turn); throw error; }
+    finally { clearTimeout(timer); }
+  }
+  async function applyTimer(id) {
+    const turn=current;
+    requireLab(turn?.timerApply && turn.timerApply.id===id);
+    const {body}=turn.timerApply;
+    turn.timerApply=null;
+    try {
+      const revision=await verify(turn,true);
+      turn.controller.signal.throwIfAborted();
+      const result=await postAction(body);
+      const expected={...turn.controls.button,rule:body.input.rule,version:1};
+      requireLab(result.revision===revision+1 && isDeepStrictEqual(result.object,expected));
+      const state=await read('world_state');
+      const after=turn.controls.objects.map(o=>o.id===expected.id?expected:o);
+      requireLab(state.me.id===turn.target.ownerId && state.me.role===turn.state.role &&
+        state.worldId===turn.target.worldId && state.catalogVersion===turn.target.catalogVersion &&
+        state.revision===result.revision && isDeepStrictEqual(state.objects,after) &&
+        isDeepStrictEqual(await checkProject(turn),turn.controls.project));
+      return {confirmed:true};
+    } finally { await finish(turn); }
+  }
+  async function postAction(body) {
+    const response=await fetch(connection.url+'/action',{method:'POST',redirect:'error',
+      headers:{Authorization:'Bearer '+connection.token,'Content-Type':'application/json'},
+      body:JSON.stringify(body),signal:AbortSignal.timeout(5000)});
+    requireLab(response.ok);
+    return response.json();
   }
   async function finish(turn) {
     if (current===turn) current=null;
@@ -293,6 +369,14 @@ export function createLab(connection, launch, expected=model) {
         signal.throwIfAborted();
         requireLab(turn.asking && turn.sessionId && turn.sessionId===_meta?.['ai.opencode/sessionID'] &&
           !turn.requested);
+        if (turn.timing) {
+          const seconds=args?.durationSeconds;
+          requireLab(name==='world_preview' && isDeepStrictEqual(args,{durationSeconds:seconds}) &&
+            Number.isSafeInteger(seconds) && seconds>=1 && seconds<=86400);
+          turn.requested=true;
+          turn.proposal={durationSeconds:seconds};
+          return {durationSeconds:seconds};
+        }
         if (name==='world_state') {
           requireLab(isDeepStrictEqual(args,{}));
           if (turn.pair) {
@@ -308,6 +392,7 @@ export function createLab(connection, launch, expected=model) {
           requireLab(name==='world_preview' && turn.seen);
           turn.requested=true;
           const objects=await workshopPreview(turn.session,turn.sessionId,args,turn.pair);
+          if (turn.pair) requireLab(reachable(turn.position,objects.find(o=>o.objectType==='button').position));
           turn.proposal={preview:objects};
           return {preview:objects};
         }
@@ -375,14 +460,10 @@ export function createLab(connection, launch, expected=model) {
       turn.controller.signal.throwIfAborted();
       // An unknown POST outcome consumes this single-block lab too.
       submitted=true;
-      const response=await fetch(connection.url+'/action',{method:'POST',redirect:'error',
-        headers:{Authorization:'Bearer '+connection.token,'Content-Type':'application/json'},
-        body:JSON.stringify(turn.proposal.apply),signal:AbortSignal.timeout(5000)});
-      requireLab(response.ok);
-      const result=await response.json();
+      const result=await postAction(turn.proposal.apply);
       requireLab(result.object.type==='block' && result.object.ownerId==='local-player');
       return result.object.id;
     } finally { if (!turn.waiting) await finish(turn); }
   }
-  return {start,stop,decide,confirm,more};
+  return {start,stop,decide,confirm,more,timerPreview,applyTimer};
 }

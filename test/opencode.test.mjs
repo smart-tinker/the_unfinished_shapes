@@ -1,5 +1,6 @@
 import { rendererHarness } from './support/renderer-harness.mjs';
 import { runInNewContext } from 'node:vm';
+import { setTimeout as delay } from 'node:timers/promises';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { randomBytes, randomUUID } from 'node:crypto';
@@ -54,7 +55,13 @@ for await (const line of (await import('node:readline')).createInterface({input:
     const value=mode==='fallback'?'other/model':config.model;
     result={sessionId,configOptions:[{id:'model',currentValue:value,options:[{value}]}]};
   }
-  if (method==='session/prompt') {
+  if (method==='session/prompt' && id===5) {
+    if (await call('world_state') || await call('world_preview',sessionId,{durationSeconds:0}) ||
+        await call('world_preview',sessionId,{durationSeconds:1,buttonId:'wrong'})) throw Error();
+    const reply=await call('world_preview',sessionId,{durationSeconds:1});
+    if (reply.content[0].text!==JSON.stringify({durationSeconds:1})) throw Error();
+    result={stopReason:'end_turn'};
+  } else if (method==='session/prompt') {
     if (mode==='permission') {
       console.log(JSON.stringify({jsonrpc:'2.0',id:4,method:'session/request_permission'}));
       continue;
@@ -306,7 +313,7 @@ const pair=[
   {objectType:'lamp',position:{x:3,y:1,z:2},size:{x:1,y:2,z:1},color:'#ffff88'}
 ];
 
-async function twoReceipts(game,lab,checkModel) {
+async function twoReceipts(game,lab,checkModel,timer) {
   const {h,el,request,project,propose,open,posts,meshes}=await workshopGame(game,lab);
   await propose(0);
   await el('oc-apply').onclick();
@@ -331,12 +338,16 @@ async function twoReceipts(game,lab,checkModel) {
   assert.equal(posts.length,1);
   assert.deepEqual((await game.state()).objects.map(o=>o.id),first.objectIds);
   checkModel([game.connection.token,project.id,project.worldId,first.id,...first.objectIds]);
+  assert.equal(el('oc-timer-offer').hidden,false);
+  el('oc-keep-timer').checked=!!timer;
   const submission=el('oc-apply').onclick();
   await el('oc-apply').onclick();
   await submission;
   assert.match(el('oc-status').textContent,/Two receipts/);
   assert.equal(meshes.size,0);
   assert.equal(posts.length,2);
+  const configured=timer && await exerciseTimer(timer.t,game,h,el,request,project,timer.mode,timer.check);
+  if (!timer) assert.equal(el('oc-timer').hidden,true);
   await game.restart();
   const restored=await open();
   assert.equal(restored.run('readPendingPersonalProjectApply()'),null);
@@ -353,9 +364,107 @@ async function twoReceipts(game,lab,checkModel) {
     assert.equal(ownerId,'local-player');return {objectType:type,position,size,color};
   }),[...objects,...pair]);
   assert.equal(state.objects[2].targetId,null);
-  assert.equal(state.objects[2].rule,undefined);
+  if(configured)await useTwice(game,request,state,saved);
+  else assert.equal(state.objects[2].rule,undefined);
   assert.equal(posts.length,2);
 }
+
+async function exerciseTimer(t,game,h,el,request,project,mode,check) {
+  // The fast ACP fixture can reach the server's per-token limit in one second.
+  await delay(1050);
+  const before=await game.state();
+  const saved=(await request('/projects')).projects.find(p=>p.id===project.id);
+  const second=saved.operations[1];
+  const button=before.objects.find(o=>o.type==='button'),lamp=before.objects.find(o=>o.type==='lamp');
+  const input={buttonId:button.id,rule:{lampId:lamp.id,durationSeconds:1,enabled:true},
+    expectedVersion:0,expectedTargetVersion:0,expected:{rule:null}};
+  const body={worldId:project.worldId,catalogVersion:1,capabilityId:'button',action:'configure_lamp_rule',input};
+  const actions=[],previews=[],original=globalThis.fetch;
+  t.mock.method(globalThis,'fetch',async(url,options)=>{
+    if(url===game.connection.url+'/preview')previews.push(JSON.parse(options.body));
+    if(url!==game.connection.url+'/action')return original(url,options);
+    actions.push(JSON.parse(options.body));
+    const result=await original(url,options);
+    if(mode==='lost'){await result.arrayBuffer();throw Error('lost after commit');}
+    return result;
+  });
+  assert.equal(el('oc-timer').hidden,false);
+  const send=el('oc-timer-request'),consent=el('oc-timer-consent');
+  await send.onclick();
+  assert.equal(previews.length,0);
+  consent.checked=true;consent.onchange();
+  const pending=send.onclick();
+  await send.onclick();
+  await pending;
+  assert.equal(el('oc-apply').hidden,false,el('oc-status').textContent);
+  assert.deepEqual(previews,[body]);
+  assert.equal(actions.length,0);
+  assert.deepEqual(await game.state(),before);
+  check?.([second.id,...second.objectIds]);
+  if(mode==='stop')el('oc-stop').onclick();
+  if(mode==='cancel')await el('oc-cancel').onclick();
+  if(mode==='stale')await request('/command','POST',{type:'update',id:lamp.id,intensity:3,expected:{intensity:2}});
+  const applying=el('oc-apply').onclick();
+  await el('oc-apply').onclick();
+  await applying;
+  await el('oc-apply').onclick();
+  assert.deepEqual((await request('/projects')).projects.find(p=>p.id===project.id),saved);
+  assert.equal(el('oc-timer').hidden,true);
+  if(['stop','cancel','stale'].includes(mode)){
+    assert.equal(actions.length,0);
+    assert.equal((await game.state()).objects.find(o=>o.id===button.id).rule,undefined);
+    return false;
+  }
+  assert.deepEqual(actions,[body]);
+  assert.match(el('oc-status').textContent,mode==='lost'?/unconfirmed/:/timer saved/);
+  return true;
+}
+
+async function useTwice(game,request,state,project) {
+  const button=state.objects.find(o=>o.type==='button');
+  const lamp=state.objects.find(o=>o.type==='lamp');
+  assert.equal(button.version,1);
+  assert.equal(lamp.version,0);
+  assert.equal(lamp.on,true);
+  assert.deepEqual(button.rule,{lampId:lamp.id,durationSeconds:1,enabled:true});
+  let previous=null;
+  for (const version of [0,1]) {
+    const body={type:'use',id:button.id,expectedVersion:button.version,expectedTargetVersion:version};
+    const start=await request('/command','POST',body);
+    assert.equal(start.run.status,'running');
+    assert.notEqual(start.run.id,previous);
+    previous=start.run.id;
+    assert.equal(start.object.on,true);
+    assert.equal(start.object.version,version===0?0:2);
+    const replay=await request('/command','POST',body);
+    assert.equal(replay.run.id,start.run.id);
+    assert.equal(replay.run.dueAt,start.run.dueAt);
+    let observed,run;
+    for(let i=0;i<20;i++){
+      await delay(150);
+      observed=await game.state();
+      run=observed.objects.find(o=>o.id===button.id).lastRun;
+      if(run.status==='completed')break;
+    }
+    assert.equal(run.id,start.run.id);
+    assert.equal(run.status,'completed');
+    assert.equal(run.reason,'duration_elapsed');
+    const off=observed.objects.find(o=>o.id===lamp.id);
+    assert.equal(off.on,false);
+    assert.equal(off.version,version===0?1:3);
+  }
+  assert.deepEqual((await request('/projects')).projects.find(p=>p.id===project.id),project);
+}
+
+for (const mode of ['stop','cancel','stale','lost','success']) test('third prompt and exact rule Apply: '+mode,async t=>{
+  const game=await world(t);
+  let launches=0;
+  const lab=createLab(game.connection,config=>{launches++;return fixture('group')(config);});
+  try {
+    await twoReceipts(game,lab,()=>assert.equal(launches,1),{t,mode});
+    assert.equal(launches,1);
+  } finally {await lab.stop();}
+});
 
 test('one live session verifies both groups and closes before restart',async t=>{
   const game=await world(t);
@@ -419,14 +528,14 @@ test('Windows Actions: pinned ACP with a loopback-only provider, no title or fal
     privateLeak ||= /PRIVATE_|local-player/.test(raw);
     briefSeen ||= raw.includes(brief.toLowerCase());
     const index=requests.length;
-    const name=['tus_world_state',group?'tus_world_preview':'tus_world_action'][index<=3?index-1:index-4];
+    const name=index===7?'tus_world_preview':['tus_world_state',group?'tus_world_preview':'tus_world_action'][index<=3?index-1:index-4];
     const send=(delta,finish_reason=null)=>res.write('data: '+JSON.stringify({
       id:'chatcmpl-'+index,object:'chat.completion.chunk',created:1720000000,model:'fixture',
       choices:[{index:0,delta,finish_reason}]
     })+'\n\n');
     res.writeHead(200,{'content-type':'text/event-stream'});
     send({role:'assistant'});
-    if (name) send({tool_calls:[{index:0,id:'call_'+index,type:'function',function:{name,arguments:name==='tus_world_preview'?JSON.stringify({objects:index===5?pair:objects}):'{}'}}]});
+    if (name) send({tool_calls:[{index:0,id:'call_'+index,type:'function',function:{name,arguments:index===7?JSON.stringify({durationSeconds:1}):name==='tus_world_preview'?JSON.stringify({objects:index===5?pair:objects}):'{}'}}]});
     else send({content:'Preview ready.'});
     send({},name?'tool_calls':'stop');
     res.end('data: [DONE]\n\n');
@@ -471,13 +580,22 @@ test('Windows Actions: pinned ACP with a loopback-only provider, no title or fal
   const persistent=createLab(next.connection,(config,signal)=>{launches++;return launch(config,signal);},'lab/fixture');
   t.after(()=>persistent.stop());
   try {
+    const protectedValues=[];
     await twoReceipts(next,persistent,privateValues=>{
+      protectedValues.push(...privateValues);
       assert.equal(launches,1);
       assert.equal(privateLeak,false);
       assert.equal(payloads.some(payload=>privateValues.some(value=>payload.includes(value))),false);
       assert.deepEqual(requests,Array(6).fill({path:'/v1/chat/completions',model:'fixture',
         names:['tus_world_preview','tus_world_state']}));
       assert.ok(payloads[3].includes(brief.toLowerCase()) && payloads[3].includes('Continue this workshop'));
-    });
+    },{t,mode:'success',check:ids=>{
+      assert.equal(launches,1);
+      assert.equal(privateLeak,false);
+      assert.equal(payloads.some(payload=>[...protectedValues,...ids].some(value=>payload.includes(value))),false);
+      assert.equal(requests.length,8);
+      assert.ok(payloads[6].includes(brief.toLowerCase()) && payloads[6].includes('Continue this workshop') &&
+        payloads[6].includes('Propose a short timer'));
+    }});
   } finally {await persistent.stop();}
 });
