@@ -3455,6 +3455,6 @@ else {
   $('update-distribution-setting').hidden = bridge.platform !== 'win32';
   try { const saved = await bridge.loadSettings(); settings = { ...settings, ...saved }; $('lighting-quality').value=settings.lightingQuality||'full'; $('workspace').value = settings.workspacePath || ''; $('codex').value = settings.codexPath || ''; $('server-url').value = settings.serverUrl; if (!/^http:\/\/(127\.0\.0\.1|localhost)(:|\/|$)/.test(settings.serverUrl)) settings.token = ''; $('token').value = settings.token; } catch (error) { feedback(error.message, true); }
   void bridge.checkStartupUpdates().then(showStartupUpdateNotice).catch(() => showStartupUpdateNotice({ status: 'unavailable' }));
-  if (scene && bridge.platform==='win32' && await bridge.openCode?.('available')) resetOpenCode=setupOpenCode();
   bridge.onCodexEvent(codexEvent); await poll(); setInterval(poll, 1000); setInterval(syncPosition, 250);
+  if (scene && bridge.platform==='win32' && await bridge.openCode?.('available')) resetOpenCode=setupOpenCode();
 }
