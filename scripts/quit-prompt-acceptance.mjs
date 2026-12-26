@@ -652,7 +652,11 @@ export async function withConnectedWindowClose(app, executable, exercise) {
   let mode = 'initialize';
   try {
     await exercise(owner.processId, async action => {
-      await app.evaluate(({ BrowserWindow }, id) => BrowserWindow.fromId(id).close(), owner.windowId);
+      // Return from the debugger call before the native modal can block it.
+      await app.evaluate(({ BrowserWindow }, id) => {
+        const window = BrowserWindow.fromId(id);
+        setImmediate(() => window.close());
+      }, owner.windowId);
       const output = await ui(action, owner.processId, undefined, 'MTA', owner.handleHex, directory, mode, root, true);
       assert.match(output, /^TUS_UIA: exact-foreground-prompt-matched$/m);
       mode = 'reuse';

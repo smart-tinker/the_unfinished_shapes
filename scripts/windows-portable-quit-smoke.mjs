@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { execFile } from 'node:child_process';
+import { execFile, fork, spawnSync } from 'node:child_process';
 import { once } from 'node:events';
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { connect } from 'node:net';
@@ -85,18 +85,63 @@ async function childProcesses(pid) {
   return JSON.parse(stdout);
 }
 
+// A blocked Electron evaluation, dialog or inherited pipe must not hold the installer job.
+function killTree(child) {
+  if (child.pid && child.exitCode === null && child.signalCode === null) {
+    spawnSync('taskkill.exe', ['/PID', String(child.pid), '/T', '/F'],
+      { stdio: 'ignore', timeout: 10000, windowsHide: true });
+  }
+}
+
 export async function portableQuitAcceptance(executablePath, work) {
+  const worker = fork(new URL(import.meta.url), ['--portable-quit-worker', executablePath, work],
+    { stdio: ['ignore', 'ignore', 'ignore', 'ipc'], windowsHide: true });
+  let phase = 'worker-start', timer;
+  worker.on('message', value => {
+    if (typeof value === 'string' && /^[a-z0-9-]{1,48}$/.test(value)) {
+      phase = value;
+      console.log('TUS_PORTABLE_QUIT: ' + phase);
+    }
+  });
+  try {
+    // Wait for the worker exit, never for EOF on a descendant's stdio.
+    const [code] = await Promise.race([
+      once(worker, 'exit'),
+      new Promise((_, reject) => {
+        timer = setTimeout(() => reject(new Error('Portable quit smoke timed out at ' + phase)), 180000);
+      }),
+    ]);
+    assert.ok(code === 0 && phase === 'passed', 'Portable quit smoke failed at ' + phase);
+  } finally {
+    clearTimeout(timer);
+    killTree(worker);
+    if (worker.connected) worker.disconnect();
+    worker.unref();
+  }
+}
+
+let currentPhase = 'worker-start';
+function mark(phase) {
+  currentPhase = phase;
+  process.send(phase);
+}
+
+async function exercisePortableQuit(executablePath, work) {
   const launched = [];
   async function launch(name) {
+    mark(name + '-launch');
     const profile = path.join(work, name);
     const workspace = path.join(profile, 'workspace');
     await mkdir(workspace, { recursive: true });
     const app = await electron.launch({ executablePath, args: ['--no-sandbox', '--use-gl=angle', '--use-angle=swiftshader'],
       env: { ...process.env, TUS_DATA_DIR: profile }, timeout: 45000 });
     launched.push(app.process());
-    const page = await app.firstWindow();
+    mark(name + '-window');
+    const page = await app.firstWindow({ timeout: 15000 });
+    page.setDefaultTimeout(15000);
     await page.waitForFunction(() => document.querySelector('#connection').textContent.includes('World connected'));
     assert.equal((await app.evaluate(({ app }) => app.getPath('userData'))).toLowerCase(), profile.toLowerCase());
+    mark(name + '-ready');
     return { app, page, profile, workspace };
   }
 
@@ -108,10 +153,12 @@ export async function portableQuitAcceptance(executablePath, work) {
     const { app, page, profile, workspace } = await launch('portable-error');
     assert.match(process.execPath, /[\\/]node\.exe$/i);
     await writeFile(path.join(workspace, 'app-server'), '(' + controlledServer.toString() + ')();', { flag: 'wx' });
+    mark('connect-settings');
     await page.locator('#settings-open').click();
     await page.locator('#workspace').fill(workspace);
     await page.locator('#codex').fill(process.execPath);
     await page.locator('#new-game-thread').check();
+    mark('connect');
     await page.locator('#connect').click();
     await page.locator('#settings').waitFor({ state: 'hidden' });
     const first = await world(page);
@@ -120,42 +167,67 @@ export async function portableQuitAcceptance(executablePath, work) {
     assert.equal(first.thread, 'portable-error-fixture');
     assert.notEqual(first.id, peerWorld.id);
     assert.notEqual(first.url, peerWorld.url);
+    mark('connected-send');
     await page.locator('#prompt').fill('Synthetic failure');
     await page.locator('#send').click();
+    mark('sent-wait-error');
     await page.waitForFunction(() => document.querySelector('#agent-stop-reason').textContent.includes('workspace routing discovery failed'));
+    mark('rejected-controls');
     await assertTurnUnknown(page);
+    mark('turn-unknown');
     const saved = await snapshot(profile), peerSaved = await snapshot(peer.profile);
     await withConnectedWindowClose(app, executablePath, async (pid, closeWindow) => {
+      mark('window-close-keep-open');
       await closeWindow('keep-open');
+      mark('keep-open-controls');
       assert.deepEqual(await world(page), first);
       await assertTurnUnknown(page);
+      mark('keep-open-children');
       const children = await childProcesses(pid);
       assert.equal(children.filter(p => p.Name.toLowerCase() === 'node.exe').length, 1, 'one live controlled app-server');
       assert.ok(children.some(p => p.Name.toLowerCase() === path.basename(executablePath).toLowerCase()), 'portable subprocesses present');
-      console.log('TUS_PORTABLE_QUIT: systemError, Turn Unknown, connected prompt Keep Open passed');
+      mark('window-close-quit-anyway');
       await closeWindow('quit-anyway');
+      mark('quit-anyway-wait-exit');
       await exitCleanly(app.process(), async () => {
+        mark('exit-zero-check-children');
         assert.deepEqual(await childProcesses(pid), [], 'no remaining portable descendants');
         for (const child of children) assert.throws(() => process.kill(child.ProcessId, 0), { code: 'ESRCH' });
+        mark('check-listener');
         const socket = connect(Number(new URL(first.url).port), '127.0.0.1');
         try { await assert.rejects(once(socket, 'connect'), { code: 'ECONNREFUSED' }); }
         finally { socket.destroy(); }
       });
     });
+    mark('check-calls-peer');
     const calls = (await readFile(path.join(workspace, 'calls'), 'utf8')).trim().split('\n');
     assert.deepEqual(calls.filter(method => !['thread/read', 'model/list', 'thread/goal/get'].includes(method)),
       ['initialize', 'thread/start', 'turn/start']);
     assert.deepEqual(await world(peer.page), peerWorld);
-    await peer.app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].close());
+    mark('peer-close');
+    await peer.app.evaluate(({ BrowserWindow }) => {
+      const window = BrowserWindow.getAllWindows()[0];
+      setImmediate(() => window.close());
+    });
+    mark('peer-wait-exit');
     await exitCleanly(peer.app.process());
+    mark('check-profiles');
     assert.ok(JSON.stringify(await snapshot(profile)) === JSON.stringify(saved), 'first world and settings preserved');
     assert.ok(JSON.stringify(await snapshot(peer.profile)) === JSON.stringify(peerSaved), 'peer world and settings preserved');
-    console.log('TUS_PORTABLE_QUIT: Quit anyway, exit 0, children, listener, peer and profiles passed');
   } finally {
-    for (const child of launched.reverse()) {
-      if (child.exitCode === null && child.signalCode === null) {
-        await run('taskkill.exe', ['/PID', String(child.pid), '/T', '/F'], { timeout: 10000, windowsHide: true }).catch(() => {});
-      }
-    }
+    process.send('cleanup-' + currentPhase);
+    for (const child of launched.reverse()) killTree(child);
+  }
+}
+
+if (process.argv[2] === '--portable-quit-worker' && process.send && process.platform === 'win32' &&
+    process.env.CI === 'true' && process.env.RUNNER_OS === 'Windows') {
+  try {
+    await exercisePortableQuit(process.argv[3], process.argv[4]);
+    mark('passed');
+  } catch (error) {
+    const reason = error?.name === 'TimeoutError' ? 'timeout' : error?.code === 'ERR_ASSERTION' ? 'assert' : 'error';
+    mark(reason + '-' + currentPhase);
+    process.exitCode = 1;
   }
 }
