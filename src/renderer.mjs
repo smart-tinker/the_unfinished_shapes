@@ -3398,6 +3398,8 @@ function setupOpenCode() {
   let preview, target, generation=0, attempted=false, selection;
   const more=$('oc-more'),again=$('oc-again'),lampIds=[];
   let follow,submitting,retained=false;
+  const keepTimer=$('oc-keep-timer'),timerConsent=$('oc-timer-consent'),timerRequest=$('oc-timer-request');
+  let timer;
   const meshes=[];
   $('oc-lab').hidden=false;
 
@@ -3427,6 +3429,10 @@ function setupOpenCode() {
     for (const mesh of meshes.splice(0)) { scene.remove(mesh); disposeGroup(mesh); }
     if (lampIds.length) clearPreviewLampLights(lampIds.splice(0));
     submitting=follow=null;retained=false;
+    timer=null;
+    $('oc-timer-offer').hidden=$('oc-timer').hidden=true;
+    keepTimer.checked=timerConsent.checked=false;
+    timerConsent.disabled=timerRequest.disabled=true;
     $('oc-follow').hidden=true;
     more.disabled=again.disabled=true;
     again.checked=false;
@@ -3488,6 +3494,46 @@ function setupOpenCode() {
       show(result);
     } catch { if(request===generation) endConversation('Continuation unavailable. No new conversation or Apply sent.'); }
   };
+  function timerCurrent() {
+    const project=personalProjects.find(p=>p.id===timer.projectId);
+    return stillHere(timer) && project?.status==='active' && project.revision===timer.projectRevision+1 &&
+      project.operations.length===2 && project.operations[1].id===timer.operationId &&
+      !personalProjectMutation && !readPendingPersonalProjectApply() && lampReady() &&
+      worldState.revision===timer.revision;
+  }
+  timerConsent.onchange=()=>{timerRequest.disabled=!timer?.key || !timerConsent.checked;};
+  timerRequest.onclick=async()=>{
+    if (!timer?.key || timerRequest.disabled || !timerConsent.checked) return;
+    if (!timerCurrent()) return abort();
+    const key=timer.key, request=++generation;
+    timer.key=null;
+    timerConsent.checked=false;
+    timerConsent.disabled=timerRequest.disabled=true;
+    status.textContent='Requesting a timer preview in this conversation…';
+    try {
+      const result=await bridge.openCode('timer-preview',{id:key,consent:true,url:settings.serverUrl,token:settings.token});
+      if (request!==generation) return;
+      if (!timerCurrent()) return abort();
+      timer.preview=result.id;
+      status.textContent='Preview only. Use on the new button will turn on the new lamp for '+result.durationSeconds+' seconds, then turn it off. The lamp is currently on.';
+      apply.textContent='Apply lamp timer';
+      apply.hidden=cancel.hidden=false;
+    } catch { if (request===generation) endConversation('Timer preview unavailable. No rule sent.'); }
+  };
+  async function saveTimer() {
+    if (!timer.preview) return;
+    if (!timerCurrent()) return abort();
+    const id=timer.preview;
+    reset('Applying the local lamp timer once…');
+    try {
+      const result=await bridge.openCode('timer-apply',{id,url:settings.serverUrl,token:settings.token});
+      if (result?.confirmed) status.textContent='Local lamp timer saved. Use the button to start it. Both project receipts are unchanged.';
+      else throw Error();
+    } catch {
+      status.textContent='Timer Apply unconfirmed. Inspect the local button and lamp. No retry.';
+    }
+    await poll();
+  }
   function show(result) {
     const designs=target?result.preview:[result.preview];
     for (const design of designs) {
@@ -3498,6 +3544,7 @@ function setupOpenCode() {
     preview=result.id;
     retained=!!result.continuable || !!follow;
     stop.hidden=!retained;
+    $('oc-timer-offer').hidden=!follow;
     apply.hidden=cancel.hidden=false;
     apply.textContent=follow?'Apply button and lamp to criterion 2':target?'Apply full workshop to criterion '+(target.criterionIndex+1):'Apply block';
     status.textContent=follow?'Preview only. One button and one lamp. No timer or link.':
@@ -3509,6 +3556,10 @@ function setupOpenCode() {
     void bridge.openCode('stop');
   }
   syncOpenCodeProject=()=>{
+    if (timer) {
+      if (!timerCurrent()) endConversation('Context changed. Timer preview discarded.');
+      return;
+    }
     if (submitting && !stillHere(submitting)) return abort();
     if (follow) return syncFollow();
     if (attempted) return;
@@ -3552,7 +3603,8 @@ function setupOpenCode() {
   };
   async function approveGroup(id) {
     if (!valid()) return abort();
-    const request=generation;
+    const request=generation,retainTimer=!!follow && keepTimer.checked;
+    $('oc-timer-offer').hidden=true;
     preview=null;
     cancel.hidden=apply.hidden=true;
     stop.hidden=false;
@@ -3580,8 +3632,17 @@ function setupOpenCode() {
       }
       if (!keep) { status.textContent='Check the local project for its workshop receipt.'; return; }
       if (!stillHere(first)) return endConversation('Context changed. Check the original local project for its receipt.');
-      const result=await bridge.openCode('confirm',{id:pending.operationId,receipt,url:settings.serverUrl,token:settings.token});
+      const result=await bridge.openCode('confirm',{id:pending.operationId,receipt,keepTimer:retainTimer,url:settings.serverUrl,token:settings.token});
       if (generation!==savedGeneration) return;
+      if (pair && result.complete && result.timerKey && retainTimer) {
+        submitting=null;
+        timer={...first,operationId:pending.operationId,key:result.timerKey,revision:result.revision};
+        if (!timerCurrent()) return abort();
+        $('oc-timer').hidden=false;
+        timerConsent.disabled=false;
+        status.textContent='Two receipts confirmed. Request a timer in this conversation or Stop to finish.';
+        return;
+      }
       if (pair && result.complete) {
         reset('Workshop and button/lamp group confirmed. Two receipts. Conversation closed.');
         return;
@@ -3598,6 +3659,7 @@ function setupOpenCode() {
     }
   }
   async function decide(decision) {
+    if (timer) return decision==='apply'?saveTimer():endConversation('Timer cancelled. Both groups are unchanged.');
     if (!preview) return;
     if (target && decision==='apply') return approveGroup(preview);
     if (follow) return endConversation('Cancelled. The workshop is unchanged.');

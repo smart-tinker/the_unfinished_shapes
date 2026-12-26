@@ -155,7 +155,9 @@ app.whenReady().then(async()=>{
     if (action==='stop') return lab.stop();
     if (bridge || value?.url!==localUrl || value?.token!==localToken) throw new Error('Local lab only.');
     if (action==='start') return lab.start(value.consent,value.workshop);
-    if (action==='confirm') return lab.confirm(value.id,value.receipt);
+    if (action==='confirm') return lab.confirm(value.id,value.receipt,value.keepTimer);
+    if (action==='timer-preview') return lab.timerPreview(value.id,value.consent);
+    if (action==='timer-apply') return lab.applyTimer(value.id);
     if (action==='more') return lab.more(value.id,value.target,value.consent);
     return lab.decide(value.id,action,value.target);
   });

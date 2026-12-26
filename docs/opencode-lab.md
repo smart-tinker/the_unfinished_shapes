@@ -41,7 +41,7 @@ selected criterion. A changed project or stale scene requires another preview. A
 interruption reopen the same profile and check Personal projects. Refresh receipts first.
 Use Resume only to submit the saved operation again if the result remains unknown.
 
-## Continue once in the same conversation
+## Continue in the same conversation
 
 Start in a new project with two criteria. Choose the first criterion for the workshop.
 After its preview, the same ACP process is available for at most three minutes, with
@@ -52,9 +52,24 @@ Request the second preview. Only the approved synthetic block designs and a fixe
 are needed for this turn. Neither the receipt nor the project is sent to the model.
 
 Review one button and one lamp. Cancel or apply them together to criterion 2.
-They are separate objects without a link or timer. Check both receipts after reopening
+The button must be within three units of the player. By default the conversation ends
+after placing the two objects without a link or timer. Check both receipts after reopening
 the same profile. Stop, a changed context, an unconfirmed Apply or a lost process ends
 continuation. Recovery can reconcile the saved operation, never restart the conversation.
+
+## Optional third prompt for a lamp timer
+
+Before applying the pair, choose to keep the same conversation open. The original time
+limit still applies. Once both receipts are confirmed, consent separately and request
+the timer preview. The model proposes only an integer duration in seconds. TUS resolves
+the objects locally from the second receipt and previews button/configure_lamp_rule
+on the local server. Stop or Cancel leaves the pair unlinked.
+
+Review the duration and explicitly Apply once. An unknown response ends the exercise.
+Inspect the saved rule before taking any further action. The rule changes the button
+without creating another project receipt. Reopen the same profile and Use the button.
+The lamp starts on. Wait for the first countdown to turn it off, then Use the button
+again to see the lamp switch on and off.
 
 Actions uses a local controlled provider with the pinned Windows CLI. This checks the adapter,
 not availability, privacy practices or tool quality of the live external model.
