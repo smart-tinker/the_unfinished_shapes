@@ -14,11 +14,11 @@ const tools = [
 const vector={type:'object',additionalProperties:false,required:['x','y','z'],
   properties:{x:{type:'number'},y:{type:'number'},z:{type:'number'}}};
 const workshopTools=[tools[0],{
-  name:'world_preview',description:'Preview one complete workshop of 2–12 blocks, near the origin. Hex colors. No writes.',
+  name:'world_preview',description:'Preview only the requested group: workshop blocks first, a button and lamp only on explicit continuation. Hex colors. No writes.',
   inputSchema:{type:'object',additionalProperties:false,required:['objects'],properties:{
     objects:{type:'array',minItems:2,maxItems:12,items:{type:'object',additionalProperties:false,
       required:['objectType','position','size','color'],properties:{
-        objectType:{type:'string',enum:['block']},position:vector,size:vector,color:{type:'string'}
+        objectType:{type:'string',enum:['block','button','lamp']},position:vector,size:vector,color:{type:'string'}
       }}}
   }}
 }];
@@ -35,12 +35,13 @@ function workshopPrompt(task) {
     'Use 2 to 12 distinct blocks, centers within 20 units of origin, above ground, dimensions 0.25 to 12, #rrggbb colors. Finish after preview.';
 }
 
-async function workshopPreview(session,threadId,args) {
+async function workshopPreview(session,threadId,args,pair) {
   requireLab(Array.isArray(args?.objects) && args.objects.length>=2 && args.objects.length<=12);
   const result=await session.execute({threadId,name:'world_preview',arguments:args});
   requireLab(result.success);
   const {objects}=JSON.parse(result.contentItems[0].text);
-  requireLab(objects.every(o=>o.objectType==='block' && o.position.y>=o.size.y/2 &&
+  requireLab(pair ? objects.map(o=>o.objectType).sort().join(',')==='button,lamp' : objects.every(o=>o.objectType==='block'));
+  requireLab(objects.every(o=>o.position.y>=o.size.y/2 &&
     Object.values(o.position).every(n=>Math.abs(n)<=20) && Object.values(o.size).every(n=>n<=12)) &&
     new Set(objects.map(o=>[o.position.x,o.position.y,o.position.z].join(','))).size===objects.length);
   return objects;
@@ -100,16 +101,16 @@ async function listenMcp(tools,call) {
     close(){server.close();server.closeAllConnections();}};
 }
 
-// One fresh ACP process, session and capability per click. No resume or agent text in the UI.
+// One session per lab exercise. Only a verified workshop can authorize one more prompt.
 async function prompt({child,cwd}, turn, signal, expected) {
   const lines=createInterface({input:child.stdout});
   const iterator=lines[Symbol.asyncIterator]();
   const exited=new Promise(resolve=>child.once('exit',resolve).once('error',resolve));
   const send=message=>child.stdin.write(JSON.stringify({jsonrpc:'2.0',...message})+'\n');
   const stop=()=>{
-    if (turn.sessionId && child.stdin.writable) send({method:'session/cancel',params:{sessionId:turn.sessionId}});
+    if (turn.asking && turn.sessionId && child.stdin.writable) send({method:'session/cancel',params:{sessionId:turn.sessionId}});
     child.stdin.end();
-    child.kill();
+    if (turn.asking) child.kill();
     lines.close();
   };
   child.stdin.on('error',()=>lines.close());
@@ -141,26 +142,30 @@ async function prompt({child,cwd}, turn, signal, expected) {
       return msg.result;
     }
   }
-  try {
-    const hello=await rpc(1,'initialize',{protocolVersion:1,clientCapabilities:{}});
-    requireLab(hello.protocolVersion===1);
-    const session=await rpc(2,'session/new',{cwd,mcpServers:[]});
-    check(session.configOptions);
-    requireLab(typeof session.sessionId==='string' && session.sessionId.length>0);
-    turn.sessionId=session.sessionId;
-    const result=await rpc(3,'session/prompt',{sessionId:session.sessionId,prompt:[{type:'text',
-      text:turn.brief ?? 'Call tus_world_state first, then tus_world_action once, both with empty arguments, to preview the blue block at (3,1,4). Finish immediately after preview.'}]});
-    requireLab(result.stopReason==='end_turn' && turn.proposal);
-  } finally {
+  turn.close=async()=>{
     signal.removeEventListener('abort',stop);
     turn.sessionId=null;
     lines.close();
     child.stdin.end();
-    // The standalone server owns a lease on its parent pipe, including on forced exit.
     const timer=setTimeout(()=>child.kill(),2000);
     await exited;
     clearTimeout(timer);
-  }
+  };
+  turn.ask=async(id,text)=>{
+    requireLab(!turn.asking && turn.sessionId && child.stdin.writable && child.exitCode===null && !child.signalCode);
+    turn.asking=true;
+    try {
+      const result=await rpc(id,'session/prompt',{sessionId:turn.sessionId,prompt:[{type:'text',text}]});
+      requireLab(result.stopReason==='end_turn' && turn.proposal);
+    } finally { turn.asking=false; }
+  };
+  const hello=await rpc(1,'initialize',{protocolVersion:1,clientCapabilities:{}});
+  requireLab(hello.protocolVersion===1);
+  const session=await rpc(2,'session/new',{cwd,mcpServers:[]});
+  check(session.configOptions);
+  requireLab(typeof session.sessionId==='string' && session.sessionId.length>0);
+  turn.sessionId=session.sessionId;
+  await turn.ask(3,turn.brief ?? 'Call tus_world_state first, then tus_world_action once, both with empty arguments, to preview the blue block at (3,1,4). Finish immediately after preview.');
 }
 
 export function createLab(connection, launch, expected=model) {
@@ -179,7 +184,7 @@ export function createLab(connection, launch, expected=model) {
   async function checkProject(turn) {
     const t=turn.target;
     requireLab(['admin','builder'].includes(turn.state.role) && t.ownerId==='local-player' && t.worldId===turn.state.worldId &&
-      t.catalogVersion===turn.state.catalogVersion && t.revision===turn.state.revision);
+      t.catalogVersion===turn.state.catalogVersion && (turn.pair || t.revision===turn.state.revision));
     const response=await fetch(connection.url+'/projects',{redirect:'error',signal:AbortSignal.timeout(5000),
       headers:{Authorization:'Bearer '+connection.token}});
     requireLab(response.ok);
@@ -187,26 +192,114 @@ export function createLab(connection, launch, expected=model) {
     requireLab(project?.status==='active' && project.worldId===t.worldId && project.ownerId===t.ownerId &&
       project.revision===t.projectRevision && Number.isSafeInteger(t.criterionIndex) &&
       t.criterionIndex>=0 && t.criterionIndex<project.criteria.length);
+    return project;
+  }
+  // Local-only evidence. Neither receipt data nor server object IDs enter MCP.
+  async function verify(turn,active) {
+    const state=await read('world_state'), t=turn.target;
+    requireLab(state.me.id===t.ownerId && state.me.role===turn.state.role &&
+      state.worldId===t.worldId && state.catalogVersion===t.catalogVersion &&
+      state.onlinePlayerIds.every(id=>id===t.ownerId));
+    const project=await checkProject(turn);
+    requireLab(project.operations.length===turn.records.length);
+    const ids=new Set();
+    for (const [index,{receipt,designs}] of turn.records.entries()) {
+      const op=project.operations[index];
+      requireLab(op.id===receipt.operationId && op.revision===receipt.revision &&
+        op.criterionIndex===index && !op.stepId && isDeepStrictEqual(op.objectIds,receipt.objectIds));
+      for (const [i,id] of op.objectIds.entries()) {
+        const object=state.objects.find(o=>o.id===id);
+        requireLab(!ids.has(id) && object?.ownerId===t.ownerId && (object.version??0)===0);
+        ids.add(id);
+        const {type:objectType,position,size,color}=object;
+        requireLab(isDeepStrictEqual({objectType,position,size,color},designs[i]));
+      }
+    }
+    requireLab(ids.size===state.objects.length);
+    const lamp=state.activations.find(a=>a.capabilityId==='lamp' && a.action==='build' &&
+      a.catalogVersion===t.catalogVersion && a.actionVersion===1);
+    const revision=turn.records.at(-1).receipt.revision;
+    requireLab(state.revision===revision || (lamp?.revision===revision+1 && state.revision===lamp.revision));
+    if (active) requireLab(lamp && ['lamp','button'].every(id=>state.catalog.some(c=>c.id===id && c.actions.includes('build'))));
+    turn.controller.signal.throwIfAborted();
+    return state.revision;
+  }
+  async function confirm(id,receipt) {
+    const turn=current;
+    requireLab(turn?.waiting && turn.waiting===id);
+    turn.waiting=null;
+    try {
+      const t=turn.target, designs=turn.proposal.preview;
+      requireLab(receipt?.projectId===t.projectId && receipt.operationId===id &&
+        receipt.revision===t.revision+1 && receipt.objectIds?.length===designs.length);
+      turn.records.push({receipt:structuredClone(receipt),designs});
+      turn.target={...t,projectRevision:t.projectRevision+1};
+      const revision=await verify(turn,turn.pair);
+      if (turn.pair) {
+        await finish(turn);
+        return {complete:true};
+      }
+      turn.next=randomUUID();
+      return {next:turn.next,revision};
+    } catch(error) { await finish(turn); throw error; }
+  }
+  async function more(id,target,consent) {
+    const turn=current;
+    requireLab(turn?.next && turn.next===id && consent===true);
+    turn.next=null;
+    const timer=setTimeout(()=>turn.controller.abort(),90000);
+    try {
+      const revision=await verify(turn,true);
+      requireLab(isDeepStrictEqual(target,{...turn.target,criterionIndex:1,revision}));
+      turn.target=structuredClone(target);
+      turn.pair=true;
+      turn.proposal=null;
+      turn.seen=turn.requested=false;
+      await turn.ask(4,'Continue this workshop. Call tus_world_state, then tus_world_preview once with exactly one button and one lamp near the workshop, no other objects. Use position, size and #rrggbb color. No timer or link. Finish after preview.');
+      requireLab(await verify(turn,true)===revision);
+      turn.ready=randomUUID();
+      return {id:turn.ready,preview:turn.proposal.preview};
+    } catch(error) { await finish(turn); throw error; }
+    finally { clearTimeout(timer); }
+  }
+  async function finish(turn) {
+    if (current===turn) current=null;
+    turn.controller.abort();
+    await turn.release?.();
   }
   async function start(consent,workshop) {
     requireLab(consent===true && !current && !submitted);
     const turn=current={controller:new AbortController()};
-    const signal=AbortSignal.any([turn.controller.signal,AbortSignal.timeout(90000)]);
-    let mcp,process,success=false;
+    const signal=turn.controller.signal;
+    const timer=setTimeout(()=>turn.controller.abort(),90000);
+    let mcp,process,success=false,cleanup;
+    turn.release=()=>cleanup??=(async()=>{
+      clearTimeout(turn.deadline);
+      turn.session?.clear();
+      mcp?.close();
+      await turn.close?.();
+      await process?.cleanup();
+    })();
     try {
       turn.state=await empty();
       if (workshop!==undefined) {
         turn.brief=workshopPrompt(workshop.task);
         turn.target=structuredClone(workshop.target);
-        await checkProject(turn);
+        const project=await checkProject(turn);
+        if (turn.target.criterionIndex===0 && project.criteria.length>=2 && !project.operations.length) turn.records=[];
         turn.session=createGameToolSession(connection);
       }
       mcp=await listenMcp(turn.target?workshopTools:tools,async ({name,arguments:args,_meta})=>{
         signal.throwIfAborted();
-        requireLab(turn.sessionId && turn.sessionId===_meta?.['ai.opencode/sessionID'] &&
+        requireLab(turn.asking && turn.sessionId && turn.sessionId===_meta?.['ai.opencode/sessionID'] &&
           !turn.requested);
         if (name==='world_state') {
           requireLab(isDeepStrictEqual(args,{}));
+          if (turn.pair) {
+            requireLab(await verify(turn,true)===turn.target.revision);
+            turn.seen=true;
+            return {workshop:turn.records[0].designs};
+          }
           requireLab(isDeepStrictEqual(turn.state,await empty()));
           turn.seen=true;
           return {empty:true};
@@ -214,7 +307,7 @@ export function createLab(connection, launch, expected=model) {
         if (turn.target) {
           requireLab(name==='world_preview' && turn.seen);
           turn.requested=true;
-          const objects=await workshopPreview(turn.session,turn.sessionId,args);
+          const objects=await workshopPreview(turn.session,turn.sessionId,args,turn.pair);
           turn.proposal={preview:objects};
           return {preview:objects};
         }
@@ -237,19 +330,26 @@ export function createLab(connection, launch, expected=model) {
       await prompt(process,turn,signal,expected);
       requireLab(isDeepStrictEqual(turn.state,await empty()));
       if (turn.target) await checkProject(turn);
+      if (turn.records) {
+        const lost=()=>{if (current===turn) void finish(turn).catch(()=>{});};
+        signal.addEventListener('abort',lost,{once:true});
+        process.child.once('exit',lost);
+        requireLab(process.child.exitCode===null && !process.child.signalCode);
+        turn.deadline=setTimeout(lost,180000);
+      }
       success=true;
     } finally {
-      turn.session?.clear();
-      mcp?.close();
-      try { await process?.cleanup(); }
+      clearTimeout(timer);
+      try { if (!success || signal.aborted || !turn.records) await turn.release(); }
       catch (error) { current=null; throw error; }
       if (!success || signal.aborted) current=null;
     }
     signal.throwIfAborted();
     turn.ready=randomUUID();
-    return {id:turn.ready,preview:turn.proposal.preview};
+    return {id:turn.ready,preview:turn.proposal.preview,continuable:!!turn.records};
   }
   function stop() {
+    if (current?.deadline) return finish(current);
     current?.controller.abort();
     if (current?.ready) current=null;
   }
@@ -259,15 +359,17 @@ export function createLab(connection, launch, expected=model) {
     turn.ready=null;
     try {
       if (decision==='cancel') return;
-      requireLab(isDeepStrictEqual(turn.state,await empty()));
+      if (turn.pair) requireLab(await verify(turn,true)===turn.target.revision);
+      else requireLab(isDeepStrictEqual(turn.state,await empty()));
       if (turn.target) {
         requireLab(isDeepStrictEqual(target,turn.target));
-        await checkProject(turn);
+        if (!turn.pair) await checkProject(turn);
         turn.controller.signal.throwIfAborted();
         // Consume the preview here. Only the existing project flow persists and posts the operation.
         const {worldId,catalogVersion,criterionIndex,projectId}=turn.target;
         const actions=turn.proposal.preview.map(({objectType,...input})=>({capabilityId:objectType,action:'build',input}));
         const operationId=randomUUID();
+        if (turn.records) turn.waiting=operationId;
         return {projectId,operationId,criterionIndex,body:{operationId,worldId,catalogVersion,criterionIndex,actions}};
       }
       turn.controller.signal.throwIfAborted();
@@ -280,7 +382,7 @@ export function createLab(connection, launch, expected=model) {
       const result=await response.json();
       requireLab(result.object.type==='block' && result.object.ownerId==='local-player');
       return result.object.id;
-    } finally { current=null; }
+    } finally { if (!turn.waiting) await finish(turn); }
   }
-  return {start,stop,decide};
+  return {start,stop,decide,confirm,more};
 }
