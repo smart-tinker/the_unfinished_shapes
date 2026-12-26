@@ -246,10 +246,10 @@ async function workshopGame(game,lab,lose=false) {
   return {h,el,project,other,posts,select,propose,apply,target};
 }
 
-test('workshop refuses private input, wrong binding, cancellation, Stop and a switched selection; lost receipt recovers',async t=>{
+test('workshop refuses private input, wrong binding and stopped previews',async t=>{
   const game=await world(t);
   const lab=createLab(game.connection,fixture('group'));
-  const {h,el,select,project,other,posts,propose,apply,target}=await workshopGame(game,lab,true);
+  const {target}=await workshopGame(game,lab);
   for(const task of ['workshop PRIVATE_GOAL','/run workshop','workshop alice@example.com'])
     await assert.rejects(lab.start(true,{task,target}));
   for(const change of [{ownerId:'other'},{worldId:'foreign'},{projectRevision:7},{criterionIndex:10},{revision:42}])
@@ -261,6 +261,12 @@ test('workshop refuses private input, wrong binding, cancellation, Stop and a sw
   const stopped=await lab.start(true,{task:brief,target});
   lab.stop();
   await assert.rejects(lab.decide(stopped.id,'project',target));
+});
+
+// Give independent cases their own world and token to respect the 40 requests/s limit.
+test('workshop cancellation and changing projects discard the preview',async t=>{
+  const game=await world(t);
+  const {el,select,project,other,posts,propose}=await workshopGame(game,createLab(game.connection,fixture('group')));
   await propose();
   await el('oc-cancel').onclick();
   await el('oc-apply').onclick();
@@ -269,6 +275,11 @@ test('workshop refuses private input, wrong binding, cancellation, Stop and a sw
   assert.equal(el('oc-apply').hidden,true);
   await el('oc-apply').onclick();
   assert.equal(posts.length,0);
+});
+
+test('switching projects during approval discards the late result; lost receipt recovers after restart',async t=>{
+  const game=await world(t);
+  const {h,el,select,project,other,posts,propose,apply}=await workshopGame(game,createLab(game.connection,fixture('group')),true);
   await propose();
   const invoke=h.context.bridge.openCode;
   const released=Promise.withResolvers(),started=Promise.withResolvers();
