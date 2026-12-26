@@ -2922,7 +2922,7 @@ async function saveSettings({ reconnecting = false } = {}) {
       !window.confirm('Discard unapplied world changes before changing connection settings?')) {
     throw new Error('Connection settings were not changed; local world edits are preserved.');
   }
-  if(!changed){settings=next;const {token,...persisted}=settings;await bridge.saveSettings(persisted);updateWorldLighting(worldState);return;}
+  if(!changed){resetOpenCode?.();settings=next;const {token,...persisted}=settings;await bridge.saveSettings(persisted);updateWorldLighting(worldState);return;}
   if (next.workspacePath !== settings.workspacePath) next.threadId = '';
   if (changed) {
     clearAgentBuildPreview('Connection settings changed; this preview is no longer available.');
@@ -2931,7 +2931,7 @@ async function saveSettings({ reconnecting = false } = {}) {
     await bridge.disconnectCodex(); connected = false; busy = false; updateChatControls();
     setAgentStatus('Settings changed · reconnect Codex');
   }
-  settings = next; settingsGeneration++;clearButtonLampRulePreview('Local timer preview discarded because settings changed.');if(worldConnectionChanged){worldConnectionGeneration++;pendingRemovals.clear();clearPersonalProjectState();}$('lighting-quality').value=settings.lightingQuality||'full';updateWorldLighting(worldState);
+  resetOpenCode?.(); settings = next; settingsGeneration++;clearButtonLampRulePreview('Local timer preview discarded because settings changed.');if(worldConnectionChanged){worldConnectionGeneration++;pendingRemovals.clear();clearPersonalProjectState();}$('lighting-quality').value=settings.lightingQuality||'full';updateWorldLighting(worldState);
   const { token, ...persisted } = settings; await bridge.saveSettings(persisted);
   worldRevision = -1; objectSnapshot = ''; worldState = { lighting:{version:0,ambientIntensity:2.6,sunIntensity:3.1}, objects: [] };if(typeof updateLampBuildAccess==='function')updateLampBuildAccess(worldState,!worldConnectionChanged);worldLightingPreview=null;lightingInputVersion=-1;lampLights.clear(); meId = null; playerPosition = { x: 0, y: 0, z: 0 }; playerVelocityY = 0; jumpRequested = false; lastPosition = ''; latestStateRevision = -1; localMovementVersion++; moveStarts.clear();
   if (scene) { selectObject(null); objectData.clear(); for (const mesh of meshes.values()) { sceneRoot.remove(mesh); disposeGroup(mesh); } meshes.clear(); beaconLabels.clear();lampLights.clear(); for (const mesh of otherPlayers.values()) { scene.remove(mesh); disposeGroup(mesh); } otherPlayers.clear(); }
@@ -3387,11 +3387,72 @@ function codexEvent(event) {
   }
   updateChatControls();
 }
+function setupOpenCode() {
+  const consent=$('oc-consent'), send=$('oc-send'), stop=$('oc-stop');
+  const apply=$('oc-apply'), cancel=$('oc-cancel'), status=$('oc-status');
+  let preview, mesh, generation=0;
+  $('oc-lab').hidden=false;
+  function reset(message) {
+    generation++;
+    if (mesh) { scene.remove(mesh); disposeGroup(mesh); }
+    mesh=preview=null;
+    apply.hidden=cancel.hidden=stop.hidden=true;
+    consent.checked=false;
+    consent.disabled=false;
+    send.disabled=true;
+    status.textContent=message;
+  }
+  function abort() {
+    reset('Request discarded. No Apply sent.');
+    void bridge.openCode('stop');
+  }
+  consent.onchange=()=>{send.disabled=!consent.checked;};
+  stop.onclick=abort;
+  send.onclick=async()=>{
+    if (!consent.checked || send.disabled) return;
+    const request=++generation;
+    send.disabled=consent.disabled=true;
+    stop.hidden=false;
+    status.textContent='Checking isolation and requesting preview…';
+    try {
+      const result=await bridge.openCode('start',{consent:true,url:settings.serverUrl,token:settings.token});
+      if (generation!==request) return;
+      mesh=buildGhost(result.preview,'opencode-preview').mesh;
+      preview=result.id;
+      stop.hidden=true;
+      apply.hidden=cancel.hidden=false;
+      status.textContent='Blue cube, side 2 at (3, 1, 4). Preview only.';
+    } catch {
+      if (generation!==request) return;
+      abort();
+      status.textContent='No preview. Check the pinned archive, isolation, empty local world, Codex disconnect and model availability.';
+    }
+  };
+  async function decide(decision) {
+    if (!preview) return;
+    const id=preview;
+    reset(decision==='apply'?'Applying once…':'Cancelling…');
+    consent.disabled=true;
+    const request=generation;
+    try {
+      const object=await bridge.openCode(decision,{id,url:settings.serverUrl,token:settings.token});
+      if (request===generation) reset(object?'Built block '+object:'Cancelled.');
+      await poll();
+    } catch {
+      if (request===generation) reset('Decision not confirmed. Inspect the world. No automatic retry.');
+    }
+  }
+  apply.onclick=()=>decide('apply');
+  cancel.onclick=()=>decide('cancel');
+  return ()=>{ if (!stop.hidden || preview) abort(); else reset(''); };
+}
+let resetOpenCode;
 try { initScene(); } catch (error) { $('scene-error').hidden = false; $('scene-error').textContent = `3D rendering unavailable: ${error.message}. Check hardware acceleration and restart.`; }
 if (!bridge) { feedback('Open this app through its desktop launcher.', true); $('settings-open').disabled = true; }
 else {
   $('update-distribution-setting').hidden = bridge.platform !== 'win32';
   try { const saved = await bridge.loadSettings(); settings = { ...settings, ...saved }; $('lighting-quality').value=settings.lightingQuality||'full'; $('workspace').value = settings.workspacePath || ''; $('codex').value = settings.codexPath || ''; $('server-url').value = settings.serverUrl; if (!/^http:\/\/(127\.0\.0\.1|localhost)(:|\/|$)/.test(settings.serverUrl)) settings.token = ''; $('token').value = settings.token; } catch (error) { feedback(error.message, true); }
   void bridge.checkStartupUpdates().then(showStartupUpdateNotice).catch(() => showStartupUpdateNotice({ status: 'unavailable' }));
+  if (scene && bridge.platform==='win32' && await bridge.openCode?.('available')) resetOpenCode=setupOpenCode();
   bridge.onCodexEvent(codexEvent); await poll(); setInterval(poll, 1000); setInterval(syncPosition, 250);
 }
