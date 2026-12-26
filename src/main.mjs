@@ -148,13 +148,15 @@ app.whenReady().then(async()=>{
   const localUrl = `http://127.0.0.1:${localServer.address().port}`;
   const lab=labProfile ? createLab({url:localUrl,token:localToken},
     (config,signal)=>launchWindows(userData,config,signal)) : null;
-  stopLab=()=>lab?.stop();
+  stopLab=()=>lab?.stop()?.catch(()=>{});
   handle('opencode:lab',async(action,value)=>{
     if (action==='available') return !!lab;
     if (!lab) throw new Error('Synthetic profile required.');
     if (action==='stop') return lab.stop();
     if (bridge || value?.url!==localUrl || value?.token!==localToken) throw new Error('Local lab only.');
     if (action==='start') return lab.start(value.consent,value.workshop);
+    if (action==='confirm') return lab.confirm(value.id,value.receipt);
+    if (action==='more') return lab.more(value.id,value.target,value.consent);
     return lab.decide(value.id,action,value.target);
   });
   handle('settings:load', async()=>{const current=await settings();return {...current,serverUrl:current.serverUrl||localUrl,token:current.serverUrl?'':localToken};});

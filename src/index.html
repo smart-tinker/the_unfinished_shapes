@@ -14,13 +14,18 @@
 <p>External model Big Pickle receives your synthetic workshop brief or the fixed block request, tool results and environment metadata. The provider may retain data or use it for training. No Native Goal. Disconnect Codex first.</p>
 <label>Workshop brief (optional)
 <input id="oc-task" type="text" maxlength="160" autocomplete="off" spellcheck="false" placeholder="Small workshop with bench and shelves" aria-describedby="oc-help"></label>
-<p id="oc-help">Synthetic game words only. No names, private data or secrets. Leave blank for one blue block. For a workshop, select a personal project first. Try “Blue workshop with roof and table” or “Мастерская с верстаком и полками”.</p>
+<p id="oc-help">Synthetic game words only. No names, private data or secrets. Leave blank for one blue block. For a workshop, select a personal project first. Use criterion 1 in a new project with two criteria to continue in the same conversation. Try “Blue workshop with roof and table” or “Мастерская с верстаком и полками”.</p>
 <select id="oc-criterion" hidden aria-label="Local project criterion for the full workshop"></select>
 <label><input id="oc-consent" type="checkbox"> I confirm a clean synthetic Windows environment, empty local scene and no personal data. Send to Big Pickle.</label>
 <button type="button" id="oc-send" disabled>Request blue block at (3, 1, 4)</button>
 <button type="button" id="oc-stop" hidden>Stop</button>
 <button type="button" id="oc-cancel" hidden>Cancel preview</button>
 <button type="button" id="oc-apply" hidden>Apply block</button>
+<div id="oc-follow" hidden>
+<p>Criterion 2 · <span id="oc-target"></span></p>
+<label><input id="oc-again" type="checkbox" disabled> Send the fixed button and lamp request and synthetic workshop geometry to external Big Pickle in this conversation. The provider may retain or train on them.</label>
+<button type="button" id="oc-more" disabled>Preview button and lamp</button>
+</div>
 <p id="oc-status" role="status"></p>
 </details><div class="eyebrow">WORLD WORKSHOP</div><h1>Make room<br>for an idea.</h1><p class="muted">Place a shape. Build together.<br>Leave something unfinished.</p><div class="section-label">01 / BUILD SOMETHING</div><div class="palette" role="group" aria-label="Object type">
 <button data-kind="block" data-preset="block" class="selected"><span>▧</span>Block</button><button data-kind="wall" data-preset="wall"><span>▤</span>Wall</button><button data-kind="floor" data-preset="floor"><span>▱</span>Floor</button><button data-kind="column" data-preset="column"><span>▥</span>Column</button><button data-kind="bridge" data-preset="bridge"><span>⌁</span>Bridge</button><button data-kind="port" data-preset="port"><span>⚑</span>Port</button><button data-kind="stairs" data-preset="stairs"><span>▦</span>Stairs</button><button data-kind="ramp" data-preset="ramp"><span>◢</span>Ramp</button><button data-kind="sign" data-preset="sign"><span>▤</span>Sign</button><button data-kind="beacon" data-preset="beacon"><span>⌖</span>Beacon</button><button data-kind="door" data-preset="door"><span>▯</span>Door</button><button data-kind="gate" data-preset="gate"><span>▥</span>Gate</button><button data-kind="button" data-preset="button"><span>●</span>Button</button><button data-kind="lamp" data-preset="lamp"><span>✦</span>Lamp</button>

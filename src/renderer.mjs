@@ -1709,7 +1709,7 @@ async function submitPendingPersonalProjectApply(pending){
   const ownerId=personalProjectOwnerId,worldId=personalProjectWorldId,generation=worldConnectionGeneration;
   if(!ownerId||!worldId||pending?.invalid||!validPendingPersonalProjectApply(pending,ownerId,worldId)||personalProjectMutation)return;
   const mutation={};personalProjectMutation=mutation;personalProjectMessage='Submitting the approved complete group…';renderPersonalProjects();
-  let confirmed=false;
+  let confirmed=null;
   try{
     const result=await request('/projects/'+pending.projectId+'/apply','POST',pending.body);
     if(personalProjectMutation!==mutation||!personalProjectContextIsCurrent(ownerId,worldId,generation))return;
@@ -1718,7 +1718,7 @@ async function submitPendingPersonalProjectApply(pending){
       personalProjectMessage='Lamp Apply refused. Refresh projects to check the step.';return;
     }
     if(!personalProjectApplyReceiptMatches(result,pending))throw new Error('invalid project Apply receipt');
-    confirmed=true;clearPendingPersonalProjectApply(ownerId,worldId);
+    confirmed=result;clearPendingPersonalProjectApply(ownerId,worldId);
     if(personalProjectContextIsCurrent(ownerId,worldId,generation))personalProjectMessage='The complete group was recorded for the selected criterion.';
   }catch{
     if(personalProjectContextIsCurrent(ownerId,worldId,generation)&&personalProjectMutation===mutation)
@@ -1727,6 +1727,7 @@ async function submitPendingPersonalProjectApply(pending){
     if(personalProjectMutation===mutation){personalProjectMutation=null;if(personalProjectContextIsCurrent(ownerId,worldId,generation))renderPersonalProjects();}
   }
   if(confirmed&&personalProjectContextIsCurrent(ownerId,worldId,generation))await refreshPersonalProjects();
+  return confirmed;
 }
 async function resumePendingPersonalProjectApply(){
   const pending=readPendingPersonalProjectApply(),project=personalProjects.find(item=>item.id===selectedPersonalProjectId);
@@ -3395,6 +3396,8 @@ function setupOpenCode() {
   const apply=$('oc-apply'), cancel=$('oc-cancel'), status=$('oc-status');
   const task=$('oc-task'), criterion=$('oc-criterion');
   let preview, target, generation=0, attempted=false, selection;
+  const more=$('oc-more'),again=$('oc-again'),lampIds=[];
+  let follow,submitting,retained=false;
   const meshes=[];
   $('oc-lab').hidden=false;
 
@@ -3410,6 +3413,7 @@ function setupOpenCode() {
       criterionIndex:index,revision:worldState.revision,catalogVersion:worldState.catalogVersion};
   }
   function valid() {
+    if (follow) return !!target && followCurrent() && lampReady() && !personalProjectsLoading;
     return target && JSON.stringify(binding())===JSON.stringify(target);
   }
   function enable() {
@@ -3421,6 +3425,11 @@ function setupOpenCode() {
   function reset(message) {
     generation++;
     for (const mesh of meshes.splice(0)) { scene.remove(mesh); disposeGroup(mesh); }
+    if (lampIds.length) clearPreviewLampLights(lampIds.splice(0));
+    submitting=follow=null;retained=false;
+    $('oc-follow').hidden=true;
+    more.disabled=again.disabled=true;
+    again.checked=false;
     preview=target=null;
     apply.hidden=cancel.hidden=stop.hidden=true;
     consent.checked=false;
@@ -3428,11 +3437,80 @@ function setupOpenCode() {
     send.disabled=true;
     status.textContent=message;
   }
+  function stillHere(first) {
+    return personalProjectContextIsCurrent(first.ownerId,first.worldId,first.generation) &&
+      selectedPersonalProjectId===first.projectId && worldState?.worldId===first.worldId &&
+      worldState.me?.id===first.ownerId && worldState.catalogVersion===first.catalogVersion;
+  }
+  function lampReady() {
+    return worldState.activations?.some(a=>a.capabilityId==='lamp' && a.action==='build' &&
+      a.actionVersion===1 && a.catalogVersion===worldState.catalogVersion);
+  }
+  function followCurrent() {
+    const p=personalProjects.find(p=>p.id===follow.projectId), receipt=p?.operations[0];
+    const ids=follow.receipt.objectIds;
+    return stillHere(follow) && p?.status==='active' && p.revision===follow.projectRevision+1 &&
+      p.operations.length===1 && receipt.id===follow.receipt.operationId && receipt.criterionIndex===0 &&
+      JSON.stringify(receipt.objectIds)===JSON.stringify(ids) && !readPendingPersonalProjectApply() &&
+      worldState.objects.length===ids.length && worldState.objects.every(o=>ids.includes(o.id) && o.ownerId===follow.ownerId) &&
+      (worldState.revision===follow.receipt.revision ||
+        (worldState.revision===follow.receipt.revision+1 && worldState.activations?.some(a=>a.revision===worldState.revision && a.capabilityId==='lamp'))) &&
+      (!target || target.revision===worldState.revision);
+  }
+  function endConversation(message) {
+    follow=null;
+    attempted=true;
+    reset(message);
+    void bridge.openCode('stop');
+  }
+  function syncFollow() {
+    if (!followCurrent() || personalProjectMutation) return endConversation('Context changed. Conversation closed. Check Personal projects for receipts.');
+    if (target) return;
+    const ready=lampReady() && !personalProjectsLoading;
+    more.disabled=!ready || !again.checked;
+    again.disabled=!ready;
+    status.textContent=ready?'Workshop confirmed. Continue in the same conversation for criterion 2.':
+      'Workshop confirmed. Enable Lamp build manually and wait for the updated world.';
+  }
+  again.onchange=()=>{if(follow)syncFollow();};
+  more.onclick=async()=>{
+    if (!follow || target || more.disabled || !again.checked || !lampReady() || !followCurrent()) return;
+    const request=++generation;
+    target={ownerId:follow.ownerId,worldId:follow.worldId,projectId:follow.projectId,projectRevision:follow.projectRevision+1,
+      criterionIndex:1,revision:worldState.revision,catalogVersion:follow.catalogVersion};
+    more.disabled=again.disabled=true;
+    again.checked=false;
+    status.textContent='Requesting one button and one lamp…';
+    try {
+      const result=await bridge.openCode('more',{id:follow.next,target,consent:true,url:settings.serverUrl,token:settings.token});
+      if (request!==generation) return;
+      if (!valid()) return abort();
+      show(result);
+    } catch { if(request===generation) endConversation('Continuation unavailable. No new conversation or Apply sent.'); }
+  };
+  function show(result) {
+    const designs=target?result.preview:[result.preview];
+    for (const design of designs) {
+      const {mesh,lampId}=buildGhost(design,'opencode-preview-'+meshes.length);
+      meshes.push(mesh);
+      if (lampId) lampIds.push(lampId);
+    }
+    preview=result.id;
+    retained=!!result.continuable || !!follow;
+    stop.hidden=!retained;
+    apply.hidden=cancel.hidden=false;
+    apply.textContent=follow?'Apply button and lamp to criterion 2':target?'Apply full workshop to criterion '+(target.criterionIndex+1):'Apply block';
+    status.textContent=follow?'Preview only. One button and one lamp. No timer or link.':
+      target?designs.length+' blocks. Preview only.':'Blue cube, side 2 at (3, 1, 4). Preview only.';
+  }
   function abort() {
+    if (attempted) return endConversation('Conversation stopped. Check Personal projects for submitted groups.');
     reset('Request discarded. No Apply sent.');
     void bridge.openCode('stop');
   }
   syncOpenCodeProject=()=>{
+    if (submitting && !stillHere(submitting)) return abort();
+    if (follow) return syncFollow();
     if (attempted) return;
     const project=personalProjects.find(p=>p.id===selectedPersonalProjectId && p.status==='active');
     const key=JSON.stringify([project?.id,project?.revision,project?.criteria]);
@@ -3465,13 +3543,7 @@ function setupOpenCode() {
         ...(target?{workshop:{target,task:brief}}:{})});
       if (generation!==request) return;
       if (target && !valid()) return abort();
-      const designs=target?result.preview:[result.preview];
-      for (const design of designs) meshes.push(buildGhost(design,'opencode-preview-'+meshes.length).mesh);
-      preview=result.id;
-      stop.hidden=true;
-      apply.hidden=cancel.hidden=false;
-      apply.textContent=target?'Apply full workshop to criterion '+(target.criterionIndex+1):'Apply block';
-      status.textContent=target?designs.length+' blocks. Preview only.':'Blue cube, side 2 at (3, 1, 4). Preview only.';
+      show(result);
     } catch {
       if (generation!==request) return;
       abort();
@@ -3491,22 +3563,44 @@ function setupOpenCode() {
       if (!valid() || pending.projectId!==target.projectId || pending.criterionIndex!==target.criterionIndex ||
           pending.body.catalogVersion!==target.catalogVersion || pending.body.actions.length!==meshes.length ||
           !validPendingPersonalProjectApply(pending,target.ownerId,target.worldId)) return abort();
-      const pendingOwner=target.ownerId;
+      const first={...target,generation:worldConnectionGeneration};
+      const keep=retained, pair=!!follow;
       savePendingPersonalProjectApply(target.ownerId,target.worldId,pending);
       attempted=true;
-      reset('Submitting the entire local workshop once. See Personal projects for the receipt.');
-      await submitPendingPersonalProjectApply(pending);
-      status.textContent=readPendingPersonalProjectApply(pendingOwner,pending.body.worldId)
-        ?'Workshop Apply unconfirmed. Refresh Personal projects or resume the same Apply.'
-        :'Check the local project for its workshop receipt.';
+      reset('Submitting the entire local group once. See Personal projects for the receipt.');
+      const savedGeneration=generation;
+      if (keep) submitting=first;
+      stop.hidden=!keep;
+      const receipt=await submitPendingPersonalProjectApply(pending);
       await poll();
+      if (generation!==savedGeneration) return;
+      if (!receipt || readPendingPersonalProjectApply(first.ownerId,first.worldId)) {
+        endConversation('Group Apply unconfirmed. Refresh Personal projects or resume the same Apply.');
+        return;
+      }
+      if (!keep) { status.textContent='Check the local project for its workshop receipt.'; return; }
+      if (!stillHere(first)) return endConversation('Context changed. Check the original local project for its receipt.');
+      const result=await bridge.openCode('confirm',{id:pending.operationId,receipt,url:settings.serverUrl,token:settings.token});
+      if (generation!==savedGeneration) return;
+      if (pair && result.complete) {
+        reset('Workshop and button/lamp group confirmed. Two receipts. Conversation closed.');
+        return;
+      }
+      if (!result.next || !stillHere(first)) return endConversation('Conversation closed. Check Personal projects.');
+      submitting=null;
+      follow={...first,receipt,next:result.next};
+      $('oc-follow').hidden=false;
+      $('oc-target').textContent=personalProjects.find(p=>p.id===first.projectId).criteria[1];
+      syncFollow();
     } catch {
-      if (!attempted && request===generation) abort();
+      if (attempted && !stop.hidden) endConversation('Conversation closed. Check Personal projects for the Apply result.');
+      else if (!attempted && request===generation) abort();
     }
   }
   async function decide(decision) {
     if (!preview) return;
     if (target && decision==='apply') return approveGroup(preview);
+    if (follow) return endConversation('Cancelled. The workshop is unchanged.');
     const id=preview;
     attempted=decision==='apply';
     reset(attempted?'Applying once in the local lab…':'Cancelling…');
@@ -3522,7 +3616,7 @@ function setupOpenCode() {
   }
   apply.onclick=()=>decide('apply');
   cancel.onclick=()=>decide('cancel');
-  return ()=>{ if (!attempted && (!stop.hidden || preview)) abort(); };
+  return ()=>{ if (!stop.hidden || preview) abort(); };
 }
 var syncOpenCodeProject;
 let resetOpenCode;

@@ -41,5 +41,20 @@ selected criterion. A changed project or stale scene requires another preview. A
 interruption reopen the same profile and check Personal projects. Refresh receipts first.
 Use Resume only to submit the saved operation again if the result remains unknown.
 
+## Continue once in the same conversation
+
+Start in a new project with two criteria. Choose the first criterion for the workshop.
+After its preview, the same ACP process is available for at most three minutes, with
+a 90-second limit per prompt. Apply the workshop, wait for its receipt and enable Lamp
+build manually if necessary. Stay in the same scene without moving or editing objects.
+Check the second criterion locally, review the data warning and explicitly consent again.
+Request the second preview. Only the approved synthetic block designs and a fixed request
+are needed for this turn. Neither the receipt nor the project is sent to the model.
+
+Review one button and one lamp. Cancel or apply them together to criterion 2.
+They are separate objects without a link or timer. Check both receipts after reopening
+the same profile. Stop, a changed context, an unconfirmed Apply or a lost process ends
+continuation. Recovery can reconcile the saved operation, never restart the conversation.
+
 Actions uses a local controlled provider with the pinned Windows CLI. This checks the adapter,
 not availability, privacy practices or tool quality of the live external model.
