@@ -666,6 +666,17 @@ if (handoffMode) {
   await close();
   page = await launch(installedExe, 'native quit prompt acceptance', { realQuitPrompt: true });
   graphics.phase('native window close and File -> Exit confirmation');
+  // Reduce SwiftShader's drawing area only for the dedicated native dialog checks.
+  const promptWindow = await instance.evaluate(({ BrowserWindow }) => {
+    const win = BrowserWindow.getAllWindows()[0];
+    win.setSize(1000, 700);
+    win.focus();
+    return { size: win.getSize(), content: win.getContentSize(), visible: win.isVisible(), focused: win.isFocused() };
+  });
+  assert.deepEqual(promptWindow.size, [1000, 700], 'native quit uses the minimum supported window size');
+  assert.ok(promptWindow.visible && promptWindow.focused, 'the native quit window is visible and focused');
+  await page.waitForFunction(([width, height]) => innerWidth === width && innerHeight === height &&
+    document.visibilityState === 'visible' && document.hasFocus(), promptWindow.content, { timeout: 10000 });
   await graphics.assertHealthy();
   const promptApp = instance, promptProcess = instance.process(), promptGraphics = graphics, promptGpu = gpu;
   try {
