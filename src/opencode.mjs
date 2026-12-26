@@ -129,7 +129,7 @@ async function prompt({child,cwd}, turn, signal, expected) {
 }
 
 export function createLab(connection, launch, expected=model) {
-  let current;
+  let current, submitted=false;
   async function read(name,args={}) {
     const result=await executeGameTool({name,arguments:args},connection);
     requireLab(result.success);
@@ -142,7 +142,7 @@ export function createLab(connection, launch, expected=model) {
     return {worldId:state.worldId,catalogVersion:state.catalogVersion,revision:state.revision};
   }
   async function start(consent) {
-    requireLab(consent===true && !current);
+    requireLab(consent===true && !current && !submitted);
     const turn=current={controller:new AbortController()};
     const signal=AbortSignal.any([turn.controller.signal,AbortSignal.timeout(90000)]);
     let mcp,process,success=false;
@@ -198,6 +198,8 @@ export function createLab(connection, launch, expected=model) {
       if (decision==='cancel') return;
       requireLab(isDeepStrictEqual(turn.state,await empty()));
       turn.controller.signal.throwIfAborted();
+      // An unknown POST outcome consumes this single-block lab too.
+      submitted=true;
       const response=await fetch(connection.url+'/action',{method:'POST',redirect:'error',
         headers:{Authorization:'Bearer '+connection.token,'Content-Type':'application/json'},
         body:JSON.stringify(turn.proposal.apply),signal:AbortSignal.timeout(5000)});

@@ -23,7 +23,7 @@ async function world(t,role='admin') {
   }
   await restart();
   t.after(async()=>{
-    await new Promise(resolve=>server.close(resolve));
+    await new Promise(resolve=>{server.close(resolve);server.closeAllConnections();});
     await rm(dir,{recursive:true,force:true});
   });
   const state=async()=>(await fetch(connection.url+'/state',{headers:{Authorization:'Bearer '+token}})).json();
@@ -118,6 +118,29 @@ test('isolated preview, cancel, exact single Apply and persisted ownership',asyn
   assert.deepEqual(saved.objects[0].position,{x:3,y:1,z:4});
 });
 
+test('an action with a lost response is never sent again after stop',async t=>{
+  const {connection,state}=await world(t);
+  const lab=createLab(connection,fixture());
+  const {id}=await lab.start(true);
+  const original=globalThis.fetch;
+  let posts=0;
+  t.mock.method(globalThis,'fetch',async(url,options)=>{
+    const response=await original(url,options);
+    if(url===connection.url+'/action'){
+      posts++;
+      await response.arrayBuffer();
+      lab.stop();
+      throw Error('reply lost');
+    }
+    return response;
+  });
+  await assert.rejects(lab.decide(id,'apply'),/reply lost/);
+  await assert.rejects(lab.decide(id,'apply'));
+  await assert.rejects(lab.start(true));
+  assert.equal(posts,1);
+  assert.equal((await state()).objects.length,1);
+});
+
 test('fallback, permission request, Stop, stale scene and viewer fail closed',async t=>{
   const {connection,state}=await world(t);
   for (const mode of ['fallback','permission']) await assert.rejects(createLab(connection,fixture(mode)).start(true));
@@ -125,8 +148,8 @@ test('fallback, permission request, Stop, stale scene and viewer fail closed',as
   const ready=new Promise(resolve=>{started=resolve;});
   const lab=createLab(connection,fixture('wait',started));
   const waiting=lab.start(true);
-  await ready;
-  lab.stop();
+  try { await Promise.race([ready,waiting]); }
+  finally { lab.stop(); }
   await assert.rejects(waiting);
   assert.equal((await state()).revision,0);
   const a=createLab(connection,fixture()),b=createLab(connection,fixture());

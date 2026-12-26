@@ -2922,7 +2922,7 @@ async function saveSettings({ reconnecting = false } = {}) {
       !window.confirm('Discard unapplied world changes before changing connection settings?')) {
     throw new Error('Connection settings were not changed; local world edits are preserved.');
   }
-  if(!changed){resetOpenCode?.();settings=next;const {token,...persisted}=settings;await bridge.saveSettings(persisted);updateWorldLighting(worldState);return;}
+  if(!changed){if(typeof resetOpenCode==='function')resetOpenCode();settings=next;const {token,...persisted}=settings;await bridge.saveSettings(persisted);updateWorldLighting(worldState);return;}
   if (next.workspacePath !== settings.workspacePath) next.threadId = '';
   if (changed) {
     clearAgentBuildPreview('Connection settings changed; this preview is no longer available.');
@@ -2931,7 +2931,8 @@ async function saveSettings({ reconnecting = false } = {}) {
     await bridge.disconnectCodex(); connected = false; busy = false; updateChatControls();
     setAgentStatus('Settings changed · reconnect Codex');
   }
-  resetOpenCode?.(); settings = next; settingsGeneration++;clearButtonLampRulePreview('Local timer preview discarded because settings changed.');if(worldConnectionChanged){worldConnectionGeneration++;pendingRemovals.clear();clearPersonalProjectState();}$('lighting-quality').value=settings.lightingQuality||'full';updateWorldLighting(worldState);
+  if(typeof resetOpenCode==='function')resetOpenCode();
+  settings = next; settingsGeneration++;clearButtonLampRulePreview('Local timer preview discarded because settings changed.');if(worldConnectionChanged){worldConnectionGeneration++;pendingRemovals.clear();clearPersonalProjectState();}$('lighting-quality').value=settings.lightingQuality||'full';updateWorldLighting(worldState);
   const { token, ...persisted } = settings; await bridge.saveSettings(persisted);
   worldRevision = -1; objectSnapshot = ''; worldState = { lighting:{version:0,ambientIntensity:2.6,sunIntensity:3.1}, objects: [] };if(typeof updateLampBuildAccess==='function')updateLampBuildAccess(worldState,!worldConnectionChanged);worldLightingPreview=null;lightingInputVersion=-1;lampLights.clear(); meId = null; playerPosition = { x: 0, y: 0, z: 0 }; playerVelocityY = 0; jumpRequested = false; lastPosition = ''; latestStateRevision = -1; localMovementVersion++; moveStarts.clear();
   if (scene) { selectObject(null); objectData.clear(); for (const mesh of meshes.values()) { sceneRoot.remove(mesh); disposeGroup(mesh); } meshes.clear(); beaconLabels.clear();lampLights.clear(); for (const mesh of otherPlayers.values()) { scene.remove(mesh); disposeGroup(mesh); } otherPlayers.clear(); }
@@ -3390,7 +3391,7 @@ function codexEvent(event) {
 function setupOpenCode() {
   const consent=$('oc-consent'), send=$('oc-send'), stop=$('oc-stop');
   const apply=$('oc-apply'), cancel=$('oc-cancel'), status=$('oc-status');
-  let preview, mesh, generation=0;
+  let preview, mesh, generation=0, attempted=false;
   $('oc-lab').hidden=false;
   function reset(message) {
     generation++;
@@ -3398,7 +3399,7 @@ function setupOpenCode() {
     mesh=preview=null;
     apply.hidden=cancel.hidden=stop.hidden=true;
     consent.checked=false;
-    consent.disabled=false;
+    consent.disabled=attempted;
     send.disabled=true;
     status.textContent=message;
   }
@@ -3409,7 +3410,7 @@ function setupOpenCode() {
   consent.onchange=()=>{send.disabled=!consent.checked;};
   stop.onclick=abort;
   send.onclick=async()=>{
-    if (!consent.checked || send.disabled) return;
+    if (attempted || !consent.checked || send.disabled) return;
     const request=++generation;
     send.disabled=consent.disabled=true;
     stop.hidden=false;
@@ -3431,20 +3432,21 @@ function setupOpenCode() {
   async function decide(decision) {
     if (!preview) return;
     const id=preview;
-    reset(decision==='apply'?'Applying once…':'Cancelling…');
+    attempted=decision==='apply';
+    reset(attempted?'Applying once in the local lab…':'Cancelling…');
     consent.disabled=true;
     const request=generation;
     try {
       const object=await bridge.openCode(decision,{id,url:settings.serverUrl,token:settings.token});
-      if (request===generation) reset(object?'Built block '+object:'Cancelled.');
-      await poll();
+      if (request===generation) reset(object?'Built local block '+object:'Cancelled.');
     } catch {
-      if (request===generation) reset('Decision not confirmed. Inspect the world. No automatic retry.');
+      if (request===generation) reset(attempted?'Local Apply unconfirmed. Inspect the local world. No retry.':'Cancellation unconfirmed.');
     }
+    await poll();
   }
   apply.onclick=()=>decide('apply');
   cancel.onclick=()=>decide('cancel');
-  return ()=>{ if (!stop.hidden || preview) abort(); else reset(''); };
+  return ()=>{ if (!attempted && (!stop.hidden || preview)) abort(); };
 }
 let resetOpenCode;
 try { initScene(); } catch (error) { $('scene-error').hidden = false; $('scene-error').textContent = `3D rendering unavailable: ${error.message}. Check hardware acceleration and restart.`; }
