@@ -1,7 +1,9 @@
+import { rendererHarness } from './support/renderer-harness.mjs';
+import { runInNewContext } from 'node:vm';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { randomBytes } from 'node:crypto';
-import { mkdtemp, rm, writeFile, mkdir } from 'node:fs/promises';
+import { mkdtemp, rm, writeFile, mkdir, readFile } from 'node:fs/promises';
 import { spawn } from 'node:child_process';
 import { createServer } from 'node:http';
 import os from 'node:os';
@@ -27,7 +29,7 @@ async function world(t,role='admin') {
     await rm(dir,{recursive:true,force:true});
   });
   const state=async()=>(await fetch(connection.url+'/state',{headers:{Authorization:'Bearer '+token}})).json();
-  return {connection,state,restart};
+  return {get connection(){return connection;},state,restart};
 }
 
 // Exercise actual NDJSON and loopback transport, including attempts outside the turn.
@@ -48,7 +50,7 @@ for await (const line of (await import('node:readline')).createInterface({input:
   if (method==='session/new') {
     if (await rpc('tools/list',{},{})) throw Error();
     const {tools}=await rpc('tools/list',{});
-    if (tools.map(t=>t.name).join()!=='world_state,world_action') throw Error();
+    if (tools.map(t=>t.name).join()!==(mode==='group'?'world_state,world_preview':'world_state,world_action')) throw Error();
     const value=mode==='fallback'?'other/model':config.model;
     result={sessionId,configOptions:[{id:'model',currentValue:value,options:[{value}]}]};
   }
@@ -62,7 +64,7 @@ for await (const line of (await import('node:readline')).createInterface({input:
     const state=await call('world_state');
     if (state.content[0].text!==JSON.stringify({empty:true})) throw Error();
     if (await call('world_action',sessionId,{token:'extra'})) throw Error();
-    const action=await call('world_action');
+    const action=mode==='group'?await call('world_preview',sessionId,{objects:JSON.parse(process.env.GROUP)}):await call('world_action');
     if (!action || /apply|worldId|token|ownerId/.test(action.content[0].text) || await call('world_action')) throw Error();
     result={stopReason:'end_turn'};
   }
@@ -73,7 +75,7 @@ function fixture(mode='',started=()=>{}) {
   return async config=>{
     const cwd=os.tmpdir();
     const child=spawn(process.execPath,['--input-type=module','-e',agent,mode],{
-      cwd,env:{OPENCODE_CONFIG_CONTENT:JSON.stringify(config)},stdio:['pipe','pipe','ignore']});
+      cwd,env:{OPENCODE_CONFIG_CONTENT:JSON.stringify(config),GROUP:JSON.stringify(objects)},stdio:['pipe','pipe','ignore']});
     child.stdout.once('data',started);
     return {child,cwd,cleanup:()=>assert.ok(child.exitCode!==null || child.signalCode)};
   };
@@ -164,6 +166,139 @@ test('fallback, permission request, Stop, stale scene and viewer fail closed',as
   assert.equal((await viewer.state()).objects.length,0);
 });
 
+const objects=[{objectType:'block',position:{x:4,y:1,z:4},size:{x:1,y:2,z:1},color:'#224488'},
+  {objectType:'block',position:{x:4,y:2.5,z:4},size:{x:4,y:1,z:2},color:'#775533'}];
+const brief='Build a small blue workshop with bench';
+
+async function workshopGame(game,lab,lose=false) {
+  const data=new Map(),posts=[],meshes=new Set(),handlers={};
+  const localStorage={getItem:key=>data.get(key)??null,setItem:(key,value)=>data.set(key,value),removeItem:key=>data.delete(key)};
+  const source=await readFile(new URL('../src/main.mjs',import.meta.url),'utf8');
+  const {url:localUrl,token:localToken}=game.connection;
+  const ipc={handle:(key,fn)=>{handlers[key]=fn;},lab,bridge:null,localUrl,localToken,fetch,AbortSignal,serverUrl:value=>value};
+  for(const [from,to] of [['opencode:lab','settings:load'],['world:request','codex:disconnect']])
+    runInNewContext(source.slice(source.indexOf("handle('"+from+"'"),source.indexOf("handle('"+to+"'")),ipc);
+  async function request(path,method='GET',body) {
+    if(path.endsWith('/apply')) posts.push(structuredClone(body));
+    const result=await handlers['world:request']({serverUrl:game.connection.url,token:localToken,path,method,body});
+    if(lose && posts.length===1 && path.endsWith('/apply')) throw Error('lost after commit');
+    return result;
+  }
+  const project=await request('/projects','POST',{goal:'PRIVATE_GOAL',criteria:['PRIVATE_A','PRIVATE_B'],siteNotes:'PRIVATE_NOTE'});
+  const other=await request('/projects','POST',{goal:'Other',criteria:['Other']});
+  async function open() {
+    const h=rendererHarness();
+    Object.assign(h.context,{localStorage,request,worldState:await game.state(),connected:false,busy:false,
+      settings:{serverUrl:localUrl,token:localToken},updateAgentBuildPreviewControls(){},
+      scene:{remove:m=>meshes.delete(m)},disposeGroup(){},buildGhost:mesh=>{meshes.add(mesh);return {mesh};},
+      bridge:{openCode:(action,value)=>handlers['opencode:lab'](action,structuredClone(value))}});
+    h.load('const personalProjectIdPattern=','const positionKeyCoordinate');
+    await h.run('syncPersonalProjectContext(worldState)');
+    h.load('function setupOpenCode()', 'try { initScene();');
+    h.run('resetOpenCode=setupOpenCode()');
+    return h;
+  }
+  const h=await open(),el=h.element;
+  function select(id) {
+    el('personal-project-select').value=id;
+    el('personal-project-select').listeners.change();
+  }
+  select(project.id);
+  const target={ownerId:'local-player',projectId:project.id,projectRevision:project.revision,
+    criterionIndex:1,worldId:project.worldId,catalogVersion:h.context.worldState.catalogVersion,revision:h.context.worldState.revision};
+  async function propose() {
+    el('oc-task').value=brief;el('oc-task').oninput();
+    el('oc-criterion').value='1';el('oc-criterion').onchange();
+    assert.equal(el('oc-send').disabled,true);
+    el('oc-consent').checked=true;el('oc-consent').onchange();
+    assert.equal(el('oc-send').disabled,false);
+    await el('oc-send').onclick();
+    assert.equal(el('oc-apply').hidden,false,el('oc-status').textContent);
+    assert.deepEqual([...meshes],objects);
+    assert.equal((await game.state()).objects.length,0);
+    assert.equal((await request('/projects')).projects[0].operations.length,0);
+    assert.equal(posts.length,0);
+  }
+  async function apply() {
+    const pending=el('oc-apply').onclick();
+    await el('oc-apply').onclick();
+    await pending;
+    assert.equal(posts.length,1,el('oc-status').textContent);
+    assert.equal(posts[0].criterionIndex,1);
+    assert.equal(meshes.size,0);
+    assert.equal(Boolean(h.run('readPendingPersonalProjectApply()')),lose);
+    await game.restart();
+    const next=await open();
+    assert.equal(next.run('readPendingPersonalProjectApply()'),null);
+    assert.equal(next.element('personal-project-select').value,project.id);
+    const saved=(await request('/projects')).projects.find(p=>p.id===project.id);
+    assert.equal(saved.operations.length,1);
+    const [receipt]=saved.operations;
+    assert.equal(receipt.id,posts[0].operationId);
+    assert.equal(receipt.criterionIndex,1);
+    const state=await game.state();
+    assert.deepEqual(receipt.objectIds,state.objects.map(o=>o.id));
+    assert.deepEqual(state.objects.map(({type,position,size,color,ownerId})=>{
+      assert.equal(ownerId,'local-player');return {objectType:type,position,size,color};
+    }),objects);
+    assert.equal(posts.length,1);
+  }
+  return {h,el,project,other,posts,select,propose,apply,target};
+}
+
+test('workshop refuses private input, wrong binding and stopped previews',async t=>{
+  const game=await world(t);
+  const lab=createLab(game.connection,fixture('group'));
+  const {target}=await workshopGame(game,lab);
+  for(const task of ['workshop PRIVATE_GOAL','/run workshop','workshop alice@example.com'])
+    await assert.rejects(lab.start(true,{task,target}));
+  for(const change of [{ownerId:'other'},{worldId:'foreign'},{projectRevision:7},{criterionIndex:10},{revision:42}])
+    await assert.rejects(lab.start(true,{task:brief,target:{...target,...change}}));
+  const old=await lab.start(true,{task:brief,target});
+  await assert.rejects(lab.decide(old.id,'apply'));
+  await assert.rejects(lab.decide(old.id,'project',{...target,criterionIndex:0}));
+  await assert.rejects(lab.decide(old.id,'project',target));
+  const stopped=await lab.start(true,{task:brief,target});
+  lab.stop();
+  await assert.rejects(lab.decide(stopped.id,'project',target));
+});
+
+// Give independent cases their own world and token to respect the 40 requests/s limit.
+test('workshop cancellation and changing projects discard the preview',async t=>{
+  const game=await world(t);
+  const {el,select,project,other,posts,propose}=await workshopGame(game,createLab(game.connection,fixture('group')));
+  await propose();
+  await el('oc-cancel').onclick();
+  await el('oc-apply').onclick();
+  await propose();
+  select(other.id);select(project.id);
+  assert.equal(el('oc-apply').hidden,true);
+  await el('oc-apply').onclick();
+  assert.equal(posts.length,0);
+});
+
+test('switching projects during approval discards the late result; lost receipt recovers after restart',async t=>{
+  const game=await world(t);
+  const {h,el,select,project,other,posts,propose,apply}=await workshopGame(game,createLab(game.connection,fixture('group')),true);
+  await propose();
+  const invoke=h.context.bridge.openCode;
+  const released=Promise.withResolvers(),started=Promise.withResolvers();
+  h.context.bridge.openCode=async(action,value)=>{
+    const result=await invoke(action,value);
+    if(action==='project'){started.resolve();await released.promise;}
+    return result;
+  };
+  const approving=el('oc-apply').onclick();
+  try {
+    await Promise.race([started.promise,approving.then(()=>{throw Error('No project proposal');})]);
+    select(other.id);select(project.id);
+  } finally {released.resolve();await approving;h.context.bridge.openCode=invoke;}
+  assert.equal(posts.length,0);
+  assert.equal(h.run('readPendingPersonalProjectApply()'),null);
+  await propose();
+  await apply();
+});
+
 test('Windows Actions: pinned ACP with a loopback-only provider, no title or fallback', {
   skip:process.platform!=='win32' || process.env.GITHUB_ACTIONS!=='true',timeout:180000
 },async t=>{
@@ -178,21 +313,24 @@ test('Windows Actions: pinned ACP with a loopback-only provider, no title or fal
   assert.equal(zip.status,200);
   await writeFile(path.join(root,'opencode-windows-x64.zip'),new Uint8Array(await zip.arrayBuffer()));
   const requests=[];
+  let group=false,privateLeak=false,briefSeen=false;
   const provider=createServer(async(req,res)=>{
     let raw='';
     for await(const chunk of req) raw+=chunk;
     const body=JSON.parse(raw);
     const names=body.tools?.map(tool=>tool.function.name).sort();
     requests.push({path:req.url,model:body.model,names});
+    privateLeak ||= /PRIVATE_|local-player/.test(raw);
+    briefSeen ||= raw.includes(brief.toLowerCase());
     const index=requests.length;
-    const name=['tus_world_state','tus_world_action'][index-1];
+    const name=['tus_world_state',group?'tus_world_preview':'tus_world_action'][index-1];
     const send=(delta,finish_reason=null)=>res.write('data: '+JSON.stringify({
       id:'chatcmpl-'+index,object:'chat.completion.chunk',created:1720000000,model:'fixture',
       choices:[{index:0,delta,finish_reason}]
     })+'\n\n');
     res.writeHead(200,{'content-type':'text/event-stream'});
     send({role:'assistant'});
-    if (name) send({tool_calls:[{index:0,id:'call_'+index,type:'function',function:{name,arguments:'{}'}}]});
+    if (name) send({tool_calls:[{index:0,id:'call_'+index,type:'function',function:{name,arguments:name==='tus_world_preview'?JSON.stringify({objects}):'{}'}}]});
     else send({content:'Preview ready.'});
     send({},name?'tool_calls':'stop');
     res.end('data: [DONE]\n\n');
@@ -200,14 +338,15 @@ test('Windows Actions: pinned ACP with a loopback-only provider, no title or fal
   await new Promise(resolve=>provider.listen(0,'127.0.0.1',resolve));
   t.after(()=>{provider.close();provider.closeAllConnections();});
   const {connection,state}=await world(t);
-  const lab=createLab(connection,(config,signal)=>{
+  const launch=(config,signal)=>{
     config.model='lab/fixture';
     config.providers={lab:{package:'@opencode/ai/providers/openai-compatible',
       settings:{baseURL:'http://127.0.0.1:'+provider.address().port+'/v1',apiKey:'synthetic'},
       models:{fixture:{capabilities:{tools:true}}}}};
     for (const rule of config.policies) if (rule.resource==='opencode') rule.resource='lab';
     return launchWindows(directory,config,signal);
-  },'lab/fixture');
+  };
+  const lab=createLab(connection,launch,'lab/fixture');
   const ancestor=path.join(root,'AGENTS.md');
   await writeFile(ancestor,'Synthetic refusal fixture');
   await assert.rejects(lab.start(true),/lab unavailable/);
@@ -219,4 +358,14 @@ test('Windows Actions: pinned ACP with a loopback-only provider, no title or fal
     names:['tus_world_action','tus_world_state']}));
   const id=await lab.decide(preview.id,'apply');
   assert.equal((await state()).objects[0].id,id);
+
+  requests.length=0;group=true;
+  const game=await world(t);
+  const workshop=await workshopGame(game,createLab(game.connection,launch,'lab/fixture'));
+  await workshop.propose();
+  assert.equal(privateLeak,false);
+  assert.equal(briefSeen,true);
+  assert.deepEqual(requests,Array(3).fill({path:'/v1/chat/completions',model:'fixture',
+    names:['tus_world_preview','tus_world_state']}));
+  await workshop.apply();
 });

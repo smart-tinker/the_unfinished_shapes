@@ -14,12 +14,32 @@ Codex stays the normal agent. OpenCode has no history import, Native Goal or res
 3. Open **OpenCode · synthetic lab** in the workshop. Only with authorization to use
    external Big Pickle, review the warning, confirm and click **Request blue block**.
    One ACP prompt can involve several provider calls, including retries. The model receives
-   a fixed instruction, synthetic scene/tool results and OpenCode environment metadata.
+   a fixed block instruction or normalized workshop brief, synthetic scene/tool results and OpenCode environment metadata.
    Stop discards the turn. It cannot recall data already transmitted.
 4. Check the translucent preview, then Cancel (zero objects) or Apply (one blue cube).
    The client sends the exact server proposal once. Check the world after an unknown outcome.
    To inspect a saved result reopen the same profile. The lab is disabled on reused profiles.
    Dispose of the synthetic machine after the exercise, including any interrupted run directories.
+
+## A workshop for a personal project
+
+Use a fresh empty lab as above. Create or select an active personal project, then enter a
+synthetic brief and choose a criterion in the OpenCode panel. For example, try “Build a small
+wooden workshop with bench and shelves” or “Построй мастерскую с крышей и верстаком”.
+Use 2–20 game words, including workshop, мастерская or мастерскую. The client accepts only
+the listed vocabulary below, ignores spacing and simple punctuation and sends lowercase words.
+It never includes the project goal, notes, criterion text, player or project IDs in the brief.
+
+- English: build make a small wide tall open red blue green brown white wooden workshop with
+  and roof walls floor posts shelves bench workbench table windows entrance
+- Russian: построй сделай маленькую открытую красную синюю зелёную деревянную мастерскую
+  мастерская с и крышей стенами полом окнами входом полками столом верстаком
+
+Consent and request the preview explicitly. Only world_state and world_preview are available
+to this turn. Review all 2–12 blocks in 3D, then cancel or apply the complete group to the
+selected criterion. A changed project or stale scene requires another preview. After an
+interruption reopen the same profile and check Personal projects. Refresh receipts first.
+Use Resume only to submit the saved operation again if the result remains unknown.
 
 Actions uses a local controlled provider with the pinned Windows CLI. This checks the adapter,
 not availability, privacy practices or tool quality of the live external model.

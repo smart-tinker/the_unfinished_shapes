@@ -1287,6 +1287,7 @@ function applySelection(ids, primary = null, fromPoll = false) {
 function renderWorld(state, movementVersion = localMovementVersion) {
   if (state.revision < latestStateRevision) return;
   latestStateRevision = state.revision; worldState = state; worldRevision = state.revision;
+  if(typeof syncOpenCodeProject==='function')syncOpenCodeProject();
   const firstState = meId !== state.me.id, savedPlayer = state.players.find(p => p.id === state.me.id);
   if (savedPlayer && movementVersion === localMovementVersion && !moveRunning && (firstState || positionKey(playerPosition) === lastPosition)) { playerPosition = { ...savedPlayer.position }; playerVelocityY = savedPlayer.velocityY ?? 0; lastPosition = positionKey(savedPlayer.position); }
   const accessChanged = meId !== state.me.id || role !== state.me.role;
@@ -1653,6 +1654,7 @@ function renderPersonalProjects(){
     $('personal-project-criteria-display').replaceChildren();$('personal-project-progress').textContent='';$('personal-project-waiting').textContent='';
   }
   const pending=readPendingPersonalProjectApply(),resume=$('personal-project-resume-apply');
+  if(typeof syncOpenCodeProject==='function')syncOpenCodeProject();
   renderLampSteps(selected,pending);
   const pendingForSelected=Boolean(selected&&pending&&!pending.invalid&&pending.projectId===selected.id);
   if(selected&&pending?.invalid)$('personal-project-progress').textContent+=' Recovery data is unavailable; inspect the world before another Apply.';
@@ -3391,15 +3393,38 @@ function codexEvent(event) {
 function setupOpenCode() {
   const consent=$('oc-consent'), send=$('oc-send'), stop=$('oc-stop');
   const apply=$('oc-apply'), cancel=$('oc-cancel'), status=$('oc-status');
-  let preview, mesh, generation=0, attempted=false;
+  const task=$('oc-task'), criterion=$('oc-criterion');
+  let preview, target, generation=0, attempted=false, selection;
+  const meshes=[];
   $('oc-lab').hidden=false;
+
+  function binding() {
+    const project=personalProjects.find(p=>p.id===selectedPersonalProjectId);
+    const index=Number(criterion.value);
+    if (!project || project.status!=='active' || personalProjectsLoading || personalProjectMutation ||
+        readPendingPersonalProjectApply() || !criterion.value || !Number.isSafeInteger(index) ||
+        index<0 || index>=project.criteria.length || worldState?.objects?.length!==0 ||
+        !personalProjectContextIsCurrent(project.ownerId,project.worldId,worldConnectionGeneration) ||
+        project.ownerId!==worldState.me?.id || project.worldId!==worldState.worldId) return null;
+    return {ownerId:project.ownerId,worldId:project.worldId,projectId:project.id,projectRevision:project.revision,
+      criterionIndex:index,revision:worldState.revision,catalogVersion:worldState.catalogVersion};
+  }
+  function valid() {
+    return target && JSON.stringify(binding())===JSON.stringify(target);
+  }
+  function enable() {
+    const group=Boolean(task.value.trim());
+    criterion.hidden=!group;
+    send.textContent=group?'Request workshop preview':'Request blue block at (3, 1, 4)';
+    send.disabled=attempted || !consent.checked || consent.disabled || (group && !binding());
+  }
   function reset(message) {
     generation++;
-    if (mesh) { scene.remove(mesh); disposeGroup(mesh); }
-    mesh=preview=null;
+    for (const mesh of meshes.splice(0)) { scene.remove(mesh); disposeGroup(mesh); }
+    preview=target=null;
     apply.hidden=cancel.hidden=stop.hidden=true;
     consent.checked=false;
-    consent.disabled=attempted;
+    task.disabled=criterion.disabled=consent.disabled=attempted;
     send.disabled=true;
     status.textContent=message;
   }
@@ -3407,34 +3432,85 @@ function setupOpenCode() {
     reset('Request discarded. No Apply sent.');
     void bridge.openCode('stop');
   }
-  consent.onchange=()=>{send.disabled=!consent.checked;};
+  syncOpenCodeProject=()=>{
+    if (attempted) return;
+    const project=personalProjects.find(p=>p.id===selectedPersonalProjectId && p.status==='active');
+    const key=JSON.stringify([project?.id,project?.revision,project?.criteria]);
+    if (key!==selection) {
+      selection=key;
+      const option=(value,text)=>{const item=document.createElement('option');item.value=value;item.textContent=text;return item;};
+      criterion.replaceChildren(option('',project?'Choose a project criterion':'Select an active personal project first'),
+        ...(project?.criteria||[]).map((text,i)=>option(String(i),(i+1)+'. '+text)));
+      criterion.value='';
+      if (!consent.disabled) consent.checked=false;
+    }
+    if (target && !valid()) abort();
+    enable();
+  };
+  if (typeof personalProjects!=='undefined') syncOpenCodeProject();
+  task.oninput=criterion.onchange=()=>{consent.checked=false;enable();};
+  consent.onchange=enable;
   stop.onclick=abort;
   send.onclick=async()=>{
-    if (attempted || !consent.checked || send.disabled) return;
+    if (attempted || !consent.checked || send.disabled || consent.disabled) return;
+    const brief=task.value.trim();
+    target=brief?binding():null;
+    if (brief && !target) return;
     const request=++generation;
-    send.disabled=consent.disabled=true;
+    task.disabled=criterion.disabled=send.disabled=consent.disabled=true;
     stop.hidden=false;
     status.textContent='Checking isolation and requesting preview…';
     try {
-      const result=await bridge.openCode('start',{consent:true,url:settings.serverUrl,token:settings.token});
+      const result=await bridge.openCode('start',{consent:true,url:settings.serverUrl,token:settings.token,
+        ...(target?{workshop:{target,task:brief}}:{})});
       if (generation!==request) return;
-      mesh=buildGhost(result.preview,'opencode-preview').mesh;
+      if (target && !valid()) return abort();
+      const designs=target?result.preview:[result.preview];
+      for (const design of designs) meshes.push(buildGhost(design,'opencode-preview-'+meshes.length).mesh);
       preview=result.id;
       stop.hidden=true;
       apply.hidden=cancel.hidden=false;
-      status.textContent='Blue cube, side 2 at (3, 1, 4). Preview only.';
+      apply.textContent=target?'Apply full workshop to criterion '+(target.criterionIndex+1):'Apply block';
+      status.textContent=target?designs.length+' blocks. Preview only.':'Blue cube, side 2 at (3, 1, 4). Preview only.';
     } catch {
       if (generation!==request) return;
       abort();
-      status.textContent='No preview. Check the pinned archive, isolation, empty local world, Codex disconnect and model availability.';
+      status.textContent='No preview. Check the workshop vocabulary, pinned archive, isolation, empty local world, Codex disconnect and model availability.';
     }
   };
+  async function approveGroup(id) {
+    if (!valid()) return abort();
+    const request=generation;
+    preview=null;
+    cancel.hidden=apply.hidden=true;
+    stop.hidden=false;
+    status.textContent='Checking project and preview…';
+    try {
+      const pending=await bridge.openCode('project',{id,target,url:settings.serverUrl,token:settings.token});
+      if (request!==generation) return;
+      if (!valid() || pending.projectId!==target.projectId || pending.criterionIndex!==target.criterionIndex ||
+          pending.body.catalogVersion!==target.catalogVersion || pending.body.actions.length!==meshes.length ||
+          !validPendingPersonalProjectApply(pending,target.ownerId,target.worldId)) return abort();
+      const pendingOwner=target.ownerId;
+      savePendingPersonalProjectApply(target.ownerId,target.worldId,pending);
+      attempted=true;
+      reset('Submitting the entire local workshop once. See Personal projects for the receipt.');
+      await submitPendingPersonalProjectApply(pending);
+      status.textContent=readPendingPersonalProjectApply(pendingOwner,pending.body.worldId)
+        ?'Workshop Apply unconfirmed. Refresh Personal projects or resume the same Apply.'
+        :'Check the local project for its workshop receipt.';
+      await poll();
+    } catch {
+      if (!attempted && request===generation) abort();
+    }
+  }
   async function decide(decision) {
     if (!preview) return;
+    if (target && decision==='apply') return approveGroup(preview);
     const id=preview;
     attempted=decision==='apply';
     reset(attempted?'Applying once in the local lab…':'Cancelling…');
-    consent.disabled=true;
+    task.disabled=criterion.disabled=consent.disabled=true;
     const request=generation;
     try {
       const object=await bridge.openCode(decision,{id,url:settings.serverUrl,token:settings.token});
@@ -3448,6 +3524,7 @@ function setupOpenCode() {
   cancel.onclick=()=>decide('cancel');
   return ()=>{ if (!attempted && (!stop.hidden || preview)) abort(); };
 }
+var syncOpenCodeProject;
 let resetOpenCode;
 try { initScene(); } catch (error) { $('scene-error').hidden = false; $('scene-error').textContent = `3D rendering unavailable: ${error.message}. Check hardware acceleration and restart.`; }
 if (!bridge) { feedback('Open this app through its desktop launcher.', true); $('settings-open').disabled = true; }
