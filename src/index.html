@@ -11,7 +11,11 @@
 <header class="topbar"><div class="brand"><span class="mark">◈</span><div><strong>THE UNFINISHED SHAPES</strong><small>A WORLD, STILL BECOMING</small></div></div><div class="top-actions"><span id="connection" class="connection">Connecting</span><span id="build-version" class="version" aria-label="Application build identity" title="Loading build metadata">Build unknown</span><button id="fullscreen-toggle" class="quiet" type="button" aria-pressed="false" title="Enter full screen (F11)">Full screen</button><span id="fullscreen-status" class="sr-only" role="status" aria-live="polite"></span><button id="updates-notice" class="quiet" type="button" data-startup-check-state="pending" hidden aria-live="polite">Update available</button><button id="settings-open" class="quiet">Settings</button></div></header>
 <aside class="build-panel panel"><details id="oc-lab" hidden>
 <summary>OpenCode · synthetic lab</summary>
-<p>External model Big Pickle receives a fixed request, tool results and environment metadata. The provider may retain data or use it for training. No Native Goal. Disconnect Codex first.</p>
+<p>External model Big Pickle receives your synthetic workshop brief or the fixed block request, tool results and environment metadata. The provider may retain data or use it for training. No Native Goal. Disconnect Codex first.</p>
+<label>Workshop brief (optional)
+<input id="oc-task" type="text" maxlength="160" autocomplete="off" spellcheck="false" placeholder="Small workshop with bench and shelves" aria-describedby="oc-help"></label>
+<p id="oc-help">Synthetic game words only. No names, private data or secrets. Leave blank for one blue block. For a workshop, select a personal project first. Try “Blue workshop with roof and table” or “Мастерская с верстаком и полками”.</p>
+<select id="oc-criterion" hidden aria-label="Local project criterion for the full workshop"></select>
 <label><input id="oc-consent" type="checkbox"> I confirm a clean synthetic Windows environment, empty local scene and no personal data. Send to Big Pickle.</label>
 <button type="button" id="oc-send" disabled>Request blue block at (3, 1, 4)</button>
 <button type="button" id="oc-stop" hidden>Stop</button>

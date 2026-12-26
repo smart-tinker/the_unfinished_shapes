@@ -154,8 +154,8 @@ app.whenReady().then(async()=>{
     if (!lab) throw new Error('Synthetic profile required.');
     if (action==='stop') return lab.stop();
     if (bridge || value?.url!==localUrl || value?.token!==localToken) throw new Error('Local lab only.');
-    if (action==='start') return lab.start(value.consent);
-    return lab.decide(value.id,action);
+    if (action==='start') return lab.start(value.consent,value.workshop);
+    return lab.decide(value.id,action,value.target);
   });
   handle('settings:load', async()=>{const current=await settings();return {...current,serverUrl:current.serverUrl||localUrl,token:current.serverUrl?'':localToken};});
   handle('settings:save', async(s)=>{ stopLab(); const clean={...s,serverUrl:serverUrl(s.serverUrl||localUrl) === localUrl ? '' : serverUrl(s.serverUrl)}; await saveSettings(app.getPath('userData'),clean); });

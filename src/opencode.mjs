@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { createServer } from 'node:http';
 import { createInterface } from 'node:readline';
 import { isDeepStrictEqual } from 'node:util';
-import { executeGameTool } from './game-tools.mjs';
+import { createGameToolSession, executeGameTool } from './game-tools.mjs';
 
 const model = 'opencode/big-pickle';
 const input = {position:{x:3,y:1,z:4},size:{x:2,y:2,z:2},color:'#3366cc'};
@@ -11,28 +11,63 @@ const tools = [
   {name:'world_action',description:'Preview the requested blue block at (3,1,4), size 2. Never builds.'}
 ].map(tool=>({...tool,inputSchema:{type:'object',properties:{},additionalProperties:false}}));
 
+const vector={type:'object',additionalProperties:false,required:['x','y','z'],
+  properties:{x:{type:'number'},y:{type:'number'},z:{type:'number'}}};
+const workshopTools=[tools[0],{
+  name:'world_preview',description:'Preview one complete workshop of 2–12 blocks, near the origin. Hex colors. No writes.',
+  inputSchema:{type:'object',additionalProperties:false,required:['objects'],properties:{
+    objects:{type:'array',minItems:2,maxItems:12,items:{type:'object',additionalProperties:false,
+      required:['objectType','position','size','color'],properties:{
+        objectType:{type:'string',enum:['block']},position:vector,size:vector,color:{type:'string'}
+      }}}
+  }}
+}];
+
+// Reconstruct a brief from game vocabulary. Never forward free text, project fields or IDs.
+const vocabulary=new Set(('build make a small wide tall open red blue green brown white wooden workshop with and roof walls floor posts shelves bench workbench table windows entrance '+
+  'построй сделай маленькую открытую красную синюю зелёную деревянную мастерскую мастерская с и крышей стенами полом окнами входом полками столом верстаком').split(' '));
+function workshopPrompt(task) {
+  requireLab(typeof task==='string' && task.length<=160);
+  const words=task.trim().toLowerCase().split(/[ .,!?]+/).filter(Boolean);
+  requireLab(words.length>=2 && words.length<=20 && words.every(word=>vocabulary.has(word)) &&
+    words.some(word=>['workshop','мастерскую','мастерская'].includes(word)));
+  return 'Synthetic design brief: '+words.join(' ')+'. Call tus_world_state first, then tus_world_preview once with the entire design. '+
+    'Use 2 to 12 distinct blocks, centers within 20 units of origin, above ground, dimensions 0.25 to 12, #rrggbb colors. Finish after preview.';
+}
+
+async function workshopPreview(session,threadId,args) {
+  requireLab(Array.isArray(args?.objects) && args.objects.length>=2 && args.objects.length<=12);
+  const result=await session.execute({threadId,name:'world_preview',arguments:args});
+  requireLab(result.success);
+  const {objects}=JSON.parse(result.contentItems[0].text);
+  requireLab(objects.every(o=>o.objectType==='block' && o.position.y>=o.size.y/2 &&
+    Object.values(o.position).every(n=>Math.abs(n)<=20) && Object.values(o.size).every(n=>n<=12)) &&
+    new Set(objects.map(o=>[o.position.x,o.position.y,o.position.z].join(','))).size===objects.length);
+  return objects;
+}
+
 function requireLab(ok) {
   if (!ok) throw new Error('OpenCode lab request refused.');
 }
 
-export function labConfig(url, authorization) {
+export function labConfig(url, authorization, allowed=tools) {
   const allow = (action,resource)=>({action,resource,effect:'allow'});
   const deny = action=>({action,resource:'*',effect:'deny'});
   return {
     model, warming:false, snapshots:false, automations:false,
     agents:{title:{disabled:true}},
     mcp:{servers:{tus:{type:'remote',protocol:'legacy',url,headers:{Authorization:authorization},oauth:false,codemode:false}}},
-    permissions:[deny('*'),...tools.map(t=>allow('tus_'+t.name,'*'))],
+    permissions:[deny('*'),...allowed.map(t=>allow('tus_'+t.name,'*'))],
     policies:[
       ...['tool.use','provider.use','mcp.use','plugin.use','skill.use','integration.connect',
         'integration.use','websearch.use','experimental.server.pair','experimental.permission.save'].map(deny),
       allow('provider.use','opencode'),allow('integration.use','opencode'),allow('mcp.use','tus'),
-      ...tools.map(t=>allow('tool.use','tus_'+t.name+':*'))
+      ...allowed.map(t=>allow('tool.use','tus_'+t.name+':*'))
     ]
   };
 }
 
-async function listenMcp(call) {
+async function listenMcp(tools,call) {
   const authorization = 'Bearer '+randomUUID();
   const server = createServer(async (req,res)=>{
     try {
@@ -61,7 +96,7 @@ async function listenMcp(call) {
   });
   const address=()=>'127.0.0.1:'+server.address().port;
   await new Promise((resolve,reject)=>server.once('error',reject).listen(0,'127.0.0.1',resolve));
-  return {config:labConfig('http://'+address()+'/mcp',authorization),
+  return {config:labConfig('http://'+address()+'/mcp',authorization,tools),
     close(){server.close();server.closeAllConnections();}};
 }
 
@@ -114,7 +149,7 @@ async function prompt({child,cwd}, turn, signal, expected) {
     requireLab(typeof session.sessionId==='string' && session.sessionId.length>0);
     turn.sessionId=session.sessionId;
     const result=await rpc(3,'session/prompt',{sessionId:session.sessionId,prompt:[{type:'text',
-      text:'Call tus_world_state first, then tus_world_action once, both with empty arguments, to preview the blue block at (3,1,4). Finish immediately after preview.'}]});
+      text:turn.brief ?? 'Call tus_world_state first, then tus_world_action once, both with empty arguments, to preview the blue block at (3,1,4). Finish immediately after preview.'}]});
     requireLab(result.stopReason==='end_turn' && turn.proposal);
   } finally {
     signal.removeEventListener('abort',stop);
@@ -139,25 +174,51 @@ export function createLab(connection, launch, expected=model) {
     const state=await read('world_state');
     requireLab(state.me.id==='local-player' && state.objects.length===0 &&
       state.onlinePlayerIds.every(id=>id==='local-player'));
-    return {worldId:state.worldId,catalogVersion:state.catalogVersion,revision:state.revision};
+    return {worldId:state.worldId,catalogVersion:state.catalogVersion,revision:state.revision,role:state.me.role};
   }
-  async function start(consent) {
+  async function checkProject(turn) {
+    const t=turn.target;
+    requireLab(['admin','builder'].includes(turn.state.role) && t.ownerId==='local-player' && t.worldId===turn.state.worldId &&
+      t.catalogVersion===turn.state.catalogVersion && t.revision===turn.state.revision);
+    const response=await fetch(connection.url+'/projects',{redirect:'error',signal:AbortSignal.timeout(5000),
+      headers:{Authorization:'Bearer '+connection.token}});
+    requireLab(response.ok);
+    const project=(await response.json()).projects.find(p=>p.id===t.projectId);
+    requireLab(project?.status==='active' && project.worldId===t.worldId && project.ownerId===t.ownerId &&
+      project.revision===t.projectRevision && Number.isSafeInteger(t.criterionIndex) &&
+      t.criterionIndex>=0 && t.criterionIndex<project.criteria.length);
+  }
+  async function start(consent,workshop) {
     requireLab(consent===true && !current && !submitted);
     const turn=current={controller:new AbortController()};
     const signal=AbortSignal.any([turn.controller.signal,AbortSignal.timeout(90000)]);
     let mcp,process,success=false;
     try {
       turn.state=await empty();
-      mcp=await listenMcp(async ({name,arguments:args,_meta})=>{
+      if (workshop!==undefined) {
+        turn.brief=workshopPrompt(workshop.task);
+        turn.target=structuredClone(workshop.target);
+        await checkProject(turn);
+        turn.session=createGameToolSession(connection);
+      }
+      mcp=await listenMcp(turn.target?workshopTools:tools,async ({name,arguments:args,_meta})=>{
         signal.throwIfAborted();
         requireLab(turn.sessionId && turn.sessionId===_meta?.['ai.opencode/sessionID'] &&
-          isDeepStrictEqual(args,{}) && !turn.requested);
+          !turn.requested);
         if (name==='world_state') {
+          requireLab(isDeepStrictEqual(args,{}));
           requireLab(isDeepStrictEqual(turn.state,await empty()));
           turn.seen=true;
           return {empty:true};
         }
-        requireLab(name==='world_action' && turn.seen);
+        if (turn.target) {
+          requireLab(name==='world_preview' && turn.seen);
+          turn.requested=true;
+          const objects=await workshopPreview(turn.session,turn.sessionId,args);
+          turn.proposal={preview:objects};
+          return {preview:objects};
+        }
+        requireLab(name==='world_action' && turn.seen && isDeepStrictEqual(args,{}));
         turn.requested=true;
         const catalog=await read('world_catalog');
         const {worldId,catalogVersion}=turn.state;
@@ -175,8 +236,10 @@ export function createLab(connection, launch, expected=model) {
       process=await launch(mcp.config,signal);
       await prompt(process,turn,signal,expected);
       requireLab(isDeepStrictEqual(turn.state,await empty()));
+      if (turn.target) await checkProject(turn);
       success=true;
     } finally {
+      turn.session?.clear();
       mcp?.close();
       try { await process?.cleanup(); }
       catch (error) { current=null; throw error; }
@@ -190,13 +253,23 @@ export function createLab(connection, launch, expected=model) {
     current?.controller.abort();
     if (current?.ready) current=null;
   }
-  async function decide(id,decision) {
+  async function decide(id,decision,target) {
     const turn=current;
-    requireLab(turn?.ready && turn.ready===id && ['cancel','apply'].includes(decision));
+    requireLab(turn?.ready && turn.ready===id && ['cancel',turn.target?'project':'apply'].includes(decision));
     turn.ready=null;
     try {
       if (decision==='cancel') return;
       requireLab(isDeepStrictEqual(turn.state,await empty()));
+      if (turn.target) {
+        requireLab(isDeepStrictEqual(target,turn.target));
+        await checkProject(turn);
+        turn.controller.signal.throwIfAborted();
+        // Consume the preview here. Only the existing project flow persists and posts the operation.
+        const {worldId,catalogVersion,criterionIndex,projectId}=turn.target;
+        const actions=turn.proposal.preview.map(({objectType,...input})=>({capabilityId:objectType,action:'build',input}));
+        const operationId=randomUUID();
+        return {projectId,operationId,criterionIndex,body:{operationId,worldId,catalogVersion,criterionIndex,actions}};
+      }
       turn.controller.signal.throwIfAborted();
       // An unknown POST outcome consumes this single-block lab too.
       submitted=true;
