@@ -60,6 +60,7 @@ try {
     if ($Index -eq 0) {
       $knownDetail = [string]$payload.expectedDetails[0]
       if ([string]::Equals($Detail, $knownDetail, [StringComparison]::Ordinal)) { return $true }
+      if ($expected.Length -eq 1) { return $false }
       $prefix = [string]$payload.goalStatusPrefix
       $suffix = '. ' + $knownDetail
       if (-not $Detail.StartsWith($prefix, [StringComparison]::Ordinal) -or
