@@ -3,6 +3,7 @@ param(
   [Parameter(Mandatory=$true)][int]$ProcessId,
   [ValidateSet('STA','MTA')][string]$Apartment = 'MTA',
   [string]$MenuKey,
+  [switch]$KnownWithoutGoal,
   [string]$OwnerWindowHandle,
   [string]$UiaTypeAssemblyDirectory,
   [ValidateSet('initialize','reuse')][string]$UiaTypeAssemblyMode,
@@ -185,6 +186,7 @@ public static class TusWindowLookup {
   private static bool MatchesExpectedPromptDetail(int index, string actual, string[] expectedDetails, string goalStatusPrefix) {
     if (index == 0) {
       if (String.Equals(NormalizePromptText(actual), NormalizePromptText(expectedDetails[0]), StringComparison.Ordinal)) return true;
+      if (expectedDetails.Length == 1) return false;
       string suffix = ". " + expectedDetails[0];
       if (String.IsNullOrEmpty(actual) || !actual.StartsWith(goalStatusPrefix, StringComparison.Ordinal) ||
           !actual.EndsWith(suffix, StringComparison.Ordinal)) return false;
@@ -485,6 +487,11 @@ $expectedDetails = [string[]]@(
   'Codex state could not be confirmed. Keep the game open and reconnect to check the conversation, or quit anyway.'
 )
 $goalStatusPrefix = 'Native Goal status: '
+if ($KnownWithoutGoal) {
+  # Only the connected, goal-free pair is eligible on both reads before the click.
+  $expectedMessages = [string[]]@($expectedMessages[0])
+  $expectedDetails = [string[]]@($expectedDetails[0])
+}
 switch ($Action) {
   { $_ -eq 'keep-open' -or $_ -eq 'quit-anyway' } {
     $buttonName = if ($Action -eq 'keep-open') { 'Keep the game open' } else { 'Quit anyway' }

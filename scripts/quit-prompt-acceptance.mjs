@@ -102,13 +102,14 @@ export function safeUiProcessTermination(error) {
     : typeof error?.signal === 'string' && error.signal ? 'signal' : 'unknown';
 }
 
-async function ui(action, pid, menuKey, apartment = 'MTA', ownerWindowHandle, typeAssemblyDirectory, typeAssemblyMode, typeAssemblyTempRoot) {
+async function ui(action, pid, menuKey, apartment = 'MTA', ownerWindowHandle, typeAssemblyDirectory, typeAssemblyMode, typeAssemblyTempRoot, knownWithoutGoal = false) {
   const startedAt = Date.now();
   const args = [
     '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', automationScript,
     '-Action', action, '-ProcessId', String(pid), '-Apartment', apartment,
   ];
   if (action === 'file-menu-exit') args.push('-MenuKey', menuKey);
+  if (knownWithoutGoal) args.push('-KnownWithoutGoal');
   if (ownerWindowHandle) args.push('-OwnerWindowHandle', ownerWindowHandle);
   if (typeAssemblyDirectory) {
     if (!['initialize', 'reuse'].includes(typeAssemblyMode)) throw new Error('UIA type assembly mode is unavailable.');
@@ -643,6 +644,23 @@ async function assertKnownStatusDetailIsRecognized(app, pid, ownerWindow, runUia
   }
 }
 
+
+export async function withConnectedWindowClose(app, executable, exercise) {
+  const owner = await promptOwnerWindowIdentity(app, executable);
+  const root = tmpdir();
+  const directory = path.join(root, 'tus-uia-' + randomBytes(16).toString('hex'));
+  let mode = 'initialize';
+  try {
+    await exercise(owner.processId, async action => {
+      await app.evaluate(({ BrowserWindow }, id) => BrowserWindow.fromId(id).close(), owner.windowId);
+      const output = await ui(action, owner.processId, undefined, 'MTA', owner.handleHex, directory, mode, root, true);
+      assert.match(output, /^TUS_UIA: exact-foreground-prompt-matched$/m);
+      mode = 'reuse';
+    });
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+}
 
 export async function quitPromptAcceptance(app, page, graphics, expectedExecutable) {
   const launcher = app.process();
