@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { execFile, fork, spawnSync } from 'node:child_process';
+import { execFile, fork } from 'node:child_process';
 import { once } from 'node:events';
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { connect } from 'node:net';
@@ -86,11 +86,22 @@ async function childProcesses(pid) {
 }
 
 // A blocked Electron evaluation, dialog or inherited pipe must not hold the installer job.
-function killTree(child) {
-  if (child.pid && child.exitCode === null && child.signalCode === null) {
-    spawnSync('taskkill.exe', ['/PID', String(child.pid), '/T', '/F'],
-      { stdio: 'ignore', timeout: 10000, windowsHide: true });
+async function cleanupTree(child) {
+  if (!child.pid) return;
+  const pid = child.pid;
+  // Only target a still-live child we launched. Never kill individual PIDs from a snapshot.
+  let failed = false;
+  const before = await childProcesses(pid).catch(() => { failed = true; return []; });
+  if (child.exitCode === null && child.signalCode === null) {
+    try {
+      await run('taskkill.exe', ['/PID', String(pid), '/T', '/F'], { timeout: 10000, windowsHide: true });
+    } catch { failed = true; }
   }
+  const remaining = await childProcesses(pid);
+  for (const id of [pid, ...before.map(p => p.ProcessId)]) {
+    assert.throws(() => process.kill(id, 0), { code: 'ESRCH' });
+  }
+  assert.ok(!failed && remaining.length === 0, 'portable process cleanup was not confirmed');
 }
 
 export async function portableQuitAcceptance(executablePath, work) {
@@ -112,9 +123,13 @@ export async function portableQuitAcceptance(executablePath, work) {
       }),
     ]);
     assert.ok(code === 0 && phase === 'passed', 'Portable quit smoke failed at ' + phase);
+  } catch (error) {
+    clearTimeout(timer);
+    const cleaned = await cleanupTree(worker).then(() => true, () => false);
+    console.log('TUS_PORTABLE_QUIT: worker-cleanup-' + (cleaned ? 'verified' : 'failed'));
+    throw error;
   } finally {
     clearTimeout(timer);
-    killTree(worker);
     if (worker.connected) worker.disconnect();
     worker.unref();
   }
@@ -214,9 +229,14 @@ async function exercisePortableQuit(executablePath, work) {
     mark('check-profiles');
     assert.ok(JSON.stringify(await snapshot(profile)) === JSON.stringify(saved), 'first world and settings preserved');
     assert.ok(JSON.stringify(await snapshot(peer.profile)) === JSON.stringify(peerSaved), 'peer world and settings preserved');
-  } finally {
+  } catch (error) {
     process.send('cleanup-' + currentPhase);
-    for (const child of launched.reverse()) killTree(child);
+    const results = await Promise.allSettled(launched.map(cleanupTree));
+    if (results.some(result => result.status === 'rejected')) {
+      process.send('profile-cleanup-failed');
+      throw new Error('Portable profile cleanup failed', { cause: error });
+    }
+    throw error;
   }
 }
 
