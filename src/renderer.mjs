@@ -3536,6 +3536,16 @@ function setupOpenCode() {
   }
   function show(result) {
     const designs=target?result.preview:[result.preview];
+    if (result.continuable) {
+      // The first group contains only solid blocks. An idle step up would send a move and invalidate its receipt revision.
+      const objects=designs.map(({position,size})=>({type:'block',position,size,blocksMovement:true,supportsPlayer:true}));
+      const idle=movePlayer({objects},{position:playerPosition,velocityY:playerVelocityY},{position:playerPosition,jump:false},1/60);
+      if (idle.position.y!==playerPosition.y) {
+        abort();
+        status.textContent='This workshop would move the player and end continuation. Nothing was built. Conversation closed. A new request needs your consent.';
+        return;
+      }
+    }
     for (const design of designs) {
       const {mesh,lampId}=buildGhost(design,'opencode-preview-'+meshes.length);
       meshes.push(mesh);
