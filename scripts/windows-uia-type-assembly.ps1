@@ -75,13 +75,19 @@ function Add-UiaTypeDefinition {
     [Parameter(Mandatory=$true)][ValidatePattern('^Tus[A-Za-z0-9]{1,64}$')][string]$TypeName,
     [Parameter(Mandatory=$true)][string]$TypeDefinition
   )
-  $assemblyPath = Join-Path $Directory ($TypeName + '.dll')
+  $reader = $TypeName -ceq 'TusUiaReader'
+  $extension = if ($reader) { '.exe' } else { '.dll' }
+  $assemblyPath = Join-Path $Directory ($TypeName + $extension)
   $currentSid = [Security.Principal.WindowsIdentity]::GetCurrent().User
   if ($Mode -eq 'initialize') {
     if ([IO.File]::Exists($assemblyPath) -or [IO.Directory]::Exists($assemblyPath)) {
       throw 'uia-type-assembly-exists'
     }
-    $null = Add-Type -TypeDefinition $TypeDefinition -OutputAssembly $assemblyPath -OutputType Library -PassThru
+    if ($reader) {
+      Add-Type -TypeDefinition $TypeDefinition -ReferencedAssemblies (Get-UiaReaderReferences) -OutputAssembly $assemblyPath -OutputType ConsoleApplication
+    } else {
+      $null = Add-Type -TypeDefinition $TypeDefinition -OutputAssembly $assemblyPath -OutputType Library -PassThru
+    }
     $fileItem = Get-Item -LiteralPath $assemblyPath -Force
     if ($fileItem.PSIsContainer -or
         ($fileItem.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) {
@@ -99,7 +105,8 @@ function Add-UiaTypeDefinition {
     )
     [void]$fileAcl.AddAccessRule($fileRule)
     [IO.File]::SetAccessControl($assemblyPath, $fileAcl)
-  } else {
+  }
+  if ($Mode -eq 'reuse' -or $reader) {
     if (-not [IO.File]::Exists($assemblyPath)) {
       throw 'uia-type-assembly-missing'
     }
@@ -121,6 +128,7 @@ function Add-UiaTypeDefinition {
         $rules[0].IsInherited) {
       throw 'uia-type-assembly-acl'
     }
+    if ($reader) { return $assemblyPath }
     $null = Add-Type -LiteralPath $assemblyPath -PassThru
   }
   if ($null -eq ($TypeName -as [type])) {

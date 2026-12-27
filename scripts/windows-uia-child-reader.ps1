@@ -1,3 +1,160 @@
+$uiaReaderSource = @'
+using System;
+using System.Collections.Generic;
+using System.Text;
+using System.Threading;
+using System.Web.Script.Serialization;
+using System.Windows.Automation;
+
+public static class TusUiaReader
+{
+    public sealed class Payload
+    {
+        public long handle { get; set; }
+        public string[] expectedMessages { get; set; }
+        public string[] expectedDetails { get; set; }
+        public string goalStatusPrefix { get; set; }
+    }
+
+    static void Emit(string token)
+    {
+        Console.WriteLine("TUS_UIA_CHILD: " + token);
+        Console.Out.Flush();
+    }
+
+    public static int Main(string[] args)
+    {
+        int result = 1;
+        try
+        {
+            if (args.Length != 1 || (args[0] != "STA" && args[0] != "MTA")) throw new ArgumentException();
+            var apartment = args[0] == "STA" ? ApartmentState.STA : ApartmentState.MTA;
+            var worker = new Thread(() => {
+                try
+                {
+                    Emit("phase-child-start");
+                    Emit("phase-payload-read-start");
+                    string line = Console.ReadLine();
+                    if (String.IsNullOrWhiteSpace(line)) throw new FormatException();
+                    Emit("phase-payload-read-done");
+                    Emit("phase-payload-parse-start");
+                    Emit("phase-payload-decode-start");
+                    string json = Encoding.Unicode.GetString(Convert.FromBase64String(line));
+                    Emit("phase-payload-decode-done");
+                    Emit("phase-payload-json-start");
+                    Payload payload = Parse(json);
+                    Emit("phase-payload-json-done");
+                    Emit("phase-payload-parse-done");
+                    Emit("phase-addtype-types-start");
+                    System.Reflection.Assembly.Load("UIAutomationTypes, Version=4.0.0.0, Culture=neutral, PublicKeyToken=31bf3856ad364e35");
+                    Emit("phase-addtype-types-done");
+                    Emit("phase-addtype-client-start");
+                    System.Reflection.Assembly.Load("UIAutomationClient, Version=4.0.0.0, Culture=neutral, PublicKeyToken=31bf3856ad364e35");
+                    Emit("phase-addtype-client-done");
+                    Read(payload, apartment);
+                    result = 0;
+                }
+                catch { Console.WriteLine("unavailable"); }
+            });
+            worker.SetApartmentState(apartment);
+            worker.Start();
+            worker.Join();
+        }
+        catch { Console.WriteLine("unavailable"); }
+        return result;
+    }
+
+    public static Payload Parse(string json)
+    {
+        var p = new JavaScriptSerializer().Deserialize<Payload>(json);
+        if (p == null || p.expectedMessages == null || p.expectedDetails == null ||
+            p.expectedMessages.Length != p.expectedDetails.Length || p.expectedMessages.Length < 1 ||
+            p.expectedMessages.Length > 2 || String.IsNullOrEmpty(p.goalStatusPrefix) ||
+            Array.Exists(p.expectedMessages, String.IsNullOrEmpty) || Array.Exists(p.expectedDetails, String.IsNullOrEmpty))
+            throw new FormatException();
+        return p;
+    }
+
+    static void Read(Payload p, ApartmentState apartment)
+    {
+        if (Thread.CurrentThread.GetApartmentState() != apartment) throw new InvalidOperationException();
+        Emit("phase-fromhandle-start");
+        var root = AutomationElement.FromHandle(new IntPtr(p.handle));
+        Emit("phase-fromhandle-done");
+        if (root == null) throw new InvalidOperationException();
+        var walker = TreeWalker.ControlViewWalker;
+        Scan<AutomationElement>(p, cache => walker.GetFirstChild(root, cache),
+            (element, cache) => cache == null ? walker.GetNextSibling(element) : walker.GetNextSibling(element, cache),
+            element => element.Cached.Name);
+    }
+
+    static bool ExpectedDetail(Payload p, int index, string detail)
+    {
+        string exact = p.expectedDetails[index];
+        if (String.Equals(detail, exact, StringComparison.Ordinal)) return true;
+        if (index != 0 || detail == null) return false;
+        string prefix = p.goalStatusPrefix, suffix = ". " + exact;
+        int length = detail.Length - prefix.Length - suffix.Length;
+        return length > 0 && detail.StartsWith(prefix, StringComparison.Ordinal) &&
+            detail.EndsWith(suffix, StringComparison.Ordinal) &&
+            detail.IndexOfAny(new[] { '\r', '\n' }, prefix.Length, length) < 0;
+    }
+
+    public static void Scan<T>(Payload p, Func<CacheRequest,T> first, Func<T,CacheRequest,T> next,
+        Func<T,string> cachedName) where T : class
+    {
+        var cache = new CacheRequest { TreeScope = TreeScope.Element };
+        cache.Add(AutomationElement.NameProperty);
+        var names = new List<string>();
+        Emit("phase-first-child-start");
+        T element = first(cache);
+        Emit("phase-first-child-done");
+        for (int i = 0; element != null && i < 64; i++)
+        {
+            Emit("phase-child-name-start-" + i);
+            names.Add(cachedName(element));
+            Emit("phase-child-name-done-" + i);
+            Emit("phase-next-sibling-start-" + i);
+            element = next(element, i == 63 ? null : cache);
+            Emit("phase-next-sibling-done-" + i);
+        }
+        if (element != null) throw new InvalidOperationException();
+        Emit("phase-scan-complete");
+        for (int i = 0; i < p.expectedMessages.Length; i++)
+        {
+            int message = names.IndexOf(p.expectedMessages[i]);
+            if (message < 0) continue;
+            for (int j = message + 1; j <= message + 8 && j < names.Count; j++)
+            {
+                if (!ExpectedDetail(p, i, names[j])) continue;
+                Emit("matched-" + i);
+                return;
+            }
+        }
+        Emit("mismatch");
+    }
+}
+'@
+
+function Get-UiaReaderReferences {
+  Add-Type -AssemblyName UIAutomationTypes
+  Add-Type -AssemblyName UIAutomationClient
+  Add-Type -AssemblyName WindowsBase
+  Add-Type -AssemblyName System.Web.Extensions
+  'System.dll'
+  'System.Core.dll'
+  [System.Windows.DependencyObject].Assembly.Location
+  [System.Windows.Automation.AutomationElement].Assembly.Location
+  [System.Windows.Automation.AutomationProperty].Assembly.Location
+  [System.Web.Script.Serialization.JavaScriptSerializer].Assembly.Location
+}
+
+function Get-UiaReaderExecutable {
+  param([string]$Directory, [string]$TempRoot, [ValidateSet('initialize','reuse')][string]$Mode)
+  $validated = Initialize-UiaTypeAssemblyDirectory -Directory $Directory -TempRoot $TempRoot -Mode reuse
+  Add-UiaTypeDefinition -Directory $validated -Mode $Mode -TypeName TusUiaReader -TypeDefinition $uiaReaderSource
+}
+
 function Get-UiaPromptBodyResult {
   param(
     [Parameter(Mandatory=$true)][IntPtr]$WindowHandle,
@@ -9,135 +166,25 @@ function Get-UiaPromptBodyResult {
     [Parameter(Mandatory=$true)][string]$ExpectedOwnerHandle,
     [ValidateSet('STA','MTA')][string]$Apartment = 'MTA'
   )
-  $childScript = @'
-$ErrorActionPreference = 'Stop'
-[Console]::Out.WriteLine('TUS_UIA_CHILD: phase-child-start')
-[Console]::Out.Flush()
-try {
-  [Console]::Out.WriteLine('TUS_UIA_CHILD: phase-payload-read-start')
-  [Console]::Out.Flush()
-  $payloadLine = [Console]::In.ReadLine()
-  if ([string]::IsNullOrWhiteSpace($payloadLine)) { throw 'payload-unavailable' }
-  [Console]::Out.WriteLine('TUS_UIA_CHILD: phase-payload-read-done')
-  [Console]::Out.Flush()
-  [Console]::Out.WriteLine('TUS_UIA_CHILD: phase-payload-parse-start')
-  [Console]::Out.Flush()
-  [Console]::Out.WriteLine('TUS_UIA_CHILD: phase-payload-decode-start')
-  [Console]::Out.Flush()
-  $payloadJson = [Text.Encoding]::Unicode.GetString([Convert]::FromBase64String($payloadLine))
-  [Console]::Out.WriteLine('TUS_UIA_CHILD: phase-payload-decode-done')
-  [Console]::Out.Flush()
-  [Console]::Out.WriteLine('TUS_UIA_CHILD: phase-payload-json-start')
-  [Console]::Out.Flush()
-  $payload = ConvertFrom-Json -InputObject $payloadJson
-  [Console]::Out.WriteLine('TUS_UIA_CHILD: phase-payload-json-done')
-  [Console]::Out.Flush()
-  [Console]::Out.WriteLine('TUS_UIA_CHILD: phase-payload-parse-done')
-  [Console]::Out.Flush()
-  [Console]::Out.WriteLine('TUS_UIA_CHILD: phase-addtype-types-start')
-  [Console]::Out.Flush()
-  Add-Type -AssemblyName UIAutomationTypes
-  [Console]::Out.WriteLine('TUS_UIA_CHILD: phase-addtype-types-done')
-  [Console]::Out.Flush()
-  [Console]::Out.WriteLine('TUS_UIA_CHILD: phase-addtype-client-start')
-  [Console]::Out.Flush()
-  Add-Type -AssemblyName UIAutomationClient
-  [Console]::Out.WriteLine('TUS_UIA_CHILD: phase-addtype-client-done')
-  [Console]::Out.Flush()
-  [Console]::Out.WriteLine('TUS_UIA_CHILD: phase-fromhandle-start')
-  [Console]::Out.Flush()
-  $root = [System.Windows.Automation.AutomationElement]::FromHandle([IntPtr]([long]$payload.handle))
-  [Console]::Out.WriteLine('TUS_UIA_CHILD: phase-fromhandle-done')
-  [Console]::Out.Flush()
-  if ($null -eq $root) { throw 'window-unavailable' }
-  $expected = @($payload.expectedMessages)
-  $cacheRequest = New-Object System.Windows.Automation.CacheRequest
-  $cacheRequest.TreeScope = [System.Windows.Automation.TreeScope]::Element
-  $cacheRequest.Add([System.Windows.Automation.AutomationElement]::NameProperty)
-  $walker = [System.Windows.Automation.TreeWalker]::ControlViewWalker
-  function Test-ExpectedPromptDetail {
-    param([int]$Index, [string]$Detail)
-    if ($Index -eq 0) {
-      $knownDetail = [string]$payload.expectedDetails[0]
-      if ([string]::Equals($Detail, $knownDetail, [StringComparison]::Ordinal)) { return $true }
-      $prefix = [string]$payload.goalStatusPrefix
-      $suffix = '. ' + $knownDetail
-      if (-not $Detail.StartsWith($prefix, [StringComparison]::Ordinal) -or
-          -not $Detail.EndsWith($suffix, [StringComparison]::Ordinal)) { return $false }
-      $statusLength = $Detail.Length - $prefix.Length - $suffix.Length
-      if ($statusLength -le 0) { return $false }
-      $status = $Detail.Substring($prefix.Length, $statusLength)
-      return -not $status.Contains([char]13) -and -not $status.Contains([char]10)
-    }
-    if ($Index -eq 1) {
-      return [string]::Equals($Detail, [string]$payload.expectedDetails[1], [StringComparison]::Ordinal)
-    }
-    return $false
-  }
-  $elements = [System.Collections.Generic.List[string]]::new()
-  [Console]::Out.WriteLine('TUS_UIA_CHILD: phase-first-child-start')
-  [Console]::Out.Flush()
-  $element = $walker.GetFirstChild($root, $cacheRequest)
-  [Console]::Out.WriteLine('TUS_UIA_CHILD: phase-first-child-done')
-  [Console]::Out.Flush()
-  # shortcut: 64 direct children, raise only if packaged evidence exceeds this bound.
-  for ($childOrdinal = 0; $null -ne $element -and $childOrdinal -lt 64; $childOrdinal++) {
-    [Console]::Out.WriteLine('TUS_UIA_CHILD: phase-child-name-start-' + $childOrdinal)
-    [Console]::Out.Flush()
-    $elementName = [string]$element.Cached.Name
-    [Console]::Out.WriteLine('TUS_UIA_CHILD: phase-child-name-done-' + $childOrdinal)
-    [Console]::Out.Flush()
-    $elements.Add($elementName)
-    [Console]::Out.WriteLine('TUS_UIA_CHILD: phase-next-sibling-start-' + $childOrdinal)
-    [Console]::Out.Flush()
-    if ($childOrdinal -eq 63) {
-      $nextElement = $walker.GetNextSibling($element)
-    } else {
-      $nextElement = $walker.GetNextSibling($element, $cacheRequest)
-    }
-    [Console]::Out.WriteLine('TUS_UIA_CHILD: phase-next-sibling-done-' + $childOrdinal)
-    [Console]::Out.Flush()
-    if ($childOrdinal -eq 63) {
-      if ($null -ne $nextElement) {
-        [Console]::Out.WriteLine('unavailable')
-        exit 1
-      }
-      break
-    }
-    $element = $nextElement
-  }
-  [Console]::Out.WriteLine('TUS_UIA_CHILD: phase-scan-complete')
-  [Console]::Out.Flush()
-  for ($index = 0; $index -lt $expected.Length; $index++) {
-    $messageChildIndex = -1
-    for ($childIndex = 0; $childIndex -lt $elements.Count; $childIndex++) {
-      if ([string]::Equals([string]$elements[$childIndex], [string]$expected[$index], [StringComparison]::Ordinal)) {
-        $messageChildIndex = $childIndex
-        break
-      }
-    }
-    if ($messageChildIndex -lt 0) { continue }
-    for ($detailIndex = $messageChildIndex + 1;
-         $detailIndex -lt ($messageChildIndex + 9) -and $detailIndex -lt $elements.Count;
-         $detailIndex++) {
-      if (Test-ExpectedPromptDetail $index ([string]$elements[$detailIndex])) {
-        [Console]::Out.WriteLine('TUS_UIA_CHILD: matched-' + $index)
-        exit 0
-      }
-    }
-  }
-  [Console]::Out.WriteLine('TUS_UIA_CHILD: mismatch')
-  exit 0
-} catch {
-  [Console]::Out.WriteLine('unavailable')
-  exit 1
-}
-'@
-  if (-not [string]::IsNullOrEmpty($ChildScriptOverride)) { $childScript = $ChildScriptOverride }
-  $encodedScript = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($childScript))
   $startInfo = New-Object System.Diagnostics.ProcessStartInfo
-  $startInfo.FileName = Join-Path $PSHOME 'powershell.exe'
-  $startInfo.Arguments = '-NoLogo -NoProfile -NonInteractive -' + $Apartment + ' -EncodedCommand ' + $encodedScript
+  if (-not [string]::IsNullOrEmpty($ChildScriptOverride)) {
+    $encodedScript = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($ChildScriptOverride))
+    $startInfo.FileName = Join-Path $PSHOME 'powershell.exe'
+    $startInfo.Arguments = '-NoLogo -NoProfile -NonInteractive -' + $Apartment + ' -EncodedCommand ' + $encodedScript
+  } elseif ([string]::IsNullOrWhiteSpace($UiaTypeAssemblyDirectory)) {
+    # Standalone callers still use the same isolated executable.
+    $UiaTypeAssemblyTempRoot = [IO.Path]::GetTempPath()
+    $dir = Join-Path $UiaTypeAssemblyTempRoot ('tus-uia-' + [Guid]::NewGuid().ToString('N'))
+    $UiaTypeAssemblyDirectory = Initialize-UiaTypeAssemblyDirectory -Directory $dir -TempRoot $UiaTypeAssemblyTempRoot -Mode initialize
+    try {
+      $standaloneReader = $true
+      $null = Get-UiaReaderExecutable $dir $UiaTypeAssemblyTempRoot initialize
+      return Get-UiaPromptBodyResult @PSBoundParameters
+    } finally { Remove-Item -LiteralPath $dir -Recurse -Force }
+  } else {
+    $startInfo.FileName = Get-UiaReaderExecutable $UiaTypeAssemblyDirectory $UiaTypeAssemblyTempRoot reuse
+    $startInfo.Arguments = $Apartment.ToUpperInvariant()
+  }
   $startInfo.UseShellExecute = $false
   $startInfo.CreateNoWindow = $true
   $startInfo.RedirectStandardInput = $true
@@ -430,7 +477,7 @@ public sealed class TusUiaOutputCapture
     }
 }
 '@
-    if (-not [string]::IsNullOrWhiteSpace($UiaTypeAssemblyDirectory)) {
+    if (-not $standaloneReader -and -not [string]::IsNullOrWhiteSpace($UiaTypeAssemblyDirectory)) {
       Add-UiaTypeDefinition -Directory $UiaTypeAssemblyDirectory -Mode $UiaTypeAssemblyMode -TypeName 'TusUiaOutputCapture' -TypeDefinition $uiaOutputCaptureTypeDefinition
     } else {
       Add-Type -TypeDefinition $uiaOutputCaptureTypeDefinition
