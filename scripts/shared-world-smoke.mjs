@@ -736,11 +736,13 @@ async function demonstrateLocalTimerRestart() {
     return snapshot;
   }
   const first = await openLocal();
-  await first.page.waitForFunction(async () => {
-    const state = await window.tus.request({ ...await window.tus.loadSettings(), path: '/state' });
-    return state.players.some(player => player.id === state.me.id);
-  }, null, { polling: 250 });
-  const initial = await readLocal(first);
+  const deadline = Date.now() + 30000;
+  let initial = await readLocal(first);
+  while (!initial.players.some(player => player.id === initial.me.id) && Date.now() < deadline) {
+    await new Promise(resolve => setTimeout(resolve, 250));
+    initial = await readLocal(first);
+  }
+  assert.deepEqual(initial.players, [{ id: 'local-player', position: { x: 0, y: 0, z: 0 }, velocityY: 0 }]);
   assert.equal(initial.objects.length, 0);
   const used = await first.page.evaluate(async ({ worldId, catalogVersion }) => {
     const settings = await window.tus.loadSettings();
@@ -765,6 +767,7 @@ async function demonstrateLocalTimerRestart() {
   const saved = await disk();
   assert.equal(saved.worldId, initial.worldId);
   assert.equal(saved.revision, used.revision);
+  assert.deepEqual(saved.players, initial.players);
   assert.deepEqual(saved.objects.find(o => o.id === used.button.id).lastRun, used.run);
   assert.equal(saved.objects.find(o => o.id === used.object.id).on, true);
   assert.ok(Date.now() < used.run.dueAt, 'closed with a running timer before its deadline');
