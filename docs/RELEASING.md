@@ -56,3 +56,19 @@ The updater offers Stable releases only; its channel selector and saved channel 
 - [RC11 candidate notes](RELEASE-0.1-rc11.md)
 - [GitHub release documentation](https://docs.github.com/en/repositories/releasing-projects-on-github/managing-releases-in-a-repository)
 - [Semantic Versioning](https://semver.org/)
+
+## Read-only RC44 recipient check
+
+Only on reviewed `release/0.1.0-rc44` code containing this mode, explicitly select
+`operation=verify-rc44` in Stage. Omitting the input keeps ordinary **staging**.
+The independent Windows job uses the existing draft-reader privilege
+(`contents: write` for the job). Only acquisition receives GH_TOKEN as an
+environment variable. It reads draft 499661834 by fixed asset IDs. The signed
+source is the original tag commit, distinct from the check's workflow checkout.
+
+Before launch the check pins the three sizes and hashes, manifest, ASAR version
+and build SHA. A clean portable profile checks the cached ZIP and Setup with
+the packaged updater and public GitHub attestations. Both must accept bundle
+87482598 covering the exact three subjects from Stage 52125437024/1.
+Failure leaves the draft unchanged. This mode cannot build or publish a release.
+It does not test installation, migration, or acceptance of a future Stable.

@@ -1,6 +1,13 @@
 name: Stage release candidate
 on:
   workflow_dispatch:
+    inputs:
+      operation:
+        description: Stage a new candidate or only verify the pinned RC44 draft
+        type: choice
+        options: [stage, verify-rc44]
+        default: stage
+        required: false
 permissions:
   contents: read
 concurrency:
@@ -9,7 +16,7 @@ concurrency:
   cancel-in-progress: false
 jobs:
   preflight:
-    if: github.event.repository.private == false && github.event_name == 'workflow_dispatch' && startsWith(github.ref, 'refs/heads/release/')
+    if: (!github.event.inputs || !github.event.inputs.operation || github.event.inputs.operation == 'stage') && github.event.repository.private == false && github.event_name == 'workflow_dispatch' && startsWith(github.ref, 'refs/heads/release/')
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     outputs:
@@ -103,3 +110,24 @@ jobs:
         uses: actions/attest-build-provenance@977bb373ede98d70efdf65b84cb5f73e068dcc2a # v3
         with:
           subject-path: dist/candidate/*
+  verify-portable:
+    if: github.event_name == 'workflow_dispatch' && github.repository == 'smart-tinker/the_unfinished_shapes' && github.event.repository.private == false && github.ref == 'refs/heads/release/0.1.0-rc44' && github.event.inputs.operation == 'verify-rc44'
+    runs-on: windows-latest
+    timeout-minutes: 15
+    # Draft access only. No OIDC, attestation, upload or publication steps.
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '24'
+      - name: Read pinned RC44 draft assets by ID
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: node scripts/verify-rc44.mjs acquire
+      - run: npm ci --ignore-scripts
+      - name: Check the signed set with the accepted portable ASAR
+        run: node scripts/verify-rc44.mjs verify
