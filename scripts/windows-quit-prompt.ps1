@@ -438,6 +438,9 @@ function Write-PromptEvidence {
   Write-Output "TUS_UIA: evidence-$evidence"
 }
 . (Join-Path $PSScriptRoot 'windows-uia-child-reader.ps1')
+if ($UiaTypeAssemblyMode -eq 'initialize') {
+  $null = Get-UiaReaderExecutable $UiaTypeAssemblyDirectory $UiaTypeAssemblyTempRoot initialize
+}
 $script:uiaPromptResults = @{}
 function Find-ValidatedPromptButton {
   param(
