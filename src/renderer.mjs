@@ -2034,7 +2034,9 @@ let personalBlueprintPreview=null,personalBlueprintMessage='Connect to a world t
 function personalBlueprintExact(value,keys){
   return value&&typeof value==='object'&&!Array.isArray(value)&&Object.keys(value).length===keys.length&&keys.every(key=>Object.hasOwn(value,key));
 }
-function personalBlueprintPendingKey(ownerId,worldId){return personalBlueprintPendingPrefix+encodeURIComponent(ownerId)+':'+encodeURIComponent(worldId);}
+function personalBlueprintPendingKey(ownerId,worldId,receiptOnly=false){
+  return personalBlueprintPendingPrefix+encodeURIComponent(ownerId)+':'+encodeURIComponent(worldId)+(receiptOnly?':receipt':'');
+}
 function personalBlueprintVector(value,min,max){
   return personalBlueprintExact(value,['x','y','z'])&&['x','y','z'].every(axis=>Number.isFinite(value[axis])&&value[axis]>=min&&value[axis]<=max);
 }
@@ -2084,15 +2086,23 @@ function validPersonalBlueprintApplyBody(body,worldId){
     Number.isSafeInteger(body.blueprintVersion)&&body.blueprintVersion>0&&personalBlueprintVector(body.anchor,-1000,1000)&&[0,90,180,270].includes(body.rotation);
 }
 function validPendingPersonalBlueprint(value,worldId){
-  return value&&personalBlueprintExact(value,['blueprintId','memberCount','body'])&&personalProjectIdPattern.test(value.blueprintId)&&
+  const lab=value?.lab;
+  if(lab && (!personalBlueprintExact(lab,['projectId','revision','pairId','role']) ||
+    !personalProjectIdPattern.test(lab.projectId)||!personalProjectIdPattern.test(lab.pairId)||
+    !Number.isSafeInteger(lab.revision)||!['builder','admin'].includes(lab.role)||
+    value.memberCount!==2||value.body?.blueprintVersion!==1))return false;
+  return value&&personalBlueprintExact(value,lab?['blueprintId','memberCount','body','lab']:['blueprintId','memberCount','body'])&&personalProjectIdPattern.test(value.blueprintId)&&
     Number.isSafeInteger(value.memberCount)&&value.memberCount>=1&&value.memberCount<=32&&validPersonalBlueprintApplyBody(value.body,worldId);
 }
-function readPendingPersonalBlueprint(ownerId=personalBlueprintOwnerId,worldId=personalBlueprintWorldId){
+function readPendingPersonalBlueprint(ownerId=personalBlueprintOwnerId,worldId=personalBlueprintWorldId,receiptOnly=false){
   if(typeof ownerId!=='string'||!ownerId||typeof worldId!=='string'||!worldId)return null;
-  try{const raw=localStorage.getItem(personalBlueprintPendingKey(ownerId,worldId));if(!raw)return null;const value=JSON.parse(raw);return validPendingPersonalBlueprint(value,worldId)?value:{invalid:true};}
+  try{const raw=localStorage.getItem(personalBlueprintPendingKey(ownerId,worldId,receiptOnly));if(!raw)return null;const value=JSON.parse(raw);return validPendingPersonalBlueprint(value,worldId)?value:{invalid:true};}
   catch{return {invalid:true};}
 }
-function clearPendingPersonalBlueprint(ownerId,worldId){try{localStorage.removeItem(personalBlueprintPendingKey(ownerId,worldId));}catch{}}
+function clearPendingPersonalBlueprint(ownerId,worldId,receiptOnly=false){try{localStorage.removeItem(personalBlueprintPendingKey(ownerId,worldId,receiptOnly));}catch{}}
+function readLabReceiptPending(){
+  return readPendingPersonalBlueprint(personalBlueprintOwnerId,personalBlueprintWorldId,true);
+}
 function personalBlueprintContextIsCurrent(ownerId,worldId,generation){
   return generation===worldConnectionGeneration&&ownerId===personalBlueprintOwnerId&&worldId===personalBlueprintWorldId;
 }
@@ -2135,7 +2145,7 @@ function renderPersonalBlueprints(){
   const canPlace=context&&['builder','admin'].includes(personalBlueprintRole);
   const selectedObjects=[...selectedIds].map(id=>objectData.get(id));
   const ownsSelection=selectedIds.size>=1&&selectedIds.size<=32&&selectedObjects.length===selectedIds.size&&selectedObjects.every(object=>object?.ownerId===personalBlueprintOwnerId);
-  const pending=readPendingPersonalBlueprint(),blocked=Boolean(pending);
+  const pending=readPendingPersonalBlueprint(),blocked=Boolean(pending),recovery=pending||readLabReceiptPending();
   $('personal-blueprint-count').textContent=personalBlueprintOwnerId?String(personalBlueprints.length)+' saved':'Not connected';
   $('personal-blueprint-save').textContent=selected?'Save selection as new version':'Save selected group as blueprint';
   $('personal-blueprint-save').disabled=!canPlace||!ownsSelection||personalBlueprintBusy||personalBlueprintLoading||Boolean(selected&&!selectedVersion);
@@ -2146,8 +2156,8 @@ function renderPersonalBlueprints(){
   $('personal-blueprint-preview').disabled=!canPlace||!selectedVersion||blocked||personalBlueprintBusy||personalBlueprintLoading;
   $('personal-blueprint-apply').disabled=!canPlace||!personalBlueprintPreview||blocked||personalBlueprintBusy||Boolean(personalBlueprintPreview?.claiming)||Boolean(personalBlueprintPreview?.agentPreviewId&&(!connected||settings.threadId!==personalBlueprintPreview.threadId));
   $('personal-blueprint-cancel').disabled=!personalBlueprintPreview||personalBlueprintBusy;
-  $('personal-blueprint-resume').hidden=!pending;
-  $('personal-blueprint-resume').disabled=!canPlace||personalBlueprintBusy||Boolean(pending?.invalid);
+  $('personal-blueprint-resume').hidden=!recovery;
+  $('personal-blueprint-resume').disabled=!context||(!canPlace&&!recovery?.lab)||personalBlueprintBusy||Boolean(recovery?.invalid)||Boolean(!pending&&personalBlueprintPreview);
   const verification=$('personal-blueprint-verification');
   verification.textContent=!selected?'Select a blueprint version to view its server placement record.':personalBlueprintVersionLoading?'Loading the selected version record…':!selectedVersion?'The selected version record is unavailable. Refresh blueprints to try again.':
     selectedVersion.verificationEvidence.length?'Version '+selectedVersion.version+': '+selectedVersion.verificationEvidence.length+' server-confirmed placement'+(selectedVersion.verificationEvidence.length===1?'':'s')+'.':
@@ -2155,6 +2165,7 @@ function renderPersonalBlueprints(){
   let message=personalBlueprintMessage;
   if(pending?.invalid)message+=' Recovery data is unavailable; inspect the world before another placement.';
   else if(pending)message+=' A placement outcome is unresolved; resume the same operation before starting another.';
+  else if(recovery)message+=' Lab context changed. Resume checks only for a late receipt. Inspect the world before a new manual placement.';
   $('personal-blueprint-message').textContent=message;
 }
 async function refreshPersonalBlueprintVersions(blueprintId=selectedPersonalBlueprintId,preferredVersion=null){
@@ -2360,12 +2371,44 @@ function validPersonalBlueprintReceipt(result,pending){
     result.operationId===pending.body.operationId&&Number.isSafeInteger(result.revision)&&result.revision>=0&&Array.isArray(result.objectIds)&&
     result.objectIds.length===pending.memberCount&&new Set(result.objectIds).size===pending.memberCount&&result.objectIds.every(id=>personalProjectIdPattern.test(id));
 }
-async function submitPendingPersonalBlueprint(pending,resuming=false){
+async function submitPendingPersonalBlueprint(pending,resuming=false,receiptOnly=false){
   const ownerId=personalBlueprintOwnerId,worldId=personalBlueprintWorldId,generation=worldConnectionGeneration;
-  if(!ownerId||!worldId||!['builder','admin'].includes(personalBlueprintRole)||worldState?.me?.id!==ownerId||
+  if(!ownerId||!worldId||(!(resuming&&pending?.lab)&&!['builder','admin'].includes(personalBlueprintRole))||worldState?.me?.id!==ownerId||
      worldState?.worldId!==worldId||pending?.invalid||!validPendingPersonalBlueprint(pending,worldId)||personalBlueprintBusy)return false;
   personalBlueprintBusy=true;personalBlueprintMessage='Submitting one placement operation…';renderPersonalBlueprints();
   try{
+    if(resuming&&pending.lab){
+      const {blueprintId,lab,body}=pending;
+      const history=await request('/blueprints/'+blueprintId+'/versions');
+      if(!validPersonalBlueprintVersions(history,blueprintId))throw Error();
+      const [v1]=history.versions;
+      const current=()=>personalBlueprintContextIsCurrent(ownerId,worldId,generation)&&
+        worldState?.me?.id===ownerId&&worldState.worldId===worldId&&
+        readPendingPersonalBlueprint(ownerId,worldId,receiptOnly)?.body?.operationId===body.operationId;
+      if(!current())return false;
+      // A matching receipt makes the exact POST a replay, even after a new version.
+      if(!v1.verificationEvidence.some(item=>item.operationId===body.operationId)){
+        if(receiptOnly){personalBlueprintMessage='No matching receipt yet. Nothing sent.';return false;}
+        const [{projects},state]=await Promise.all([request('/projects'),request('/state')]);
+        if(!current())return false;
+        const project=projects.find(p=>p.id===lab.projectId);
+        // Immutable v1 captured both objects at sourceRevision. Any edit advances the world revision.
+        if(history.currentVersion!==1||v1.verificationEvidence.length||state.revision!==v1.sourceRevision||worldState.revision!==v1.sourceRevision||
+           state.worldId!==worldId||state.me.id!==ownerId||state.me.role!==lab.role||personalBlueprintRole!==lab.role||
+           state.catalogVersion!==body.catalogVersion||state.onlinePlayerIds.some(id=>id!==ownerId)||
+           !state.activations.some(a=>a.capabilityId==='lamp'&&a.action==='build'&&a.actionVersion===1&&a.catalogVersion===body.catalogVersion)||
+           !validPersonalProject(project,ownerId,worldId)||project.status!=='active'||project.revision!==lab.revision||
+           project.operations.length!==2||project.operations[1].id!==lab.pairId||selectedPersonalProjectId!==lab.projectId){
+          // Keep late receipt recovery separate so a stale proposal cannot lock manual placement.
+          if(!readPendingPersonalBlueprint(ownerId,worldId,true)){
+            localStorage.setItem(personalBlueprintPendingKey(ownerId,worldId,true),JSON.stringify(pending));
+            clearPendingPersonalBlueprint(ownerId,worldId);
+          }
+          personalBlueprintMessage='Placement expired. Nothing sent.';
+          return false;
+        }
+      }
+    }
     const result=await request('/blueprints/'+pending.blueprintId+'/apply','POST',pending.body);
     if(!personalBlueprintContextIsCurrent(ownerId,worldId,generation))return false;
     if(result?.blueprintRefused){
@@ -2378,7 +2421,7 @@ async function submitPendingPersonalBlueprint(pending,resuming=false){
       return false;
     }
     if(!validPersonalBlueprintReceipt(result,pending))throw new Error('invalid placement receipt');
-    clearPendingPersonalBlueprint(ownerId,worldId);clearPersonalBlueprintPreview();
+    clearPendingPersonalBlueprint(ownerId,worldId,receiptOnly);clearPersonalBlueprintPreview();
     if(personalBlueprints.some(item=>item.id===pending.blueprintId)){
       selectedPersonalBlueprintId=pending.blueprintId;selectedPersonalBlueprintVersion=pending.body.blueprintVersion;
       const versionsLoaded=await refreshPersonalBlueprintVersions(pending.blueprintId,pending.body.blueprintVersion);
@@ -2438,6 +2481,7 @@ async function applyPersonalBlueprintPlacement(){
     }
   }
   const record={blueprintId:preview.blueprintId,memberCount:preview.memberCount,body};
+  if(preview.claimCopy)record.lab=preview.lab;
   try{localStorage.setItem(personalBlueprintPendingKey(preview.ownerId,preview.worldId),JSON.stringify(record));}
   catch{
     if(preview.agentPreviewId||preview.claimCopy)clearPersonalBlueprintPreview('Recovery information could not be saved. No placement was sent; request a fresh preview.');
@@ -2451,9 +2495,9 @@ async function applyPersonalBlueprintPlacement(){
   clearPersonalBlueprintPreview();return submitPendingPersonalBlueprint(record);
 }
 async function resumePendingPersonalBlueprint(){
-  const pending=readPendingPersonalBlueprint();
-  if(!pending||pending.invalid)return false;
-  return submitPendingPersonalBlueprint(pending,true);
+  const active=readPendingPersonalBlueprint(),pending=active||readLabReceiptPending(),receiptOnly=!active;
+  if(!pending||pending.invalid||(receiptOnly&&(!pending.lab||personalBlueprintPreview)))return false;
+  return submitPendingPersonalBlueprint(pending,true,receiptOnly);
 }
 async function cancelPersonalBlueprintPlacement(){
   const preview=personalBlueprintPreview;if(!preview)return;
@@ -2462,16 +2506,17 @@ async function cancelPersonalBlueprintPlacement(){
 }
 $('personal-blueprint-save').addEventListener('click',saveSelectedPersonalBlueprint);
 $('personal-blueprint-select').addEventListener('change',async()=>{
+  const id=$('personal-blueprint-select').value;
   if(typeof discardOpenCodeCopy==='function')discardOpenCodeCopy();
-  selectedPersonalBlueprintId=personalBlueprints.some(item=>item.id===$('personal-blueprint-select').value)?$('personal-blueprint-select').value:null;
+  selectedPersonalBlueprintId=personalBlueprints.some(item=>item.id===id)?id:null;
   personalBlueprintVersionReadSequence++;personalBlueprintVersionLoading=false;
   selectedPersonalBlueprintVersion=1;personalBlueprintVersions=[];personalBlueprintVersionsBlueprintId=null;personalBlueprintVersionsCurrent=0;
   clearPersonalBlueprintPreview('Preview cleared because the selected blueprint changed.');renderPersonalBlueprints();
   if(selectedPersonalBlueprintId)await refreshPersonalBlueprintVersions(selectedPersonalBlueprintId);
 });
 $('personal-blueprint-version-select').addEventListener('change',()=>{
-  if(typeof discardOpenCodeCopy==='function')discardOpenCodeCopy();
   const version=Number($('personal-blueprint-version-select').value);
+  if(typeof discardOpenCodeCopy==='function')discardOpenCodeCopy();
   if(!personalBlueprintVersions.some(item=>item.version===version))return;
   selectedPersonalBlueprintVersion=version;clearPersonalBlueprintPreview('Preview cleared because the blueprint version changed.');renderPersonalBlueprints();
 });
@@ -3637,6 +3682,7 @@ function setupOpenCode() {
       if(!showPersonalBlueprintPreview(result,c.saved,c.ownerId,c.worldId,c.generation))throw Error();
       c.key=key;
       const shown=personalBlueprintPreview;
+      shown.lab={projectId:c.projectId,revision:c.projectRevision+1,pairId:c.operationId,role:personalBlueprintRole};
       shown.discardCopy=discardOpenCodeCopy;
       shown.submittedCopy=()=>reset('Check Personal Blueprints for the placement result.');
       shown.claimCopy=async()=>{

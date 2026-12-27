@@ -371,7 +371,7 @@ async function twoReceipts(game,lab,checkModel,timer,newChat=false) {
   const configured=timer && await exerciseTimer(timer.t,game,h,el,request,project,timer.mode,timer.check);
   if (!timer) assert.equal(el('oc-timer').hidden,true);
   if(newChat || timer?.mode!=='success')assert.equal(el('oc-copy').hidden,true);
-  const copy=timer?.copy && await exerciseCopy(game,h,el,request,timer.copy,timer.checkCopy);
+  let copy=timer?.copy && await exerciseCopy(game,h,el,request,timer.copy,timer.checkCopy);
 
   await game.restart();
   const restored=await open();
@@ -380,7 +380,33 @@ async function twoReceipts(game,lab,checkModel,timer,newChat=false) {
     await restored.run('syncPersonalBlueprintContext(worldState)');
     const pending=restored.run('readPendingPersonalBlueprint()');
     assert.deepEqual(structuredClone(pending.body),copy.body);
-    assert.ok(await restored.run('resumePendingPersonalBlueprint()'));
+    const sent=[];
+    restored.context.request=(path,method,body)=>{
+      if(method==='POST')sent.push({path,body:structuredClone(body)});
+      return request(path,method,body);
+    };
+    const path='/blueprints/'+copy.id+'/apply';
+    if(['before-version','before-pair'].includes(copy.mode)){
+      assert.equal(await restored.run('resumePendingPersonalBlueprint()'),false);
+      assert.equal(await restored.run('resumePendingPersonalBlueprint()'),false);
+      assert.deepEqual(sent,[]);
+      assert.equal((await game.state()).objects.length,4);
+      assert.deepEqual(structuredClone(restored.run('readLabReceiptPending().body')),copy.body);
+      const select=restored.element('personal-blueprint-select');
+      select.value=copy.id;
+      await select.listeners.change();
+      assert.equal(restored.element('personal-blueprint-preview').disabled,false);
+      if(copy.mode==='before-version'){
+        // Simulate the original in-flight POST finally reaching the server.
+        const late=await request(path,'POST',copy.body);
+        assert.equal(late.operationId,copy.body.operationId);
+      }else copy=null;
+    }
+    if(copy){
+      assert.ok(await restored.run('resumePendingPersonalBlueprint()'));
+      assert.deepEqual(sent,[{path,body:copy.body}]);
+      assert.equal(restored.run('readLabReceiptPending()'),null);
+    }
     assert.equal(restored.run('readPendingPersonalBlueprint()'),null);
   }
   assert.equal(restored.element('personal-project-select').value,project.id);
@@ -412,7 +438,8 @@ async function twoReceipts(game,lab,checkModel,timer,newChat=false) {
     assert.equal(ownerId,'local-player');return {objectType:type,position,size,color};
   }),[...objects,...pair]);
   assert.equal(state.objects[2].targetId,null);
-  if(configured){
+  if(timer?.copy==='before-pair')assert.equal(state.objects[3].intensity,3);
+  else if(configured){
     await useTwice(game,request,state,saved);
     if(copy)assert.deepEqual((await game.state()).objects.slice(4),state.objects.slice(4));
   }
@@ -686,17 +713,19 @@ async function exerciseCopy(game,h,el,request,mode,check) {
   const capture={worldId:before.worldId,catalogVersion:before.catalogVersion,
     expectedRevision:before.revision,objectIds:[button.id,lamp.id]};
   const other=await request('/blueprints','POST',capture);
+  if(mode==='selection')assert.ok(await h.run('refreshPersonalBlueprints()'));
   const calls=[],rpc=h.context.bridge.openCode;
   h.context.bridge.openCode=(action,value)=>{
     if(action==='pair-preview' && mode==='substitution')value.blueprintId=other.id;
     return rpc(action,value);
   };
   h.context.request=async(path,method,body)=>{
-    const result=await request(path,method,body);
     if(path.endsWith('/apply')){
       calls.push(structuredClone(body));
-      if(mode==='lost')throw Error('lost after placement');
+      if(mode.startsWith('before-'))throw Error('lost before placement');
     }
+    const result=await request(path,method,body);
+    if(path.endsWith('/apply')&&mode==='lost')throw Error('lost after placement');
     return result;
   };
   h.context.objectMesh=o=>({o,traverse(){}});
@@ -734,6 +763,17 @@ async function exerciseCopy(game,h,el,request,mode,check) {
   if(mode==='selection'){
     el('personal-blueprint-select').value=other.id;
     await el('personal-blueprint-select').listeners.change();
+    assert.equal(h.run('selectedPersonalBlueprintId'),other.id);
+    assert.equal(el('personal-blueprint-select').value,other.id);
+    assert.equal(h.run('personalBlueprintVersionsBlueprintId'),other.id);
+  }
+  if(mode==='version-selection'){
+    await request('/blueprints/'+saved.id+'/versions','POST',{...capture,expectedBlueprintVersion:1});
+    assert.ok(await h.run('refreshPersonalBlueprintVersions(selectedPersonalBlueprintId,1)'));
+    el('personal-blueprint-version-select').value='2';
+    el('personal-blueprint-version-select').listeners.change();
+    assert.equal(h.run('selectedPersonalBlueprintVersionRecord().version'),2);
+    assert.equal(el('personal-blueprint-version-select').value,'2');
   }
   if(mode==='version')await request('/blueprints/'+saved.id+'/versions','POST',{...capture,expectedBlueprintVersion:1});
   if(mode==='stale')await request('/command','POST',{type:'move',position:{x:0,y:0,z:0}});
@@ -741,15 +781,21 @@ async function exerciseCopy(game,h,el,request,mode,check) {
   await h.run('applyPersonalBlueprintPlacement()');
   await apply;
   assert.equal(h.run('personalBlueprintPreview'),null);
-  if(!['success','lost'].includes(mode)){
+  if(!['success','lost'].includes(mode)&&!mode.startsWith('before-')){
     assert.equal(calls.length,0);
     return;
   }
   assert.deepEqual(calls,[structuredClone(preview.apply)]);
-  return {id:saved.id,body:calls[0],lost:mode==='lost'};
+  if(mode==='before-pair')await request('/command','POST',{type:'update',id:lamp.id,intensity:3,expected:{intensity:2}});
+  if(mode==='before-version'||mode==='lost'){
+    const next=await request('/blueprints/'+saved.id+'/versions','POST',{
+      ...capture,expectedRevision:(await game.state()).revision,expectedBlueprintVersion:1});
+    assert.equal(next.version,2);
+  }
+  return {id:saved.id,body:calls[0],lost:mode!=='success',mode};
 }
 
-for(const copy of ['substitution','cancel','stop','selection','version','stale','lost']) test('saved pair placement: '+copy,async t=>{
+for(const copy of ['substitution','cancel','stop','selection','version-selection','version','stale','lost','before-unchanged','before-pair','before-version']) test('saved pair placement: '+copy,async t=>{
   const game=await world(t);
   let launches=0;
   const lab=createLab(game.connection,config=>fixture(++launches===1?'group':'copy')(config));
