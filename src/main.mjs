@@ -134,8 +134,8 @@ app.whenReady().then(async()=>{
   await settings(); // Validate existing data before starting; never silently reset it.
   // A fresh local token is session-only and never enables LAN access.
   const localToken = randomBytes(32).toString('hex');
-  localServer = await createWorldServer({dataPath:path.join(app.getPath('userData'),'world.json'),users:{[localToken]:{id:'local-player',role:'admin'}},host:'127.0.0.1',port:4317});
-  await new Promise((resolve,reject)=>localServer.once('error',reject).listen(0,'127.0.0.1',resolve));
+  localServer = await createWorldServer({dataPath:path.join(app.getPath('userData'),'world.json'),users:{[localToken]:{id:'local-player',role:'admin'}},host:'127.0.0.1',port:0});
+  const address = await localServer.start();
   handle('app:build-info', readBuildIdentity);
   handle('window:toggle-fullscreen', (...args) => {
     if (args.length) throw new Error('Fullscreen toggle does not accept arguments.');
@@ -145,7 +145,7 @@ app.whenReady().then(async()=>{
     win.setFullScreen(entering);
     return true;
   });
-  const localUrl = `http://127.0.0.1:${localServer.address().port}`;
+  const localUrl = `http://127.0.0.1:${address.port}`;
   const lab=labProfile ? createLab({url:localUrl,token:localToken},
     (config,signal)=>launchWindows(userData,config,signal)) : null;
   stopLab=()=>lab?.stop()?.catch(()=>{});
