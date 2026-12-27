@@ -1,4 +1,7 @@
 import { test } from 'node:test';
+import { runInNewContext } from 'node:vm';
+import * as updater from '../src/update-package.mjs';
+import { validateManifest } from '../scripts/release-candidate.mjs';
 import { spawnSync } from 'node:child_process';
 import { createRequire } from 'node:module';
 import assert from 'node:assert/strict';
@@ -472,6 +475,132 @@ test('extracts the verified Linux archive into a new version folder', async () =
     await rm(parent, { recursive: true, force: true });
   }
 });
+
+// Exercise the smoke's real manifest branch and diagnostic IPC without a public Stable.
+async function windowsStableControl(t, withLinux, fault, expectedError) {
+  const directory = await mkdtemp(path.join(os.tmpdir(), 'tus-stable-control-'));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const repository = 'smart-tinker/the_unfinished_shapes', version = '0.1.0', tag = 'v' + version;
+  const root = 'https://github.com/' + repository + '/releases/download/' + tag + '/';
+  const bytes = new Map(), requests = [], verified = [];
+  function publish(name, body) {
+    const data = Buffer.from(body);
+    bytes.set(root + name, data);
+    return { name, state: 'uploaded', browser_download_url: root + name,
+      size: data.length, digest: 'sha256:' + createHash('sha256').update(data).digest('hex') };
+  }
+  const zip = publish('TheUnfinishedShapes-0.1.0-win32-x64.zip',
+    zipFixture('TheUnfinishedShapes-win32-x64/TheUnfinishedShapes.exe', 'portable fixture'));
+  const setup = publish('TheUnfinishedShapes-0.1.0-Setup-x64.exe', 'installer fixture');
+  function manifest(platform, assets) {
+    return publish('candidate-' + platform + '.json', JSON.stringify({
+      schema: 1, repository, tag, version, sourceSha, runId: '81', runAttempt: '1', platform,
+      files: assets.map(({ name, size, digest }) => ({ name, size, sha256: digest.slice(7) })),
+    }));
+  }
+  const assets = [zip, setup, manifest('windows', [zip, setup])];
+  const foreign = withLinux && publish('TheUnfinishedShapes-0.1.0-linux-x64.tar.gz', 'foreign fixture');
+  if (foreign) assets.push(foreign, manifest('linux', [foreign]));
+  const release = { tag_name: tag, draft: false, prerelease: false, assets };
+  const portable = selectReleaseAsset(release, { platform: 'win32', architecture: 'x64', distribution: 'portable' });
+  assert.equal(portable, zip);
+  const selected = { release, asset: portable, distribution: 'portable' };
+  const ref = 'refs/heads/release/' + version;
+  const signed = statement({ subject: assets.map(a => ({ name: a.name, digest: { sha256: a.digest.slice(7) } })) });
+  signed.predicate.buildDefinition.externalParameters.workflow.ref = ref;
+  signed.predicate.buildDefinition.resolvedDependencies[0].uri = 'git+https://github.com/' + repository + '@' + ref;
+  signed.predicate.runDetails.builder.id = 'https://github.com/' + repository + '/.github/workflows/stage-release.yml@' + ref;
+  if (fault === 'partial Linux') assets.splice(3, 1);
+  if (fault === 'missing Linux manifest') assets.pop();
+  if (fault === 'foreign Setup URL') setup.browser_download_url = 'https://example.invalid/' + setup.name;
+  if (fault === 'corrupt Setup') bytes.set(root + setup.name, Buffer.alloc(setup.size));
+  if (fault === 'wrong manifest digest') assets[2].digest = 'sha256:' + 'f'.repeat(64);
+  if (fault === 'wrong source') signed.predicate.buildDefinition.resolvedDependencies[0].digest.gitCommit = 'e'.repeat(40);
+  const fetcher = async url => {
+    requests.push(url);
+    if ((fault === 'Linux HTTP failure' && url === root + foreign.name) ||
+        (fault === 'Linux manifest HTTP failure' && url === root + 'candidate-linux.json')) return new Response(null, { status: 503 });
+    if (bytes.has(url)) {
+      const data = bytes.get(url);
+      const response = new Response(data, { headers: { 'content-length': String(data.length) } });
+      return Object.defineProperty(response, 'url', { value: url });
+    }
+    if (assets.some(a => url === 'https://api.github.com/repos/' + repository + '/attestations/' + a.digest)) {
+      return Response.json({ attestations: [{ bundle: bundle(signed) }] });
+    }
+    throw new Error('Unexpected fixture request: ' + url);
+  };
+  const fixtureUpdater = {
+    ...updater,
+    extractVerifiedArchive: options => extractVerifiedArchive({ ...options, platform: 'win32' }),
+    downloadVerifiedAsset: options => downloadVerifiedAsset({ ...options, fetcher, verifySignature: async () => {
+      // Only the signature service and its diagnostic events are simulated.
+      verified.push(options.asset.name);
+      for (const [stage, status] of [['verifier-setup', 'ready'], ['verifier-verify', 'verified']]) {
+        options.onProvenanceDiagnostic?.({ stage, status, assetName: options.asset.name,
+          assetSha256: options.asset.digest.slice(7), tag });
+      }
+    } }),
+  };
+  const source = async name => (await readFile(new URL('../' + name, import.meta.url), 'utf8')).replace(/\r\n?/g, '\n');
+  const main = await source('src/main.mjs');
+  const smoke = await source('scripts/updater-release-smoke.mjs');
+  const ipc = main.slice(main.indexOf("    handle('updates:smoke-verify-incompatible-package'"),
+    main.indexOf("\n  }\n  handle('updates:download'"));
+  const helpers = smoke.slice(smoke.indexOf('async function getManifest('), smoke.indexOf('async function configureUpdateDialogs('));
+  const start = smoke.indexOf("  if (distribution !== 'installer') {", smoke.indexOf('const tag = manualTag;'));
+  const control = smoke.slice(start, smoke.indexOf("\n  setDiagnostic('check-download');", start));
+  assert.match(ipc, /await import\('\.\/update-package\.mjs'\)/);
+  assert.match(control, /verified-incompatible-rejected/);
+  const tus = {};
+  const context = {
+    JSON, TextDecoder, validateManifest,
+    tag, distribution: 'portable', platform: 'windows', process: { platform: 'win32', arch: 'x64' },
+    availableUpdate: selected, updateDownloadController: null, selectReleaseAsset, fixtureUpdater,
+    handle: (name, callback) => { assert.equal(name, 'updates:smoke-verify-incompatible-package'); tus.smokeVerifyIncompatiblePackage = callback; },
+    window: { tus }, current: { page: { evaluate: fn => fn() } }, app: { getPath: () => directory },
+    path, mkdir, mkdtemp, readdir, rm, lstat, assert, URL, AbortSignal, AbortController, createHash, Buffer,
+    relaunchMarker: path.join(directory, 'relaunch.json'), fetch: fetcher,
+  };
+  runInNewContext(ipc.replace("await import('./update-package.mjs')", 'fixtureUpdater'), context);
+  const exercise = () => runInNewContext(helpers + '\n(async () => { const manifest = await getManifest(tag);\n' + control + '\n})()', context);
+  if (fault) {
+    await assert.rejects(exercise, expectedError);
+    if (withLinux) assert.equal(requests.includes(root + setup.name), false);
+    assert.equal(requests.includes(root + zip.name), false);
+    assert.equal(context.updateDownloadController, null);
+    assert.deepEqual(await readdir(directory), []);
+    return;
+  }
+  await exercise();
+  assert.deepEqual(verified, [(foreign || setup).name]);
+  assert.deepEqual(await readdir(directory), []);
+  assert.equal(context.availableUpdate, selected);
+  assert.equal(context.updateDownloadController, null);
+  const downloaded = await fixtureUpdater.downloadVerifiedAsset({ asset: selected.asset, tag, directory });
+  const extracted = await extractVerifiedArchive({ ...downloaded, tag, directory, platform: 'win32' });
+  assert.equal(await readFile(extracted.executablePath, 'utf8'), 'portable fixture');
+  assert.deepEqual(verified, [(foreign || setup).name, zip.name]);
+  assert.equal(requests.includes(root + 'candidate-linux.json'), withLinux);
+}
+
+test('Windows portable smoke rejects the verified Linux package before accepting the ZIP',
+  t => windowsStableControl(t, true));
+test('Windows-only Stable smoke rejects verified Setup as an archive before accepting the ZIP',
+  t => windowsStableControl(t, false));
+
+const controlRejected = /the diagnostic verified and refused the incompatible package/;
+for (const [fault, withLinux, expectedError] of [
+  ['partial Linux', true, controlRejected],
+  ['missing Linux manifest', true, controlRejected],
+  ['Linux HTTP failure', true, controlRejected],
+  ['Linux manifest HTTP failure', true, /the published release manifest is available/],
+  ['foreign Setup URL', false, /Release asset does not use an official GitHub download URL/],
+  ['corrupt Setup', false, controlRejected],
+  ['wrong manifest digest', false, /manifest digest differs from release catalog/],
+  ['wrong source', false, /the normal packaged verifier accepts/],
+]) test('Windows portable smoke fails closed on ' + fault,
+  t => windowsStableControl(t, withLinux, fault, expectedError));
 
 function zipFixture(name, contents) {
   const entries = Array.isArray(name) ? name : [{ name, contents, mode: 0o100755 }];

@@ -8,6 +8,7 @@ import { promisify } from 'node:util';
 import os from 'node:os';
 import path from 'node:path';
 import { compareReleaseVersions } from '../src/update-release.mjs';
+import { validateManifest } from './release-candidate.mjs';
 import { safeUpdaterFailureCode, safeVerifierCode, safeVerifierErrorType, verifyReleaseAttestation } from '../src/update-package.mjs';
 import { closeSmokeApp, observeGraphics, waitForExit, withSmokeCleanup } from './graphics-smoke.mjs';
 import { createGpuDiagnostics } from './gpu-smoke.mjs';
@@ -551,15 +552,18 @@ async function getManifest(tag, targetPlatform = platform) {
     encodeURIComponent(tag) + '/' + encodeURIComponent(filename);
   const response = await fetch(url, { signal: AbortSignal.timeout(15000) });
   assert.equal(response.status, 200, 'the published release manifest is available');
-  assert.ok(['github.com', 'release-assets.githubusercontent.com', 'objects.githubusercontent.com', 'github-releases.githubusercontent.com'].includes(new URL(response.url).hostname), 'the manifest redirect remains on GitHub release hosts');
-  const body = await response.text();
+  const final = new URL(response.url);
+  assert.ok(final.protocol === 'https:' && !final.username && !final.password && !final.port &&
+    ['github.com', 'release-assets.githubusercontent.com', 'objects.githubusercontent.com', 'github-releases.githubusercontent.com'].includes(final.hostname),
+    'the manifest redirect remains on GitHub release hosts');
+  const body = Buffer.from(await response.arrayBuffer());
   assert.ok(body.length <= 16384, 'the public release manifest is bounded');
-  const manifest = JSON.parse(body);
-  assert.equal(manifest.repository, 'smart-tinker/the_unfinished_shapes');
-  assert.equal(manifest.tag, tag);
-  assert.equal(manifest.platform, targetPlatform);
+  const manifest = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(body));
   assert.match(manifest.sourceSha || '', /^[a-f0-9]{40}$/);
-  return manifest;
+  assert.match(manifest.runId || '', /^[1-9]\d*$/);
+  validateManifest(manifest, { repository: 'smart-tinker/the_unfinished_shapes', tag,
+    version: tag.replace(/^v/, ''), sourceSha: manifest.sourceSha, runId: manifest.runId }, targetPlatform);
+  return { ...manifest, byteSize: body.length, digest: 'sha256:' + createHash('sha256').update(body).digest('hex') };
 }
 
 function expectedAssetName(version, distribution) {
@@ -1501,18 +1505,30 @@ async function updateOnce(distribution, setDiagnostic = () => {}) {
   });
 
   if (distribution !== 'installer') {
-    const incompatiblePlatform = process.platform === 'win32' ? 'linux' : 'windows';
-    const incompatibleManifest = await getManifest(tag, incompatiblePlatform);
-    assert.equal(incompatibleManifest.sourceSha, manifest.sourceSha, 'the incompatible package comes from the same selected release source');
-    const incompatibleSuffix = incompatiblePlatform === 'windows' ? 'win32-x64.zip' : 'linux-x64.tar.gz';
-    const incompatibleAssetName = 'TheUnfinishedShapes-' + incompatibleManifest.version + '-' + incompatibleSuffix;
-    const incompatibleFile = incompatibleManifest.files.find(file => file.name === incompatibleAssetName);
-    assert.ok(incompatibleFile, 'the exact cross-platform asset has a published digest');
     const incompatibleResult = await current.page.evaluate(async () =>
       typeof window.tus.smokeVerifyIncompatiblePackage === 'function'
         ? window.tus.smokeVerifyIncompatiblePackage()
         : null);
-    const relaunchRequested = await lstat(relaunchMarker).then(() => true, () => false);
+    assert.equal(incompatibleResult?.status, 'verified-incompatible-rejected', 'the diagnostic verified and refused the incompatible package');
+    const windows = process.platform === 'win32';
+    const setup = windows && incompatibleResult.assetName === expectedAssetName(manifest.version, 'installer');
+    const incompatibleManifest = setup ? manifest : await getManifest(tag, windows ? 'linux' : 'windows');
+    assert.equal(incompatibleManifest.sourceSha, manifest.sourceSha, 'the incompatible package comes from the same selected release source');
+    assert.equal(incompatibleResult.manifestSize, incompatibleManifest.byteSize);
+    assert.equal(incompatibleResult.manifestDigest, incompatibleManifest.digest, 'manifest digest differs from release catalog');
+    const selectedFile = manifest.files.find(file => file.name === expectedAssetName(manifest.version, distribution));
+    assert.equal(incompatibleResult.selectedSize, selectedFile.size);
+    assert.equal(incompatibleResult.selectedDigest, 'sha256:' + selectedFile.sha256);
+    const suffix = setup ? 'Setup-x64.exe' : windows ? 'linux-x64.tar.gz' : 'win32-x64.zip';
+    const incompatibleAssetName = 'TheUnfinishedShapes-' + manifest.version + '-' + suffix;
+    const incompatibleFile = incompatibleManifest.files.find(file => file.name === incompatibleAssetName);
+    assert.ok(incompatibleFile, 'the exact incompatible package has a published digest');
+    const relaunchRequested = await lstat(relaunchMarker).then(() => true, error => {
+      if (error.code !== 'ENOENT') throw error;
+      return false;
+    });
+    assert.equal(incompatibleResult.targetCreated, false);
+    assert.equal(incompatibleResult.relaunchRequested, false);
     const incompatibleDiagnostic = {
       verifierSetupReady: incompatibleResult?.verifierSetupReady === true,
       verifierVerified: incompatibleResult?.verifierVerified === true,
@@ -1886,6 +1902,8 @@ async function updateOnce(distribution, setDiagnostic = () => {}) {
     current = await start(relaunch.execPath, 'published update launch ' + distribution, dataDir);
     targetExecutable = relaunch.execPath;
     assert.equal(await current.instance.evaluate(({ app }) => app.getVersion()), targetVersion, 'the exact downloaded release package starts');
+    assert.equal(await current.page.evaluate(async () => (await window.tus.getBuildInfo()).sourceSha), manifest.sourceSha,
+      'the launched archive matches the staged source');
     const objects = await worldObjects(current.page);
     assert.equal(objects.length, 1, 'world data survives package update');
     assert.equal(objects[0].type, 'bridge');
