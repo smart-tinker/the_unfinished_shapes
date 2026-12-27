@@ -4,7 +4,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { randomBytes, randomUUID } from 'node:crypto';
-import { mkdtemp, rm, writeFile, mkdir, readFile } from 'node:fs/promises';
+import { mkdtemp, rm, writeFile, mkdir, readFile, stat } from 'node:fs/promises';
 import { spawn } from 'node:child_process';
 import { createServer } from 'node:http';
 import os from 'node:os';
@@ -38,7 +38,7 @@ async function world(t,role='admin') {
 const agent=String.raw`
 const config=JSON.parse(process.env.OPENCODE_CONFIG_CONTENT);
 const {url,headers}=config.mcp.servers.tus;
-const mode=process.argv[1], sessionId='ses_lab';
+const mode=process.argv[1], sessionId=process.env.SESSION_ID;
 async function rpc(method,params,auth=headers) {
   const r=await fetch(url,{method:'POST',headers:auth,body:JSON.stringify({jsonrpc:'2.0',id:1,method,params})});
   if (r.status===403) return false;
@@ -80,11 +80,11 @@ for await (const line of (await import('node:readline')).createInterface({input:
   console.log(JSON.stringify({jsonrpc:'2.0',id,result}));
 }
 `;
-function fixture(mode='',started=()=>{},group=objects) {
+function fixture(mode='',started=()=>{},group=objects,sessionId=randomUUID()) {
   return async config=>{
     const cwd=os.tmpdir();
     const child=spawn(process.execPath,['--input-type=module','-e',agent,mode],{
-      cwd,env:{OPENCODE_CONFIG_CONTENT:JSON.stringify(config),GROUP:JSON.stringify(group),PAIR:JSON.stringify(pair)},stdio:['pipe','pipe','ignore']});
+      cwd,env:{SESSION_ID:sessionId,OPENCODE_CONFIG_CONTENT:JSON.stringify(config),GROUP:JSON.stringify(group),PAIR:JSON.stringify(pair)},stdio:['pipe','pipe','ignore']});
     child.stdout.once('data',started);
     return {child,cwd,cleanup:()=>assert.ok(child.exitCode!==null || child.signalCode)};
   };
@@ -318,7 +318,7 @@ const pair=[
   {objectType:'lamp',position:{x:3,y:1,z:2},size:{x:1,y:2,z:1},color:'#ffff88'}
 ];
 
-async function twoReceipts(game,lab,checkModel,timer) {
+async function twoReceipts(game,lab,checkModel,timer,newChat=false) {
   const {h,el,request,project,propose,open,posts,meshes}=await workshopGame(game,lab);
   await propose(0);
   await el('oc-apply').onclick();
@@ -334,6 +334,17 @@ async function twoReceipts(game,lab,checkModel,timer) {
   await h.context.poll();
   assert.equal(el('oc-more').disabled,true);
   el('oc-again').checked=true;el('oc-again').onchange();
+  if(newChat){
+    await delay(1050); // Separate the two groups under the server request limit.
+    const choice=el('oc-new-chat');
+    assert.equal(choice.disabled,false);
+    choice.checked=true;choice.onchange();
+    assert.equal(el('oc-again').checked,false);
+    assert.equal(el('oc-more').disabled,true);
+    await el('oc-more').onclick();
+    assert.equal(posts.length,1);
+    el('oc-again').checked=true;el('oc-again').onchange();
+  }
   assert.equal(el('oc-more').disabled,false,el('oc-status').textContent);
   const proposal=el('oc-more').onclick();
   await el('oc-more').onclick();
@@ -359,6 +370,8 @@ async function twoReceipts(game,lab,checkModel,timer) {
   assert.equal(restored.element('personal-project-select').value,project.id);
   const saved=(await request('/projects')).projects.find(p=>p.id===project.id);
   assert.equal(saved.operations.length,2);
+  assert.deepEqual(saved.progress.criteria.map(c=>c.status),['verified','verified']);
+  assert.match(restored.element('personal-project-progress').textContent,/2\/2 criteria verified/);
   assert.deepEqual(saved.operations[0],first);
   const second=saved.operations[1];
   assert.equal(second.criterionIndex,1);
@@ -555,7 +568,85 @@ for(const reason of ['lost','stop','changed','exit','extra']) test('no follow-up
   assert.equal(el('oc-follow').hidden,true);
 });
 
-test('Windows Actions: pinned ACP with a loopback-only provider, no title or fallback', {
+test('fresh chat uses the original deadline, new authority and exactly three explicit prompts',async t=>{
+  const game=await world(t),agents=[],prompts=[],deadlines=[];
+  const schedule=globalThis.setTimeout;
+  t.mock.method(globalThis,'setTimeout',(fn,ms,...args)=>{
+    const handle=schedule(fn,ms,...args);
+    if(ms===180000)deadlines.push(handle);
+    return handle;
+  });
+  const lab=createLab(game.connection,async config=>{
+    const previous=agents[0];
+    if(previous){
+      assert.ok(previous.cleaned);
+      assert.notEqual(config.mcp.servers.tus.headers.Authorization,previous.key);
+    }
+    const p=await fixture('group')(config);
+    const info={key:config.mcp.servers.tus.headers.Authorization};
+    agents.push(info);
+    const write=p.child.stdin.write.bind(p.child.stdin);
+    p.child.stdin.write=line=>{
+      const {method,params}=JSON.parse(line);
+      if(method==='session/prompt')prompts.push(params);
+      return write(line);
+    };
+    return {...p,cleanup(){p.cleanup();info.cleaned=true;}};
+  });
+  try {
+    await twoReceipts(game,lab,()=>assert.equal(agents.length,2),{t,mode:'success'},true);
+    assert.equal(agents.length,2);
+    assert.ok(agents.every(a=>a.cleaned));
+    assert.equal(deadlines.length,1);
+    assert.equal(prompts.length,3);
+    assert.notEqual(prompts[0].sessionId,prompts[1].sessionId);
+    assert.equal(prompts[1].sessionId,prompts[2].sessionId);
+    assert.ok(!JSON.stringify(prompts.slice(1)).includes(brief.toLowerCase()));
+  } finally {await lab.stop();}
+});
+
+for(const fault of ['cleanup','stop','same session','changed world']) test('new chat refuses '+fault,async t=>{
+  const game=await world(t);
+  let launches=0,secondPrompts=0;
+  const lab=createLab(game.connection,async config=>{
+    const first=++launches===1;
+    const p=await fixture('group',undefined,objects,first||fault==='same session'?'first':'second')(config);
+    if(!first){
+      const write=p.child.stdin.write.bind(p.child.stdin);
+      p.child.stdin.write=line=>{
+        if(JSON.parse(line).method==='session/prompt')secondPrompts++;
+        return write(line);
+      };
+      return p;
+    }
+    return {...p,async cleanup(){
+      p.cleanup();
+      if(fault==='cleanup')throw Error('cleanup failed');
+      if(fault==='stop')el('oc-stop').onclick();
+      if(fault==='changed world')await request('/command','POST',{type:'build',...objects[0],position:{x:10,y:1,z:2}});
+    }};
+  });
+  t.after(()=>lab.stop());
+  const {h,el,request,project,propose,posts}=await workshopGame(game,lab);
+  await propose(0);
+  await el('oc-apply').onclick();
+  await request('/capabilities/activate','POST',{operationId:randomUUID(),worldId:project.worldId,
+    catalogVersion:1,capabilityId:'lamp',action:'build',actionVersion:1});
+  await h.context.poll();
+  el('oc-new-chat').checked=true;el('oc-new-chat').onchange();
+  el('oc-again').checked=true;el('oc-again').onchange();
+  assert.equal(el('oc-more').disabled,false);
+  await el('oc-more').onclick();
+  await el('oc-more').onclick();
+  assert.equal(el('oc-apply').hidden,true);
+  assert.equal(el('oc-follow').hidden,true);
+  assert.equal(posts.length,1);
+  assert.equal(secondPrompts,0);
+  assert.equal(launches,['stop','cleanup'].includes(fault)?1:2);
+});
+
+let pinnedZip;
+for(const newChat of [false,true]) test('Windows Actions: pinned ACP with a loopback-only provider, no title or fallback, new chat='+newChat, {
   skip:process.platform!=='win32' || process.env.GITHUB_ACTIONS!=='true',timeout:180000
 },async t=>{
   const root='C:\\TUS-Lab-'+randomBytes(6).toString('hex');
@@ -564,10 +655,14 @@ test('Windows Actions: pinned ACP with a loopback-only provider, no title or fal
   const directory=path.join(root,'profile');
   assert.ok(newLabProfile(directory));
   assert.equal(newLabProfile(directory),false);
-  const zip=await fetch('https://github.com/anomalyco/opencode/releases/download/v2.6.7/opencode-windows-x64.zip',
-    {signal:AbortSignal.timeout(60000)});
-  assert.equal(zip.status,200);
-  await writeFile(path.join(root,'opencode-windows-x64.zip'),new Uint8Array(await zip.arrayBuffer()));
+  if(!pinnedZip){
+    const zip=await fetch('https://github.com/anomalyco/opencode/releases/download/v2.6.7/opencode-windows-x64.zip',
+      {signal:AbortSignal.timeout(60000)});
+    assert.equal(zip.status,200);
+    pinnedZip=new Uint8Array(await zip.arrayBuffer());
+  }
+  await writeFile(path.join(root,'opencode-windows-x64.zip'),pinnedZip);
+  if(newChat)pinnedZip=undefined;
   const requests=[],payloads=[];
   let group=false,privateLeak=false,briefSeen=false;
   const provider=createServer(async(req,res)=>{
@@ -603,51 +698,72 @@ test('Windows Actions: pinned ACP with a loopback-only provider, no title or fal
     for (const rule of config.policies) if (rule.resource==='opencode') rule.resource='lab';
     return launchWindows(directory,config,signal);
   };
-  const lab=createLab(connection,launch,'lab/fixture');
-  const ancestor=path.join(root,'AGENTS.md');
-  await writeFile(ancestor,'Synthetic refusal fixture');
-  await assert.rejects(lab.start(true),/lab unavailable/);
-  assert.equal(requests.length,0);
-  await rm(ancestor);
-  const preview=await lab.start(true);
-  assert.equal((await state()).objects.length,0);
-  assert.deepEqual(requests,Array(3).fill({path:'/v1/chat/completions',model:'fixture',
-    names:['tus_world_action','tus_world_state']}));
-  const id=await lab.decide(preview.id,'apply');
-  assert.equal((await state()).objects[0].id,id);
+  if(!newChat){
+    const lab=createLab(connection,launch,'lab/fixture');
+    const ancestor=path.join(root,'AGENTS.md');
+    await writeFile(ancestor,'Synthetic refusal fixture');
+    await assert.rejects(lab.start(true),/lab unavailable/);
+    assert.equal(requests.length,0);
+    await rm(ancestor);
+    const preview=await lab.start(true);
+    assert.equal((await state()).objects.length,0);
+    assert.deepEqual(requests,Array(3).fill({path:'/v1/chat/completions',model:'fixture',
+      names:['tus_world_action','tus_world_state']}));
+    const id=await lab.decide(preview.id,'apply');
+    assert.equal((await state()).objects[0].id,id);
 
-  requests.length=0;group=true;
-  const game=await world(t);
-  const workshop=await workshopGame(game,createLab(game.connection,launch,'lab/fixture'));
-  await workshop.propose();
-  assert.equal(privateLeak,false);
-  assert.equal(briefSeen,true);
-  assert.deepEqual(requests,Array(3).fill({path:'/v1/chat/completions',model:'fixture',
-    names:['tus_world_preview','tus_world_state']}));
-  await workshop.apply();
+    requests.length=0;group=true;
+    const game=await world(t);
+    const workshop=await workshopGame(game,createLab(game.connection,launch,'lab/fixture'));
+    await workshop.propose();
+    assert.equal(privateLeak,false);
+    assert.equal(briefSeen,true);
+    assert.deepEqual(requests,Array(3).fill({path:'/v1/chat/completions',model:'fixture',
+      names:['tus_world_preview','tus_world_state']}));
+    await workshop.apply();
 
+  }
+  group=true;
   requests.length=payloads.length=0;
   const next=await world(t);
   let launches=0;
-  const persistent=createLab(next.connection,(config,signal)=>{launches++;return launch(config,signal);},'lab/fixture');
+  let firstRun;
+  const persistent=createLab(next.connection,async(config,signal)=>{
+    launches++;
+    if(firstRun){
+      assert.ok(firstRun.child.exitCode!==null || firstRun.child.signalCode);
+      await assert.rejects(stat(path.dirname(firstRun.cwd)),{code:'ENOENT'});
+      assert.notEqual(config.mcp.servers.tus.headers.Authorization,firstRun.key);
+    }
+    const p=await launch(config,signal);
+    firstRun??={...p,key:config.mcp.servers.tus.headers.Authorization};
+    return p;
+  },'lab/fixture');
   t.after(()=>persistent.stop());
   try {
     const protectedValues=[];
     await twoReceipts(next,persistent,privateValues=>{
       protectedValues.push(...privateValues);
-      assert.equal(launches,1);
+      assert.equal(launches,newChat?2:1);
       assert.equal(privateLeak,false);
       assert.equal(payloads.some(payload=>privateValues.some(value=>payload.includes(value))),false);
       assert.deepEqual(requests,Array(6).fill({path:'/v1/chat/completions',model:'fixture',
         names:['tus_world_preview','tus_world_state']}));
-      assert.ok(payloads[3].includes(brief.toLowerCase()) && payloads[3].includes('Continue this workshop'));
+      assert.ok(payloads[0].includes(brief.toLowerCase()));
+      assert.equal(payloads[3].includes(brief.toLowerCase()),!newChat);
+      assert.ok(payloads[3].includes('Continue this workshop'));
     },{t,mode:'success',check:ids=>{
-      assert.equal(launches,1);
+      assert.equal(launches,newChat?2:1);
       assert.equal(privateLeak,false);
       assert.equal(payloads.some(payload=>[...protectedValues,...ids].some(value=>payload.includes(value))),false);
       assert.equal(requests.length,8);
-      assert.ok(payloads[6].includes(brief.toLowerCase()) && payloads[6].includes('Continue this workshop') &&
+      if(newChat)for(const raw of payloads.slice(3)){
+        assert.ok(!raw.includes(brief.toLowerCase()) && !raw.includes('Synthetic design brief:'));
+        assert.ok(!raw.includes(path.basename(path.dirname(firstRun.cwd))) && !raw.includes(firstRun.key));
+      }
+      assert.equal(payloads[6].includes(brief.toLowerCase()),!newChat);
+      assert.ok(payloads[6].includes('Continue this workshop') &&
         payloads[6].includes('Propose a short timer'));
-    }});
+    }},newChat);
   } finally {await persistent.stop();}
 });
