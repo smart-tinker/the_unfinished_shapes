@@ -13,6 +13,7 @@ import { createGpuDiagnostics } from './gpu-smoke.mjs';
 import { manualEditing } from './ui-acceptance.mjs';
 import { fullscreenAcceptance } from './fullscreen-acceptance.mjs';
 import { quitPromptAcceptance } from './quit-prompt-acceptance.mjs';
+import { portableQuitAcceptance } from './windows-portable-quit-smoke.mjs';
 
 // This test intentionally touches the real per-user app directory only on a disposable runner.
 if (process.platform !== 'win32' || process.env.CI !== 'true' || process.env.RUNNER_OS !== 'Windows') {
@@ -680,6 +681,7 @@ if (handoffMode) {
   page = await launch(installedExe, 'installed restart'); await verifyRestored(page); await close();
   if (portableExecutable) {
     page = await launch(portableExecutable, 'portable archive'); await verifyRestored(page); await close();
+    await portableQuitAcceptance(portableExecutable, work);
   }
   // Silent reinstall exercises the NSIS update path and must not reset the profile.
   await run(installer, ['/S', `/D=${installDir}`], { timeout: 180000 });

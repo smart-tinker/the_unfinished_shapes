@@ -102,13 +102,14 @@ export function safeUiProcessTermination(error) {
     : typeof error?.signal === 'string' && error.signal ? 'signal' : 'unknown';
 }
 
-async function ui(action, pid, menuKey, apartment = 'MTA', ownerWindowHandle, typeAssemblyDirectory, typeAssemblyMode, typeAssemblyTempRoot) {
+async function ui(action, pid, menuKey, apartment = 'MTA', ownerWindowHandle, typeAssemblyDirectory, typeAssemblyMode, typeAssemblyTempRoot, knownWithoutGoal = false) {
   const startedAt = Date.now();
   const args = [
     '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', automationScript,
     '-Action', action, '-ProcessId', String(pid), '-Apartment', apartment,
   ];
   if (action === 'file-menu-exit') args.push('-MenuKey', menuKey);
+  if (knownWithoutGoal) args.push('-KnownWithoutGoal');
   if (ownerWindowHandle) args.push('-OwnerWindowHandle', ownerWindowHandle);
   if (typeAssemblyDirectory) {
     if (!['initialize', 'reuse'].includes(typeAssemblyMode)) throw new Error('UIA type assembly mode is unavailable.');
@@ -643,6 +644,28 @@ async function assertKnownStatusDetailIsRecognized(app, pid, ownerWindow, runUia
   }
 }
 
+
+export async function withConnectedWindowClose(app, executable, root, exercise) {
+  const owner = await promptOwnerWindowIdentity(app, executable);
+  const directory = path.join(root, 'tus-uia-' + randomBytes(16).toString('hex'));
+  let mode = 'initialize';
+  try {
+    await exercise(owner.processId, async action => {
+      // Return from the debugger call before the native modal can block it.
+      await app.evaluate(({ BrowserWindow }, id) => {
+        const window = BrowserWindow.fromId(id);
+        setImmediate(() => window.close());
+      }, owner.windowId);
+      const output = await ui(action, owner.processId, undefined, 'MTA', owner.handleHex, directory, mode, root, true);
+      assert.match(output, /^TUS_UIA: exact-foreground-prompt-matched$/m);
+      const button = action === 'keep-open' ? 'Keep the game open' : 'Quit anyway';
+      assert.ok(output.includes("Clicked native '" + button + "' button."));
+      mode = 'reuse';
+    });
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+}
 
 export async function quitPromptAcceptance(app, page, graphics, expectedExecutable) {
   const launcher = app.process();
