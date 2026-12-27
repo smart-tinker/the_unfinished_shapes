@@ -143,6 +143,12 @@ async function openSession({child,cwd}, turn, signal, expected) {
         requireLab(msg.id===undefined);
         const update=msg.params?.update;
         if (update?.configOptions) check(update.configOptions);
+        if (turn.answer!==undefined && update?.sessionUpdate==='agent_message_chunk') {
+          requireLab(msg.method==='session/update' && msg.params.sessionId===turn.sessionId &&
+            update.content?.type==='text' && typeof update.content.text==='string' &&
+            turn.answer.length+update.content.text.length<=256);
+          turn.answer+=update.content.text;
+        }
         continue;
       }
       requireLab(msg.id===id && msg.result && !msg.error);
@@ -159,13 +165,15 @@ async function openSession({child,cwd}, turn, signal, expected) {
     clearTimeout(timer);
     requireLab(child.exitCode!==null || child.signalCode);
   };
-  turn.ask=async(id,text)=>{
+  turn.ask=async(id,text,expectedAnswer)=>{
     requireLab(!turn.asking && turn.sessionId && child.stdin.writable && child.exitCode===null && !child.signalCode);
     turn.asking=true;
+    if (expectedAnswer) turn.answer='';
     try {
       const result=await rpc(id,'session/prompt',{sessionId:turn.sessionId,prompt:[{type:'text',text}]});
-      requireLab(result.stopReason==='end_turn' && turn.proposal);
-    } finally { turn.asking=false; }
+      requireLab(result.stopReason==='end_turn' && (expectedAnswer ? turn.answer.trim()===expectedAnswer : turn.proposal));
+      return turn.answer?.trim();
+    } finally { turn.asking=false; delete turn.answer; }
   };
   const hello=await rpc(1,'initialize',{protocolVersion:1,clientCapabilities:{}});
   requireLab(hello.protocolVersion===1);
@@ -298,6 +306,37 @@ export function createLab(connection, launch, expected=model) {
     } catch(error) { await finish(turn); throw error; }
     finally { clearTimeout(timer); }
   }
+  async function rainStatus(turn) {
+    const catalog=await read('world_catalog');
+    const {worldId,catalogVersion}=turn.target;
+    requireLab(catalog.worldId===worldId && catalog.catalogVersion===catalogVersion &&
+      catalog.capabilities.some(c=>c.id==='button' && c.actions.includes('configure_lamp_rule')));
+    const sensor=catalog.capabilities.find(c=>c.id==='rain_sensor');
+    const installed=catalog.installedActions.some(a=>a.capabilityId==='rain_sensor' && a.action==='build');
+    // A listed but disabled action is different from a missing capability.
+    requireLab(!sensor || (installed && sensor.actions.length===0));
+    requireLab(!installed || sensor);
+    await verify(turn,true);
+    return sensor?'inactive':'absent';
+  }
+  async function askRain(id,consent) {
+    const turn=current;
+    requireLab(turn?.timerKey && turn.timerKey===id && consent===true && !turn.askedRain);
+    turn.timerKey=null;
+    turn.askedRain=true;
+    const timer=setTimeout(()=>turn.controller.abort(),90000);
+    try {
+      const state=await rainStatus(turn);
+      const explanation=status=>'The rain sensor is '+status+' in this catalog. A button timer can control the lamp but cannot detect rain.';
+      const answer=await turn.ask(6,'Can rain trigger this lamp? Catalog check: rain sensor '+state+
+        ', button timer available. No tools. Reply with exactly the correct sentence pair, without quotes or formatting:\n'+
+        explanation('absent')+'\n'+explanation('inactive'),explanation(state));
+      requireLab(await rainStatus(turn)===state && current===turn);
+      turn.timerKey=randomUUID();
+      return {answer,timerKey:turn.timerKey};
+    } catch(error) { await finish(turn); throw error; }
+    finally { clearTimeout(timer); }
+  }
   async function timerPreview(id,consent) {
     const turn=current;
     requireLab(turn?.timerKey && turn.timerKey===id && consent===true);
@@ -372,7 +411,7 @@ export function createLab(connection, launch, expected=model) {
     try {
       mcp=await listenMcp(turn.target?workshopTools:tools,async ({name,arguments:args,_meta})=>{
         signal.throwIfAborted();
-        requireLab(turn.asking && turn.sessionId && turn.sessionId===_meta?.['ai.opencode/sessionID'] &&
+        requireLab(turn.asking && turn.answer===undefined && turn.sessionId && turn.sessionId===_meta?.['ai.opencode/sessionID'] &&
           !turn.requested);
         if (turn.timing) {
           const seconds=args?.durationSeconds;
@@ -502,5 +541,5 @@ export function createLab(connection, launch, expected=model) {
       return result.object.id;
     } finally { if (!turn.waiting) await finish(turn); }
   }
-  return {start,stop,decide,confirm,more,timerPreview,applyTimer};
+  return {start,stop,decide,confirm,more,askRain,timerPreview,applyTimer};
 }
