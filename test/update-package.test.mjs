@@ -1,6 +1,7 @@
 import { test } from 'node:test';
 import { runInNewContext } from 'node:vm';
 import * as updater from '../src/update-package.mjs';
+import { validateManifest } from '../scripts/release-candidate.mjs';
 import { spawnSync } from 'node:child_process';
 import { createRequire } from 'node:module';
 import assert from 'node:assert/strict';
@@ -476,7 +477,7 @@ test('extracts the verified Linux archive into a new version folder', async () =
 });
 
 // Exercise the smoke's real manifest branch and diagnostic IPC without a public Stable.
-async function windowsStableControl(t, withLinux) {
+async function windowsStableControl(t, withLinux, fault, expectedError) {
   const directory = await mkdtemp(path.join(os.tmpdir(), 'tus-stable-control-'));
   t.after(() => rm(directory, { recursive: true, force: true }));
   const repository = 'smart-tinker/the_unfinished_shapes', version = '0.1.0', tag = 'v' + version;
@@ -509,8 +510,16 @@ async function windowsStableControl(t, withLinux) {
   signed.predicate.buildDefinition.externalParameters.workflow.ref = ref;
   signed.predicate.buildDefinition.resolvedDependencies[0].uri = 'git+https://github.com/' + repository + '@' + ref;
   signed.predicate.runDetails.builder.id = 'https://github.com/' + repository + '/.github/workflows/stage-release.yml@' + ref;
+  if (fault === 'partial Linux') assets.splice(3, 1);
+  if (fault === 'missing Linux manifest') assets.pop();
+  if (fault === 'foreign Setup URL') setup.browser_download_url = 'https://example.invalid/' + setup.name;
+  if (fault === 'corrupt Setup') bytes.set(root + setup.name, Buffer.alloc(setup.size));
+  if (fault === 'wrong manifest digest') assets[2].digest = 'sha256:' + 'f'.repeat(64);
+  if (fault === 'wrong source') signed.predicate.buildDefinition.resolvedDependencies[0].digest.gitCommit = 'e'.repeat(40);
   const fetcher = async url => {
     requests.push(url);
+    if ((fault === 'Linux HTTP failure' && url === root + foreign.name) ||
+        (fault === 'Linux manifest HTTP failure' && url === root + 'candidate-linux.json')) return new Response(null, { status: 503 });
     if (bytes.has(url)) {
       const data = bytes.get(url);
       const response = new Response(data, { headers: { 'content-length': String(data.length) } });
@@ -545,6 +554,7 @@ async function windowsStableControl(t, withLinux) {
   assert.match(control, /verified-incompatible-rejected/);
   const tus = {};
   const context = {
+    JSON, TextDecoder, validateManifest,
     tag, distribution: 'portable', platform: 'windows', process: { platform: 'win32', arch: 'x64' },
     availableUpdate: selected, updateDownloadController: null, selectReleaseAsset, fixtureUpdater,
     handle: (name, callback) => { assert.equal(name, 'updates:smoke-verify-incompatible-package'); tus.smokeVerifyIncompatiblePackage = callback; },
@@ -553,7 +563,16 @@ async function windowsStableControl(t, withLinux) {
     relaunchMarker: path.join(directory, 'relaunch.json'), fetch: fetcher,
   };
   runInNewContext(ipc.replace("await import('./update-package.mjs')", 'fixtureUpdater'), context);
-  await runInNewContext(helpers + '\n(async () => { const manifest = await getManifest(tag);\n' + control + '\n})()', context);
+  const exercise = () => runInNewContext(helpers + '\n(async () => { const manifest = await getManifest(tag);\n' + control + '\n})()', context);
+  if (fault) {
+    await assert.rejects(exercise, expectedError);
+    if (withLinux) assert.equal(requests.includes(root + setup.name), false);
+    assert.equal(requests.includes(root + zip.name), false);
+    assert.equal(context.updateDownloadController, null);
+    assert.deepEqual(await readdir(directory), []);
+    return;
+  }
+  await exercise();
   assert.deepEqual(verified, [(foreign || setup).name]);
   assert.deepEqual(await readdir(directory), []);
   assert.equal(context.availableUpdate, selected);
@@ -569,6 +588,19 @@ test('Windows portable smoke rejects the verified Linux package before accepting
   t => windowsStableControl(t, true));
 test('Windows-only Stable smoke rejects verified Setup as an archive before accepting the ZIP',
   t => windowsStableControl(t, false));
+
+const controlRejected = /the diagnostic verified and refused the incompatible package/;
+for (const [fault, withLinux, expectedError] of [
+  ['partial Linux', true, controlRejected],
+  ['missing Linux manifest', true, controlRejected],
+  ['Linux HTTP failure', true, controlRejected],
+  ['Linux manifest HTTP failure', true, /the published release manifest is available/],
+  ['foreign Setup URL', false, /Release asset does not use an official GitHub download URL/],
+  ['corrupt Setup', false, controlRejected],
+  ['wrong manifest digest', false, /manifest digest differs from release catalog/],
+  ['wrong source', false, /the normal packaged verifier accepts/],
+]) test('Windows portable smoke fails closed on ' + fault,
+  t => windowsStableControl(t, withLinux, fault, expectedError));
 
 function zipFixture(name, contents) {
   const entries = Array.isArray(name) ? name : [{ name, contents, mode: 0o100755 }];

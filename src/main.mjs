@@ -195,8 +195,29 @@ app.whenReady().then(async()=>{
       const target = process.platform === 'win32'
         ? { platform: 'linux', architecture: 'x64', distribution: 'archive' }
         : { platform: 'win32', architecture: 'x64', distribution: 'portable' };
-      const asset = selectReleaseAsset(selected.release, target);
-      if (!asset) return { status: 'asset-unavailable' };
+      const release = selected.release;
+      let asset = selectReleaseAsset(release, target);
+      let manifestName = process.platform === 'win32' ? 'candidate-linux.json' : 'candidate-windows.json';
+      const unavailable = { status: 'asset-unavailable' };
+      // Decide from the selected catalog snapshot, never from a failed request.
+      if (process.platform === 'win32' && !asset) {
+        if (selected.distribution !== 'portable' || !Array.isArray(release.assets) || release.assets.length !== 3) return unavailable;
+        const portable = selectReleaseAsset(release, { platform: 'win32', architecture: 'x64', distribution: 'portable' });
+        if (!portable || portable !== selected.asset || portable.state !== 'uploaded') return unavailable;
+        asset = selectReleaseAsset(release, { platform: 'win32', architecture: 'x64', distribution: 'installer' });
+        manifestName = 'candidate-windows.json';
+      }
+      if (!asset || asset.state !== 'uploaded' || release.assets.filter(a => a?.name === asset.name).length !== 1) return unavailable;
+      const downloadRoot = 'https://github.com/smart-tinker/the_unfinished_shapes/releases/download/' +
+        encodeURIComponent(release.tag_name) + '/';
+      if (asset.browser_download_url !== downloadRoot + asset.name ||
+          selected.asset.browser_download_url !== downloadRoot + selected.asset.name) return unavailable;
+      const manifests = release.assets.filter(a => a?.name === manifestName);
+      const descriptor = manifests[0];
+      if (manifests.length !== 1 || descriptor.state !== 'uploaded' ||
+          !Number.isSafeInteger(descriptor.size) || descriptor.size < 1 || descriptor.size > 16384 ||
+          !/^sha256:[a-f0-9]{64}$/.test(descriptor.digest) ||
+          descriptor.browser_download_url !== downloadRoot + manifestName) return unavailable;
       const controller = new AbortController();
       updateDownloadController = controller;
       let updater, workDirectory;
@@ -234,6 +255,8 @@ app.whenReady().then(async()=>{
           status: failureCode === 'UNSUPPORTED_PACKAGE' && extractStage === 'preflight'
             ? 'verified-incompatible-rejected' : 'unexpected-extraction-result',
           tag: selected.release.tag_name, assetName: result.assetName,
+          manifestSize: descriptor.size, manifestDigest: descriptor.digest,
+          selectedSize: selected.asset.size, selectedDigest: selected.asset.digest,
           sha256: result.sha256, size: result.size, sourceSha: result.sourceSha,
           verifierSetupReady, verifierVerified, failureCode, extractStage, targetCreated,
           relaunchRequested: false,
