@@ -45,7 +45,10 @@ Use Resume only to submit the saved operation again if the result remains unknow
 
 Start in a new project with two criteria. Choose the first criterion for the workshop.
 After its preview, the same ACP process is available for at most three minutes, with
-a 90-second limit per prompt. Apply the workshop, wait for its receipt and enable Lamp
+a 90-second limit per prompt. Moving the player or cancelling a preview ends continuation.
+You can rotate the camera. If the proposed blocks would change your standing height,
+the client closes the conversation before Apply. Nothing is built or requested again automatically.
+Apply the workshop, wait for its receipt and enable Lamp
 build manually if necessary. Stay in the same scene without moving or editing objects.
 Check the second criterion locally, review the data warning and explicitly consent again.
 Request the second preview. Only the approved synthetic block designs and a fixed request

@@ -197,7 +197,8 @@ async function workshopGame(game,lab,lose=false) {
   const other=await request('/projects','POST',{goal:'Other',criteria:['Other']});
   async function open() {
     const h=rendererHarness();
-    Object.assign(h.context,{localStorage,request,worldState:await game.state(),connected:false,busy:false,
+    Object.assign(h.context,{movePlayer,playerPosition:{x:0,y:0,z:0},playerVelocityY:0,
+      localStorage,request,worldState:await game.state(),connected:false,busy:false,
       settings:{serverUrl:localUrl,token:localToken},updateAgentBuildPreviewControls(){},
       scene:{remove:m=>meshes.delete(m)},disposeGroup(){},buildGhost:mesh=>{meshes.add(mesh);return {mesh};},
       bridge:{openCode:(action,value)=>handlers['opencode:lab'](action,structuredClone(value))}});
@@ -495,6 +496,10 @@ for (const x of [6,0]) test('stationary workshop continuation with floor at x='+
   await requestPreview(0);
   if (x===0 && el('oc-apply').hidden) {
     assert.match(el('oc-status').textContent,/would move the player/i);
+    assert.equal(el('oc-follow').hidden,true);
+    assert.equal(el('oc-consent').checked,false);
+    assert.equal(el('oc-send').disabled,true);
+    await el('oc-apply').onclick();
     assert.equal(meshes.size,0);
     assert.equal(posts.length,0);
     assert.equal((await game.state()).revision,before.revision);
