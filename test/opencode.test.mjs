@@ -56,7 +56,16 @@ for await (const line of (await import('node:readline')).createInterface({input:
     const value=mode==='fallback'?'other/model':config.model;
     result={sessionId,configOptions:[{id:'model',currentValue:value,options:[{value}]}]};
   }
-  if (method==='session/prompt' && id===5) {
+  if (method==='session/prompt' && id===6) {
+    if(await call('world_state') || await call('world_preview',sessionId,{durationSeconds:1}))throw Error();
+    const status=process.env.RAIN==='inactive'?'inactive':'absent';
+    const answer='The rain sensor is '+status+' in this catalog. A button timer can control the lamp but cannot detect rain.';
+    const text=process.env.RAIN==='wrong'?'Rain enabled.':answer;
+    for(const chunk of [text.slice(0,6),text.slice(6)]) console.log(JSON.stringify({
+      jsonrpc:'2.0',method:'session/update',params:{sessionId,update:{sessionUpdate:'agent_message_chunk',content:{type:'text',text:chunk}}}
+    }));
+    result={stopReason:process.env.RAIN==='cancelled'?'cancelled':'end_turn'};
+  } else if (method==='session/prompt' && id===5) {
     if (await call('world_state') || await call('world_preview',sessionId,{durationSeconds:0}) ||
         await call('world_preview',sessionId,{durationSeconds:1,buttonId:'wrong'})) throw Error();
     const reply=await call('world_preview',sessionId,{durationSeconds:1});
@@ -80,11 +89,11 @@ for await (const line of (await import('node:readline')).createInterface({input:
   console.log(JSON.stringify({jsonrpc:'2.0',id,result}));
 }
 `;
-function fixture(mode='',started=()=>{},group=objects,sessionId=randomUUID()) {
+function fixture(mode='',started=()=>{},group=objects,sessionId=randomUUID(),rain='') {
   return async config=>{
     const cwd=os.tmpdir();
     const child=spawn(process.execPath,['--input-type=module','-e',agent,mode],{
-      cwd,env:{SESSION_ID:sessionId,OPENCODE_CONFIG_CONTENT:JSON.stringify(config),GROUP:JSON.stringify(group),PAIR:JSON.stringify(pair)},stdio:['pipe','pipe','ignore']});
+      cwd,env:{RAIN:rain,SESSION_ID:sessionId,OPENCODE_CONFIG_CONTENT:JSON.stringify(config),GROUP:JSON.stringify(group),PAIR:JSON.stringify(pair)},stdio:['pipe','pipe','ignore']});
     child.stdout.once('data',started);
     return {child,cwd,cleanup:()=>assert.ok(child.exitCode!==null || child.signalCode)};
   };
@@ -362,7 +371,8 @@ async function twoReceipts(game,lab,checkModel,timer,newChat=false) {
   assert.match(el('oc-status').textContent,/Two receipts/);
   assert.equal(meshes.size,0);
   assert.equal(posts.length,2);
-  const configured=timer && await exerciseTimer(timer.t,game,h,el,request,project,timer.mode,timer.check);
+  const proceed=!timer?.rain || await exerciseRain(timer.t,game,h,el,request,timer.rain);
+  const configured=timer && proceed && await exerciseTimer(timer.t,game,h,el,request,project,timer.mode,timer.check);
   if (!timer) assert.equal(el('oc-timer').hidden,true);
   await game.restart();
   const restored=await open();
@@ -386,6 +396,67 @@ async function twoReceipts(game,lab,checkModel,timer,newChat=false) {
   else assert.equal(state.objects[2].rule,undefined);
   assert.equal(posts.length,2);
 }
+
+async function exerciseRain(t,game,h,el,request,mode) {
+  await delay(1050);
+  const before=await game.state(),projects=await request('/projects');
+  const original=globalThis.fetch,writes=[];
+  let catalogs=0;
+  const mock=t.mock.method(globalThis,'fetch',async(url,options)=>{
+    if(options?.method==='POST')writes.push(url);
+    const result=await original(url,options);
+    if(url!==game.connection.url+'/catalog')return result;
+    catalogs++;
+    const data=await result.json();
+    if(mode==='inactive'){
+      data.capabilities.push({id:'rain_sensor',actions:[]});
+      data.installedActions.push({capabilityId:'rain_sensor',action:'build',actionVersion:1});
+    }
+    if(mode==='stale' && catalogs===2)await original(game.connection.url+'/command',{
+      method:'POST',headers:{Authorization:'Bearer '+game.connection.token,'Content-Type':'application/json'},
+      body:JSON.stringify({type:'update',id:before.objects[3].id,intensity:3,expected:{intensity:2}})});
+    return Response.json(data);
+  });
+  try {
+    const ask=el('oc-rain-request'),consent=el('oc-rain-consent'),timer=el('oc-timer-consent');
+    assert.equal(el('oc-rain').hidden,false);
+    await ask.onclick();
+    assert.equal(catalogs,0);
+    timer.checked=true;timer.onchange();
+    consent.checked=true;consent.onchange();
+    const pending=ask.onclick();
+    if(mode==='stop')el('oc-stop').onclick();
+    await ask.onclick();
+    await el('oc-timer-request').onclick();
+    await pending;
+    assert.equal(timer.checked,false);
+    assert.equal(el('oc-timer-request').disabled,true);
+    assert.equal(el('oc-apply').hidden,true);
+    assert.deepEqual(writes,[]);
+    assert.deepEqual(await request('/projects'),projects);
+    if(mode==='stale')assert.equal((await game.state()).objects[3].intensity,3);
+    else assert.deepEqual(await game.state(),before);
+    if(['wrong','cancelled','stale','stop'].includes(mode)){
+      assert.equal(el('oc-timer').hidden,true);
+      assert.doesNotMatch(el('oc-status').textContent,/OpenCode:|Rain enabled/);
+      if(mode!=='stop')assert.match(el('oc-status').textContent,/unconfirmed/);
+      return false;
+    }
+    assert.equal(catalogs,2);
+    assert.equal(el('oc-rain').hidden,true);
+    assert.equal(timer.disabled,false);
+    assert.ok(el('oc-status').textContent.includes('OpenCode: The rain sensor is '+mode+
+      ' in this catalog. A button timer can control the lamp but cannot detect rain.'),el('oc-status').textContent);
+    return true;
+  } finally {mock.mock.restore();}
+}
+
+for(const rain of ['absent','inactive','wrong','cancelled','stale','stop'])test('rain question before timer: '+rain,async t=>{
+  const game=await world(t);
+  const lab=createLab(game.connection,fixture('group',undefined,objects,randomUUID(),rain));
+  try { await twoReceipts(game,lab,()=>{},{t,mode:'success',rain}); }
+  finally { await lab.stop(); }
+});
 
 async function exerciseTimer(t,game,h,el,request,project,mode,check) {
   // The fast ACP fixture can reach the server's per-token limit in one second.
@@ -674,7 +745,8 @@ for(const newChat of [false,true]) test('Windows Actions: pinned ACP with a loop
     requests.push({path:req.url,model:body.model,names});
     privateLeak ||= /PRIVATE_|local-player/.test(raw);
     briefSeen ||= raw.includes(brief.toLowerCase());
-    const index=requests.length;
+    const rain=newChat && requests.length===7;
+    const index=requests.length-(newChat && requests.length>=7?1:0);
     const name=index===7?'tus_world_preview':['tus_world_state',group?'tus_world_preview':'tus_world_action'][index<=3?index-1:index-4];
     const send=(delta,finish_reason=null)=>res.write('data: '+JSON.stringify({
       id:'chatcmpl-'+index,object:'chat.completion.chunk',created:1720000000,model:'fixture',
@@ -683,7 +755,7 @@ for(const newChat of [false,true]) test('Windows Actions: pinned ACP with a loop
     res.writeHead(200,{'content-type':'text/event-stream'});
     send({role:'assistant'});
     if (name) send({tool_calls:[{index:0,id:'call_'+index,type:'function',function:{name,arguments:index===7?JSON.stringify({durationSeconds:1}):name==='tus_world_preview'?JSON.stringify({objects:index===5?pair:objects}):'{}'}}]});
-    else send({content:'Preview ready.'});
+    else send({content:rain?'The rain sensor is absent in this catalog. A button timer can control the lamp but cannot detect rain.':'Preview ready.'});
     send({},name?'tool_calls':'stop');
     res.end('data: [DONE]\n\n');
   });
@@ -752,18 +824,23 @@ for(const newChat of [false,true]) test('Windows Actions: pinned ACP with a loop
       assert.ok(payloads[0].includes(brief.toLowerCase()));
       assert.equal(payloads[3].includes(brief.toLowerCase()),!newChat);
       assert.ok(payloads[3].includes('Continue this workshop'));
-    },{t,mode:'success',check:ids=>{
+    },{t,mode:'success',rain:newChat?'absent':null,check:ids=>{
       assert.equal(launches,newChat?2:1);
       assert.equal(privateLeak,false);
       assert.equal(payloads.some(payload=>[...protectedValues,...ids].some(value=>payload.includes(value))),false);
-      assert.equal(requests.length,8);
+      assert.equal(requests.length,newChat?9:8);
+      if(newChat){
+        assert.ok(payloads[6].includes('Can rain trigger this lamp? Catalog check: rain sensor absent'));
+        assert.ok(!payloads[6].includes('Propose a short timer'));
+        assert.ok(payloads[7].includes('The rain sensor is absent'));
+      }
       if(newChat)for(const raw of payloads.slice(3)){
         assert.ok(!raw.includes(brief.toLowerCase()) && !raw.includes('Synthetic design brief:'));
         assert.ok(!raw.includes(path.basename(path.dirname(firstRun.cwd))) && !raw.includes(firstRun.key));
       }
       assert.equal(payloads[6].includes(brief.toLowerCase()),!newChat);
       assert.ok(payloads[6].includes('Continue this workshop') &&
-        payloads[6].includes('Propose a short timer'));
+        payloads[newChat?7:6].includes('Propose a short timer'));
     }},newChat);
   } finally {await persistent.stop();}
 });

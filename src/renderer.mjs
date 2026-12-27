@@ -3399,6 +3399,7 @@ function setupOpenCode() {
   const more=$('oc-more'),again=$('oc-again'),newChat=$('oc-new-chat'),lampIds=[];
   let follow,submitting,retained=false;
   const keepTimer=$('oc-keep-timer'),timerConsent=$('oc-timer-consent'),timerRequest=$('oc-timer-request');
+  const rain=$('oc-rain'),rainConsent=$('oc-rain-consent'),rainRequest=$('oc-rain-request');
   let timer;
   const meshes=[];
   $('oc-lab').hidden=false;
@@ -3431,6 +3432,7 @@ function setupOpenCode() {
     submitting=follow=null;retained=false;
     timer=null;
     $('oc-timer-offer').hidden=$('oc-timer').hidden=true;
+    hideRain();
     keepTimer.checked=timerConsent.checked=false;
     timerConsent.disabled=timerRequest.disabled=true;
     $('oc-follow').hidden=true;
@@ -3503,6 +3505,30 @@ function setupOpenCode() {
       !personalProjectMutation && !readPendingPersonalProjectApply() && lampReady() &&
       worldState.revision===timer.revision;
   }
+  function hideRain() {
+    rain.hidden=rainConsent.disabled=rainRequest.disabled=true;
+    rainConsent.checked=false;
+  }
+  rainConsent.onchange=()=>{rainRequest.disabled=rain.hidden || !timer?.key || !rainConsent.checked;};
+  rainRequest.onclick=async()=>{
+    if (rain.hidden || !timer?.key || rainRequest.disabled || !rainConsent.checked) return;
+    if (!timerCurrent()) return abort();
+    const key=timer.key, request=++generation;
+    timer.key=null;
+    hideRain();
+    timerConsent.checked=false;
+    timerConsent.disabled=timerRequest.disabled=true;
+    status.textContent='Checking the catalog and asking OpenCode…';
+    try {
+      const result=await bridge.openCode('ask-rain',{id:key,consent:true,url:settings.serverUrl,token:settings.token});
+      if (request!==generation) return;
+      if (!timerCurrent()) return abort();
+      if (!result?.timerKey || !result.answer) throw Error();
+      timer.key=result.timerKey;
+      timerConsent.disabled=false;
+      status.textContent='OpenCode: '+result.answer+' No changes made. Request a timer preview separately or Stop.';
+    } catch { if (request===generation) endConversation('Rain sensor answer unconfirmed. No timer requested.'); }
+  };
   timerConsent.onchange=()=>{timerRequest.disabled=!timer?.key || !timerConsent.checked;};
   timerRequest.onclick=async()=>{
     if (!timer?.key || timerRequest.disabled || !timerConsent.checked) return;
@@ -3511,6 +3537,7 @@ function setupOpenCode() {
     timer.key=null;
     timerConsent.checked=false;
     timerConsent.disabled=timerRequest.disabled=true;
+    hideRain();
     status.textContent='Requesting a timer preview in this conversation…';
     try {
       const result=await bridge.openCode('timer-preview',{id:key,consent:true,url:settings.serverUrl,token:settings.token});
@@ -3651,8 +3678,9 @@ function setupOpenCode() {
         timer={...first,operationId:pending.operationId,key:result.timerKey,revision:result.revision};
         if (!timerCurrent()) return abort();
         $('oc-timer').hidden=false;
+        rain.hidden=rainConsent.disabled=false;
         timerConsent.disabled=false;
-        status.textContent='Two receipts confirmed. Request a timer in this conversation or Stop to finish.';
+        status.textContent='Two receipts confirmed. Ask about rain, request a timer preview or Stop to finish.';
         return;
       }
       if (pair && result.complete) {

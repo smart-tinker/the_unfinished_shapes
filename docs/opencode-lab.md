@@ -71,11 +71,21 @@ after placing the two objects without a link or timer. Check both receipts after
 the same profile. Stop, a changed context, an unconfirmed Apply or a lost process ends
 continuation. Recovery can reconcile the saved operation, never restart the conversation.
 
-## Optional third prompt for a lamp timer
+## Optional rain question and lamp timer
+
+After confirming the pair with the conversation kept open, you may first consent to
+**Ask about a rain sensor**. This sends one fixed question in the current synthetic
+chat with the checked sensor status and timer availability. No tool actions are
+allowed for this answer. OpenCode chooses between two constrained explanations.
+TUS checks the answer against the local catalog and both receipts before showing it.
+An unconfirmed response ends continuation. A button timer cannot sense weather.
+The question has the same 90-second bound inside the original 180-second deadline.
+It neither requests a timer nor carries consent forward.
 
 Before applying the pair, choose to keep the same conversation open. The original time
 limit still applies. Once both receipts are confirmed, consent separately and request
-the timer preview. This is the third and last explicit prompt. Provider calls and retries\nare not capped by the prompt count. The model proposes only an integer duration in seconds. TUS resolves
+the timer preview. This is the last explicit prompt (third, or fourth with the rain question). Provider calls and retries
+are not capped by the prompt count. The model proposes only an integer duration in seconds. TUS resolves
 the objects locally from the second receipt and previews button/configure_lamp_rule
 on the local server. Stop or Cancel leaves the pair unlinked.
 
