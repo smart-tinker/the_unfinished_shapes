@@ -41,7 +41,7 @@ selected criterion. A changed project or stale scene requires another preview. A
 interruption reopen the same profile and check Personal projects. Refresh receipts first.
 Use Resume only to submit the saved operation again if the result remains unknown.
 
-## Continue in the same conversation
+## Choose a conversation for criterion 2
 
 Start in a new project with two criteria. Choose the first criterion for the workshop.
 After its preview, the same ACP process is available for at most three minutes, with
@@ -50,8 +50,19 @@ You can rotate the camera. If the proposed blocks would change your standing hei
 the client closes the conversation before Apply. Nothing is built or requested again automatically.
 Apply the workshop, wait for its receipt and enable Lamp
 build manually if necessary. Stay in the same scene without moving or editing objects.
-Check the second criterion locally, review the data warning and explicitly consent again.
-Request the second preview. Only the approved synthetic block designs and a fixed request
+Check the second criterion locally. By default the same conversation continues.
+To start a second Alice chat instead, select **Start a new Alice chat**. Changing the
+choice clears consent. Review the external data warning, consent again and click
+**Preview button and lamp**. Selecting the checkbox alone sends nothing.
+
+The new chat option closes the first process and removes its workspace before opening
+a fresh Big Pickle session with separate storage and tools. TUS keeps the project binding
+locally. It sends no previous brief or chat history to the second session. Provider-side
+retention still applies. Stop, cleanup failure or a changed scene ends continuation.
+You can switch once in this launch. The switch counts toward both the 90-second request
+limit and the original 180 seconds. It adds no prompt. The optional timer stays in
+the chat that proposed the pair.
+ Only the approved synthetic block designs and a fixed request
 are needed for this turn. Neither the receipt nor the project is sent to the model.
 
 Review one button and one lamp. Cancel or apply them together to criterion 2.
@@ -64,7 +75,7 @@ continuation. Recovery can reconcile the saved operation, never restart the conv
 
 Before applying the pair, choose to keep the same conversation open. The original time
 limit still applies. Once both receipts are confirmed, consent separately and request
-the timer preview. The model proposes only an integer duration in seconds. TUS resolves
+the timer preview. This is the third and last explicit prompt. Provider calls and retries\nare not capped by the prompt count. The model proposes only an integer duration in seconds. TUS resolves
 the objects locally from the second receipt and previews button/configure_lamp_rule
 on the local server. Stop or Cancel leaves the pair unlinked.
 

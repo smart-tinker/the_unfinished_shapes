@@ -158,7 +158,7 @@ app.whenReady().then(async()=>{
     if (action==='confirm') return lab.confirm(value.id,value.receipt,value.keepTimer);
     if (action==='timer-preview') return lab.timerPreview(value.id,value.consent);
     if (action==='timer-apply') return lab.applyTimer(value.id);
-    if (action==='more') return lab.more(value.id,value.target,value.consent);
+    if (action==='more') return lab.more(value.id,value.target,value.consent,value.newChat);
     return lab.decide(value.id,action,value.target);
   });
   handle('settings:load', async()=>{const current=await settings();return {...current,serverUrl:current.serverUrl||localUrl,token:current.serverUrl?'':localToken};});

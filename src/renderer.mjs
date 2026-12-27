@@ -3396,7 +3396,7 @@ function setupOpenCode() {
   const apply=$('oc-apply'), cancel=$('oc-cancel'), status=$('oc-status');
   const task=$('oc-task'), criterion=$('oc-criterion');
   let preview, target, generation=0, attempted=false, selection;
-  const more=$('oc-more'),again=$('oc-again'),lampIds=[];
+  const more=$('oc-more'),again=$('oc-again'),newChat=$('oc-new-chat'),lampIds=[];
   let follow,submitting,retained=false;
   const keepTimer=$('oc-keep-timer'),timerConsent=$('oc-timer-consent'),timerRequest=$('oc-timer-request');
   let timer;
@@ -3434,8 +3434,8 @@ function setupOpenCode() {
     keepTimer.checked=timerConsent.checked=false;
     timerConsent.disabled=timerRequest.disabled=true;
     $('oc-follow').hidden=true;
-    more.disabled=again.disabled=true;
-    again.checked=false;
+    more.disabled=again.disabled=newChat.disabled=true;
+    again.checked=newChat.checked=false;
     preview=target=null;
     apply.hidden=cancel.hidden=stop.hidden=true;
     consent.checked=false;
@@ -3474,25 +3474,27 @@ function setupOpenCode() {
     if (target) return;
     const ready=lampReady() && !personalProjectsLoading;
     more.disabled=!ready || !again.checked;
-    again.disabled=!ready;
-    status.textContent=ready?'Workshop confirmed. Continue in the same conversation for criterion 2.':
+    again.disabled=newChat.disabled=!ready;
+    const chat=newChat.checked?'a new Alice chat':'the same conversation';
+    status.textContent=ready?'Workshop confirmed. Continue in '+chat+' for criterion 2.':
       'Workshop confirmed. Enable Lamp build manually and wait for the updated world.';
   }
   again.onchange=()=>{if(follow)syncFollow();};
+  newChat.onchange=()=>{again.checked=false;if(follow)syncFollow();};
   more.onclick=async()=>{
     if (!follow || target || more.disabled || !again.checked || !lampReady() || !followCurrent()) return;
     const request=++generation;
     target={ownerId:follow.ownerId,worldId:follow.worldId,projectId:follow.projectId,projectRevision:follow.projectRevision+1,
       criterionIndex:1,revision:worldState.revision,catalogVersion:follow.catalogVersion};
-    more.disabled=again.disabled=true;
+    more.disabled=again.disabled=newChat.disabled=true;
     again.checked=false;
-    status.textContent='Requesting one button and one lamp…';
+    status.textContent=newChat.checked?'Closing this chat and requesting the pair in a new Alice chat…':'Requesting one button and one lamp…';
     try {
-      const result=await bridge.openCode('more',{id:follow.next,target,consent:true,url:settings.serverUrl,token:settings.token});
+      const result=await bridge.openCode('more',{id:follow.next,target,consent:true,newChat:newChat.checked,url:settings.serverUrl,token:settings.token});
       if (request!==generation) return;
       if (!valid()) return abort();
       show(result);
-    } catch { if(request===generation) endConversation('Continuation unavailable. No new conversation or Apply sent.'); }
+    } catch { if(request===generation) endConversation('Continuation unavailable. No pair Apply sent.'); }
   };
   function timerCurrent() {
     const project=personalProjects.find(p=>p.id===timer.projectId);

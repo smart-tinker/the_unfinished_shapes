@@ -103,11 +103,13 @@ async function listenMcp(tools,call) {
   const address=()=>'127.0.0.1:'+server.address().port;
   await new Promise((resolve,reject)=>server.once('error',reject).listen(0,'127.0.0.1',resolve));
   return {config:labConfig('http://'+address()+'/mcp',authorization,tools),
-    close(){server.close();server.closeAllConnections();}};
+    close(){return new Promise((resolve,reject)=>{
+      server.close(error=>error?reject(error):resolve());
+      server.closeAllConnections();
+    });}};
 }
 
-// One session per lab exercise. Only a verified workshop can authorize one more prompt.
-async function prompt({child,cwd}, turn, signal, expected) {
+async function openSession({child,cwd}, turn, signal, expected) {
   const lines=createInterface({input:child.stdout});
   const iterator=lines[Symbol.asyncIterator]();
   const exited=new Promise(resolve=>child.once('exit',resolve).once('error',resolve));
@@ -155,6 +157,7 @@ async function prompt({child,cwd}, turn, signal, expected) {
     const timer=setTimeout(()=>child.kill(),2000);
     await exited;
     clearTimeout(timer);
+    requireLab(child.exitCode!==null || child.signalCode);
   };
   turn.ask=async(id,text)=>{
     requireLab(!turn.asking && turn.sessionId && child.stdin.writable && child.exitCode===null && !child.signalCode);
@@ -170,7 +173,6 @@ async function prompt({child,cwd}, turn, signal, expected) {
   check(session.configOptions);
   requireLab(typeof session.sessionId==='string' && session.sessionId.length>0);
   turn.sessionId=session.sessionId;
-  await turn.ask(3,turn.brief ?? 'Call tus_world_state first, then tus_world_action once, both with empty arguments, to preview the blue block at (3,1,4). Finish immediately after preview.');
 }
 
 export function createLab(connection, launch, expected=model) {
@@ -264,16 +266,29 @@ export function createLab(connection, launch, expected=model) {
       return {next:turn.next,revision};
     } catch(error) { await finish(turn); throw error; }
   }
-  async function more(id,target,consent) {
-    const turn=current;
-    requireLab(turn?.next && turn.next===id && consent===true);
+  async function more(id,target,consent,newChat=false) {
+    let turn=current;
+    requireLab(turn?.next && turn.next===id && consent===true && typeof newChat==='boolean');
     turn.next=null;
     const timer=setTimeout(()=>turn.controller.abort(),90000);
     try {
       const revision=await verify(turn,true);
       requireLab(isDeepStrictEqual(target,{...turn.target,criterionIndex:1,revision}));
-      turn.target=structuredClone(target);
-      turn.pair=true;
+      if (newChat) {
+        const {controller,deadline,state,records,sessionId,child}=turn;
+        requireLab(child.exitCode===null && !child.signalCode && child.stdin.writable);
+        await turn.release();
+        controller.signal.throwIfAborted();
+        // Carry only local evidence and the original deadline across the process boundary.
+        turn=current={controller,deadline,state,records,target:structuredClone(target),pair:true};
+        await connect(turn);
+        requireLab(turn.sessionId!==sessionId);
+        watch(turn);
+        requireLab(await verify(turn,true)===revision);
+      } else {
+        turn.target=structuredClone(target);
+        turn.pair=true;
+      }
       turn.proposal=null;
       turn.seen=turn.requested=false;
       await turn.ask(4,'Continue this workshop. Call tus_world_state, then tus_world_preview once with exactly one button and one lamp near the workshop, no other objects. Keep the button center within three units of the origin. Use position, size and #rrggbb color. No timer or link. Finish after preview.');
@@ -340,31 +355,21 @@ export function createLab(connection, launch, expected=model) {
   }
   async function finish(turn) {
     if (current===turn) current=null;
+    clearTimeout(turn.deadline);
     turn.controller.abort();
     await turn.release?.();
   }
-  async function start(consent,workshop) {
-    requireLab(consent===true && !current && !submitted);
-    const turn=current={controller:new AbortController()};
-    const signal=turn.controller.signal;
-    const timer=setTimeout(()=>turn.controller.abort(),90000);
-    let mcp,process,success=false,cleanup;
-    turn.release=()=>cleanup??=(async()=>{
-      clearTimeout(turn.deadline);
-      turn.session?.clear();
-      mcp?.close();
-      await turn.close?.();
-      await process?.cleanup();
-    })();
+  function watch(turn) {
+    requireLab(turn.child.exitCode===null && !turn.child.signalCode && !turn.controller.signal.aborted);
+    turn.lost=()=>{if (current===turn) void finish(turn).catch(()=>{});};
+    turn.child.once('exit',turn.lost);
+    turn.controller.signal.addEventListener('abort',turn.lost,{once:true});
+  }
+  async function connect(turn) {
+    const {signal}=turn.controller;
+    if (turn.target) turn.session=createGameToolSession(connection);
+    let mcp,process,cleanup;
     try {
-      turn.state=await empty();
-      if (workshop!==undefined) {
-        turn.brief=workshopPrompt(workshop.task);
-        turn.target=structuredClone(workshop.target);
-        const project=await checkProject(turn);
-        if (turn.target.criterionIndex===0 && project.criteria.length>=2 && !project.operations.length) turn.records=[];
-        turn.session=createGameToolSession(connection);
-      }
       mcp=await listenMcp(turn.target?workshopTools:tools,async ({name,arguments:args,_meta})=>{
         signal.throwIfAborted();
         requireLab(turn.asking && turn.sessionId && turn.sessionId===_meta?.['ai.opencode/sessionID'] &&
@@ -412,20 +417,52 @@ export function createLab(connection, launch, expected=model) {
       });
       signal.throwIfAborted();
       process=await launch(mcp.config,signal);
-      await prompt(process,turn,signal,expected);
+    } catch(error) {
+      await mcp?.close();
+      throw error;
+    }
+    turn.child=process.child;
+    turn.release=()=>cleanup??=(async()=>{
+      if (turn.lost) {
+        turn.child.off('exit',turn.lost);
+        signal.removeEventListener('abort',turn.lost);
+      }
+      turn.session?.clear();
+      try { await mcp.close(); }
+      finally {
+        try { await turn.close(); }
+        finally { await process.cleanup(); }
+      }
+    })();
+    await openSession(process,turn,signal,expected);
+  }
+  async function start(consent,workshop) {
+    requireLab(consent===true && !current && !submitted);
+    const turn=current={controller:new AbortController()};
+    const signal=turn.controller.signal;
+    const timer=setTimeout(()=>turn.controller.abort(),90000);
+    let success=false;
+    try {
+      turn.state=await empty();
+      if (workshop!==undefined) {
+        turn.brief=workshopPrompt(workshop.task);
+        turn.target=structuredClone(workshop.target);
+        const project=await checkProject(turn);
+        if (turn.target.criterionIndex===0 && project.criteria.length>=2 && !project.operations.length) turn.records=[];
+      }
+      await connect(turn);
+      await turn.ask(3,turn.brief ?? 'Call tus_world_state first, then tus_world_action once, both with empty arguments, to preview the blue block at (3,1,4). Finish immediately after preview.');
       requireLab(isDeepStrictEqual(turn.state,await empty()));
       if (turn.target) await checkProject(turn);
       if (turn.records) {
-        const lost=()=>{if (current===turn) void finish(turn).catch(()=>{});};
-        signal.addEventListener('abort',lost,{once:true});
-        process.child.once('exit',lost);
-        requireLab(process.child.exitCode===null && !process.child.signalCode);
-        turn.deadline=setTimeout(lost,180000);
+        watch(turn);
+        const controller=turn.controller;
+        turn.deadline=setTimeout(()=>controller.abort(),180000);
       }
       success=true;
     } finally {
       clearTimeout(timer);
-      try { if (!success || signal.aborted || !turn.records) await turn.release(); }
+      try { if (!success || signal.aborted || !turn.records) await turn.release?.(); }
       catch (error) { current=null; throw error; }
       if (!success || signal.aborted) current=null;
     }
