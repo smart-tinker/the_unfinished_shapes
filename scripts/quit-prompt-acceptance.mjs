@@ -647,7 +647,6 @@ async function assertKnownStatusDetailIsRecognized(app, pid, ownerWindow, runUia
 
 export async function withConnectedWindowClose(app, executable, root, exercise) {
   const owner = await promptOwnerWindowIdentity(app, executable);
-  assert.equal(owner.processId, app.process().pid);
   const directory = path.join(root, 'tus-uia-' + randomBytes(16).toString('hex'));
   let mode = 'initialize';
   try {

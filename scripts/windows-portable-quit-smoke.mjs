@@ -59,29 +59,52 @@ async function assertTurnUnknown(page) {
   await page.locator('#agent-controls-close').click();
 }
 
-async function exitCleanly(child, verify = async () => {}) {
+async function closeAndVerify(launcher, mainPid, children, url, closeWindow) {
+  // On Windows Playwright may expose cmd.exe. Hold the Electron process handle
+  // before closing the window so its actual exit code survives process teardown.
+  const observer = execFile('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command',
+    "$ErrorActionPreference='Stop'; $main=[Diagnostics.Process]::GetProcessById(" + mainPid + "); " +
+    "$null=$main.Handle; [Console]::Write('R'); [Console]::Out.Flush(); $main.WaitForExit(); exit $main.ExitCode"],
+    { windowsHide: true, timeout: 45000 });
   let timer;
   try {
+    const observed = once(observer, 'exit');
+    const ready = await Promise.race([once(observer.stdout, 'data'), observed]);
+    assert.equal(String(ready[0]), 'R', 'attached to live Electron main');
+    await closeWindow();
+    mark('wait-natural-exit');
     await Promise.race([
       (async () => {
-        const code = child.exitCode !== null || child.signalCode !== null ? child.exitCode : (await once(child, 'exit'))[0];
-        assert.equal(code, 0, 'portable main process exited cleanly');
-        await verify();
+        const code = launcher.exitCode !== null || launcher.signalCode !== null
+          ? launcher.exitCode : (await once(launcher, 'exit'))[0];
+        assert.equal(code, 0, 'portable launcher exited cleanly');
+        assert.equal((await observed)[0], 0, 'Electron main exited cleanly');
+        mark('exit-zero-check-children');
+        const pids = new Set([launcher.pid, mainPid, ...children.map(p => p.ProcessId)]);
+        assert.deepEqual(await childProcesses(...pids), [], 'no remaining portable descendants');
+        for (const pid of pids) assert.throws(() => process.kill(pid, 0), { code: 'ESRCH' });
+        mark('check-listener');
+        const socket = connect(Number(new URL(url).port), '127.0.0.1');
+        try { await assert.rejects(once(socket, 'connect'), { code: 'ECONNREFUSED' }); }
+        finally { socket.destroy(); }
       })(),
       new Promise((_, reject) => {
         timer = setTimeout(() => reject(new Error('Portable shutdown exceeded 15 seconds')), 15000);
       }),
     ]);
-  } finally { clearTimeout(timer); }
+  } finally {
+    clearTimeout(timer);
+    if (observer.exitCode === null && observer.signalCode === null) observer.kill();
+  }
 }
 
-async function childProcesses(pid) {
-  assert.ok(Number.isSafeInteger(pid) && pid > 0);
+async function childProcesses(...pids) {
+  assert.ok(pids.length && pids.every(pid => Number.isSafeInteger(pid) && pid > 0));
   const { stdout } = await run('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command',
     "$ErrorActionPreference='Stop'; $all=Get-CimInstance Win32_Process -Property ProcessId,ParentProcessId,Name; " +
-    'function Get-ChildrenOf($parent) { foreach ($p in $all) { if ($p.ParentProcessId -eq $parent) { ' +
+    'function Get-ChildrenOf($parent) { foreach ($p in $all) { if ($parent -contains $p.ParentProcessId) { ' +
     '$p | Select-Object ProcessId,Name; Get-ChildrenOf $p.ProcessId } } }; ' +
-    'ConvertTo-Json -Compress -InputObject @(Get-ChildrenOf ' + pid + ')'], { windowsHide: true, timeout: 10000 });
+    'ConvertTo-Json -Compress -InputObject @(Get-ChildrenOf @(' + pids.join(',') + '))'], { windowsHide: true, timeout: 10000 });
   return JSON.parse(stdout);
 }
 
@@ -166,11 +189,15 @@ async function exercisePortableQuit(executablePath, work) {
     const page = await app.firstWindow({ timeout: 15000 });
     page.setDefaultTimeout(15000);
     await page.waitForFunction(() => document.querySelector('#connection').textContent.includes('World connected'));
-    assert.equal((await app.evaluate(({ app }) => app.getPath('userData'))).toLowerCase(), profile.toLowerCase());
+    const { mainPid, userData } = await app.evaluate(({ app }) => ({
+      mainPid: process.pid, userData: app.getPath('userData'),
+    }));
+    assert.ok(Number.isSafeInteger(mainPid) && mainPid > 0);
+    assert.equal(userData.toLowerCase(), profile.toLowerCase());
     // Wait for the renderer's first position write before comparing either profile on disk.
     await page.waitForFunction(() => /^REV [1-9]\d*$/.test(document.querySelector('#revision').textContent));
     mark(name + '-ready');
-    return { app, page, profile, workspace };
+    return { app, page, profile, workspace, mainPid };
   }
 
   try {
@@ -179,20 +206,27 @@ async function exercisePortableQuit(executablePath, work) {
     const peerWorld = await world(peer.page);
     assert.equal(peerWorld.thread, '');
     assert.match(peerWorld.url, /^http:\/\/127\.0\.0\.1:\d+$/);
-    const peerPid = peer.app.process().pid;
+    const peerPid = peer.mainPid;
     const peerSaved = await snapshot(peer.profile);
     mark('peer-minimize');
-    const peerId = await peer.app.evaluate(({ BrowserWindow }) => {
-      const [window] = BrowserWindow.getAllWindows();
-      window.minimize();
-      return window.id;
-    });
-    // A minimized renderer need not receive animation frames.
-    await peer.page.waitForFunction(() => document.hidden, null, { polling: 100 });
-    assert.ok(await peer.app.evaluate(({ BrowserWindow }, id) =>
-      BrowserWindow.fromId(id).isMinimized(), peerId));
+    // A minimized renderer can stop polling. Bound the main-process request from the worker.
+    let peerId, minimizeTimer;
+    try {
+      peerId = await Promise.race([
+        peer.app.evaluate(async ({ BrowserWindow }) => {
+          const [window] = BrowserWindow.getAllWindows();
+          window.minimize();
+          while (!window.isMinimized()) await new Promise(resolve => setTimeout(resolve, 100));
+          return window.id;
+        }),
+        new Promise((_, reject) => {
+          minimizeTimer = setTimeout(() => reject(new Error('Peer minimize exceeded 15 seconds')), 15000);
+        }),
+      ]);
+    } finally { clearTimeout(minimizeTimer); }
     mark('peer-minimized');
-    const { app, page, profile, workspace } = await launch('portable-error');
+    const { app, page, profile, workspace, mainPid } = await launch('portable-error');
+    assert.notEqual(mainPid, peerPid);
     assert.match(process.execPath, /[\\/]node\.exe$/i);
     await writeFile(path.join(workspace, 'app-server'), '(' + controlledServer.toString() + ')();', { flag: 'wx' });
     mark('connect-settings');
@@ -222,6 +256,7 @@ async function exercisePortableQuit(executablePath, work) {
     mark('turn-unknown');
     const saved = await snapshot(profile);
     await withConnectedWindowClose(app, executablePath, work, async (pid, closeWindow) => {
+      assert.equal(pid, mainPid);
       mark('window-close-keep-open');
       await closeWindow('keep-open');
       mark('keep-open-controls');
@@ -231,23 +266,13 @@ async function exercisePortableQuit(executablePath, work) {
       const children = await childProcesses(pid);
       assert.equal(children.filter(p => p.Name.toLowerCase() === 'node.exe').length, 1, 'one live controlled app-server');
       assert.ok(children.some(p => p.Name.toLowerCase() === path.basename(executablePath).toLowerCase()), 'portable subprocesses present');
-      assert.notEqual(pid, peerPid);
+      assert.equal(await peer.app.evaluate(() => process.pid), peerPid);
       assert.equal(peer.app.process().exitCode, null);
       const peerSocket = connect(Number(new URL(peerWorld.url).port), '127.0.0.1');
       try { await once(peerSocket, 'connect'); }
       finally { peerSocket.destroy(); }
       mark('window-close-quit-anyway');
-      await closeWindow('quit-anyway');
-      mark('quit-anyway-wait-exit');
-      await exitCleanly(app.process(), async () => {
-        mark('exit-zero-check-children');
-        assert.deepEqual(await childProcesses(pid), [], 'no remaining portable descendants');
-        for (const child of children) assert.throws(() => process.kill(child.ProcessId, 0), { code: 'ESRCH' });
-        mark('check-listener');
-        const socket = connect(Number(new URL(first.url).port), '127.0.0.1');
-        try { await assert.rejects(once(socket, 'connect'), { code: 'ECONNREFUSED' }); }
-        finally { socket.destroy(); }
-      });
+      await closeAndVerify(app.process(), mainPid, children, first.url, () => closeWindow('quit-anyway'));
     });
     mark('check-calls-peer');
     const calls = (await readFile(path.join(workspace, 'calls'), 'utf8')).trim().split('\n');
@@ -261,6 +286,7 @@ async function exercisePortableQuit(executablePath, work) {
       window.focus();
       return process.pid;
     }, peerId), peerPid);
+    await peer.page.bringToFront();
     await peer.page.waitForFunction(() => !document.hidden && document.hasFocus());
     assert.ok(await peer.app.evaluate(({ BrowserWindow }, id) => {
       const window = BrowserWindow.fromId(id);
@@ -271,12 +297,13 @@ async function exercisePortableQuit(executablePath, work) {
     await peer.page.locator('#settings-close').click();
     assert.deepEqual(await world(peer.page), peerWorld);
     mark('peer-close');
-    await peer.app.evaluate(({ BrowserWindow }, id) => {
-      const window = BrowserWindow.fromId(id);
-      setImmediate(() => window.close());
-    }, peerId);
-    mark('peer-wait-exit');
-    await exitCleanly(peer.app.process());
+    const peerChildren = await childProcesses(peerPid);
+    assert.ok(peerChildren.some(p => p.Name.toLowerCase() === path.basename(executablePath).toLowerCase()));
+    await closeAndVerify(peer.app.process(), peerPid, peerChildren, peerWorld.url, () =>
+      peer.app.evaluate(({ BrowserWindow }, id) => {
+        const window = BrowserWindow.fromId(id);
+        setImmediate(() => window.close());
+      }, peerId));
     mark('check-profiles');
     assert.ok(JSON.stringify(await snapshot(profile)) === JSON.stringify(saved), 'first world and settings preserved');
     assert.ok(JSON.stringify(await snapshot(peer.profile)) === JSON.stringify(peerSaved), 'peer world and settings preserved');
