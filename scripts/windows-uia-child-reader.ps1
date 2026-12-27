@@ -92,7 +92,7 @@ public static class TusUiaReader
     {
         string exact = p.expectedDetails[index];
         if (String.Equals(detail, exact, StringComparison.Ordinal)) return true;
-        if (index != 0 || detail == null) return false;
+        if (p.expectedDetails.Length == 1 || index != 0 || detail == null) return false;
         string prefix = p.goalStatusPrefix, suffix = ". " + exact;
         int length = detail.Length - prefix.Length - suffix.Length;
         return length > 0 && detail.StartsWith(prefix, StringComparison.Ordinal) &&

@@ -68,6 +68,13 @@ public static class SyntheticWalker
         foreach (string status in new[] { "", "bad\rstatus", "bad\nstatus" })
             Check(p, "mismatch", m, prefix + status + ". " + d);
         Check(p, "mismatch", other, prefix + "active. " + detail);
+        var connected = new TusUiaReader.Payload {
+            expectedMessages = new[] { m }, expectedDetails = new[] { d }, goalStatusPrefix = prefix
+        };
+        Check(connected, "matched-0", m, d);
+        Check(connected, "mismatch", m, prefix + "active. " + d);
+        Check(connected, "mismatch", other, detail);
+        Check(connected, "mismatch", m, d + " changed");
         var many = new List<string>();
         for (int i = 0; i < 64; i++) many.Add("item" + i);
         Check(p, "mismatch", many.ToArray());
