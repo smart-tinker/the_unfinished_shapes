@@ -61,9 +61,10 @@ The updater offers Stable releases only; its channel selector and saved channel 
 
 Only on reviewed `release/0.1.0-rc44` code containing this mode, explicitly select
 `operation=verify-rc44` in Stage. Omitting the input keeps ordinary **staging**.
-The independent Windows job uses the existing draft-reader privilege
-(`contents: write` for the job). Only acquisition receives GH_TOKEN as an
-environment variable. It reads draft 499661834 by fixed asset IDs. The signed
+The independent Windows job requests only `contents: read`. Only acquisition
+receives GH_TOKEN as an environment variable. It requests draft 499661834 and
+its fixed asset IDs. A real dispatch must confirm draft access. If GitHub denies
+access the check fails without retrying with broader permissions. The signed
 source is the original tag commit, distinct from the check's workflow checkout.
 
 Before launch the check pins the three sizes and hashes, manifest, ASAR version

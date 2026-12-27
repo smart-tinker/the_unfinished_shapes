@@ -116,7 +116,7 @@ jobs:
     timeout-minutes: 15
     # Draft access only. No OIDC, attestation, upload or publication steps.
     permissions:
-      contents: write
+      contents: read
     steps:
       - uses: actions/checkout@v7
         with:

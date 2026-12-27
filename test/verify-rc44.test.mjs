@@ -9,6 +9,9 @@ import { checkDraft, checkFile, checkManifest, checkEvidence, rc } from '../scri
 
 test('manual verification cannot enter staging, including on failure', async () => {
   const stage = (await readFile(new URL('../.github/workflows/stage-release.yml', import.meta.url), 'utf8')).replaceAll('\r', '');
+  const verifier = stage.split('  verify-portable:\n')[1].split(/^  [\w-]+:\n/m)[0];
+  assert.match(verifier, /^    permissions:\n      contents: read\n    steps:$/m);
+  assert.doesNotMatch(verifier, /\bwrite\b/);
   const gate = job => stage.split('  ' + job + ':\n')[1].match(/^    if: (.+)$/m)[1];
   const github = { repository: rc.repository, event_name: 'workflow_dispatch',
     ref: 'refs/heads/release/0.1.0-rc44', event: { repository: { private: false }, inputs: {} } };
