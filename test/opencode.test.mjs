@@ -11,6 +11,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { createLab, labConfig } from '../src/opencode.mjs';
 import { environment, launchWindows, newLabProfile } from '../src/opencode-windows.mjs';
+import { movePlayer } from '../src/movement.mjs';
 import { createWorldServer } from '../src/server.mjs';
 
 async function world(t,role='admin') {
@@ -79,11 +80,11 @@ for await (const line of (await import('node:readline')).createInterface({input:
   console.log(JSON.stringify({jsonrpc:'2.0',id,result}));
 }
 `;
-function fixture(mode='',started=()=>{}) {
+function fixture(mode='',started=()=>{},group=objects) {
   return async config=>{
     const cwd=os.tmpdir();
     const child=spawn(process.execPath,['--input-type=module','-e',agent,mode],{
-      cwd,env:{OPENCODE_CONFIG_CONTENT:JSON.stringify(config),GROUP:JSON.stringify(objects),PAIR:JSON.stringify(pair)},stdio:['pipe','pipe','ignore']});
+      cwd,env:{OPENCODE_CONFIG_CONTENT:JSON.stringify(config),GROUP:JSON.stringify(group),PAIR:JSON.stringify(pair)},stdio:['pipe','pipe','ignore']});
     child.stdout.once('data',started);
     return {child,cwd,cleanup:()=>assert.ok(child.exitCode!==null || child.signalCode)};
   };
@@ -215,13 +216,16 @@ async function workshopGame(game,lab,lose=false) {
   select(project.id);
   const target={ownerId:'local-player',projectId:project.id,projectRevision:project.revision,
     criterionIndex:1,worldId:project.worldId,catalogVersion:h.context.worldState.catalogVersion,revision:h.context.worldState.revision};
-  async function propose(index=1) {
+  async function requestPreview(index) {
     el('oc-task').value=brief;el('oc-task').oninput();
     el('oc-criterion').value=String(index);el('oc-criterion').onchange();
     assert.equal(el('oc-send').disabled,true);
     el('oc-consent').checked=true;el('oc-consent').onchange();
     assert.equal(el('oc-send').disabled,false);
     await el('oc-send').onclick();
+  }
+  async function propose(index=1) {
+    await requestPreview(index);
     assert.equal(el('oc-apply').hidden,false,el('oc-status').textContent);
     assert.deepEqual([...meshes],objects);
     assert.equal((await game.state()).objects.length,0);
@@ -252,7 +256,7 @@ async function workshopGame(game,lab,lose=false) {
     }),objects);
     assert.equal(posts.length,1);
   }
-  return {h,el,project,other,posts,select,propose,apply,target,open,request,meshes};
+  return {h,el,project,other,posts,select,propose,requestPreview,apply,target,open,request,meshes};
 }
 
 test('workshop refuses private input, wrong binding and stopped previews',async t=>{
@@ -472,6 +476,49 @@ test('one live session verifies both groups and closes before restart',async t=>
   const lab=createLab(game.connection,config=>{launches++;return fixture('group')(config);});
   t.after(()=>lab.stop());
   await twoReceipts(game,lab,()=>assert.equal(launches,1));
+});
+
+for (const x of [6,0]) test('stationary workshop continuation with floor at x='+x,async t=>{
+  const game=await world(t);
+  const group=[{...objects[0],position:{x,y:0.25,z:0},size:{x:4,y:0.5,z:4}},objects[1]];
+  const lab=createLab(game.connection,fixture('group',undefined,group));
+  t.after(()=>lab.stop());
+  const {h,el,request,requestPreview,posts,meshes,project}=await workshopGame(game,lab);
+  const origin={x:0,y:0,z:0};
+  Object.assign(h.context,{playerPosition:origin,playerVelocityY:0,meId:'local-player',performance,
+    movementFrameEpoch:1,lastMovementSyncFrameEpoch:-1,lastMovementSyncAt:null,jumpRequested:false,moveRunning:false});
+  h.load('const positionKeyCoordinate','async function command(body)');
+  await h.run('syncPosition()');
+  await h.context.poll();
+  const before=await game.state();
+  assert.deepEqual(before.players[0].position,origin);
+  await requestPreview(0);
+  if (x===0 && el('oc-apply').hidden) {
+    assert.match(el('oc-status').textContent,/would move the player/i);
+    assert.equal(meshes.size,0);
+    assert.equal(posts.length,0);
+    assert.equal((await game.state()).revision,before.revision);
+    assert.equal((await request('/projects')).projects[0].operations.length,0);
+    return;
+  }
+  assert.deepEqual([...meshes],group);
+  await el('oc-apply').onclick();
+  assert.equal(el('oc-follow').hidden,false,el('oc-status').textContent);
+  const built=await game.state();
+  const moved=movePlayer(built,built.players[0],{position:origin,jump:false},1/60);
+  assert.deepEqual(moved.position,{...origin,y:x===0?0.5:0});
+  Object.assign(h.context,{playerPosition:moved.position,playerVelocityY:moved.velocityY,movementFrameEpoch:2});
+  await h.run('syncPosition()');
+  const after=await game.state();
+  assert.deepEqual(after.players[0].position,moved.position);
+  assert.equal(after.revision,built.revision+(x===0?1:0));
+  await h.context.poll();
+  assert.equal(posts.length,1);
+  const saved=(await request('/projects')).projects.find(p=>p.id===project.id);
+  assert.deepEqual(saved.operations[0].objectIds,after.objects.map(o=>o.id));
+  if (x===0) assert.match(el('oc-status').textContent,/Context changed/);
+  assert.equal(el('oc-follow').hidden,false,
+    'idle physics moved the player to y='+moved.position.y+' after Apply, revision '+built.revision+' -> '+after.revision+' closed continuation despite the saved receipt');
 });
 
 for(const reason of ['lost','stop','changed','exit','extra']) test('no follow-up after '+reason,async t=>{
