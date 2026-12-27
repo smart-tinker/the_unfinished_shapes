@@ -7,6 +7,27 @@ import { promisify } from 'node:util';
 
 const runPowerShell = promisify(execFile);
 
+test('portable process snapshot preserves nested children and excludes unrelated branches', { skip: process.platform !== 'win32' }, async () => {
+  const { descendantQuery } = await import('../scripts/windows-portable-quit-smoke.mjs');
+  const snapshot = `
+    $ErrorActionPreference = 'Stop'
+    $all = @(
+      [pscustomobject]@{ProcessId=31; ParentProcessId=[uint32]21; Name='node.exe'}
+      [pscustomobject]@{ProcessId=21; ParentProcessId=[uint32]10; Name='client.exe'}
+      [pscustomobject]@{ProcessId=41; ParentProcessId=[uint32]40; Name='node.exe'}
+      [pscustomobject]@{ProcessId=22; ParentProcessId=[uint32]10; Name='gpu.exe'}
+    )
+  `;
+  const { stdout } = await runPowerShell('powershell.exe', [
+    '-NoProfile', '-NonInteractive', '-Command', snapshot + descendantQuery(10),
+  ], { windowsHide: true, timeout: 10000 });
+  assert.deepEqual(JSON.parse(stdout), [
+    { ProcessId: 21, Name: 'client.exe' },
+    { ProcessId: 31, Name: 'node.exe' },
+    { ProcessId: 22, Name: 'gpu.exe' },
+  ]);
+});
+
 test('real native quit prompt runs without CI auto-confirm and skips closed-app cleanup', async () => {
   const source = await readFile(new URL('../scripts/windows-installer-smoke.mjs', import.meta.url), 'utf8');
   const automation = await readFile(new URL('../scripts/quit-prompt-acceptance.mjs', import.meta.url), 'utf8');
