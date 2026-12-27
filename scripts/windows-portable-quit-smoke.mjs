@@ -98,13 +98,32 @@ async function closeAndVerify(launcher, mainPid, children, url, closeWindow) {
   }
 }
 
-async function childProcesses(...pids) {
+export function descendantQuery(...pids) {
   assert.ok(pids.length && pids.every(pid => Number.isSafeInteger(pid) && pid > 0));
+  return `
+    $byParent = @{}
+    foreach ($p in $all) {
+      $key = [long]$p.ParentProcessId
+      if (!$byParent.ContainsKey($key)) { $byParent[$key] = [Collections.Generic.List[object]]::new() }
+      $byParent[$key].Add($p)
+    }
+    function Get-ChildrenOf($parents) {
+      foreach ($parentId in $parents) {
+        foreach ($p in $byParent[[long]$parentId]) {
+          $p | Select-Object ProcessId,Name
+          Get-ChildrenOf $p.ProcessId
+        }
+      }
+    }
+    ConvertTo-Json -Compress -InputObject @(Get-ChildrenOf @(${pids.join(',')}))
+  `;
+}
+
+async function childProcesses(...pids) {
+  const query = descendantQuery(...pids);
   const { stdout } = await run('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command',
     "$ErrorActionPreference='Stop'; $all=Get-CimInstance Win32_Process -Property ProcessId,ParentProcessId,Name; " +
-    'function Get-ChildrenOf($parent) { foreach ($p in $all) { if ($parent -contains $p.ParentProcessId) { ' +
-    '$p | Select-Object ProcessId,Name; Get-ChildrenOf $p.ProcessId } } }; ' +
-    'ConvertTo-Json -Compress -InputObject @(Get-ChildrenOf @(' + pids.join(',') + '))'], { windowsHide: true, timeout: 10000 });
+    query], { windowsHide: true, timeout: 10000 });
   return JSON.parse(stdout);
 }
 
@@ -263,11 +282,15 @@ async function exercisePortableQuit(executablePath, work) {
       assert.deepEqual(await world(page), first);
       await assertTurnUnknown(page);
       mark('keep-open-children');
+      currentPhase = 'keep-open-snapshot';
       const children = await childProcesses(pid);
+      currentPhase = 'keep-open-composition';
       assert.equal(children.filter(p => p.Name.toLowerCase() === 'node.exe').length, 1, 'one live controlled app-server');
       assert.ok(children.some(p => p.Name.toLowerCase() === path.basename(executablePath).toLowerCase()), 'portable subprocesses present');
+      currentPhase = 'keep-open-peer-pid';
       assert.equal(await peer.app.evaluate(() => process.pid), peerPid);
       assert.equal(peer.app.process().exitCode, null);
+      currentPhase = 'keep-open-socket';
       const peerSocket = connect(Number(new URL(peerWorld.url).port), '127.0.0.1');
       try { await once(peerSocket, 'connect'); }
       finally { peerSocket.destroy(); }
