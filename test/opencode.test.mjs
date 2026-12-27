@@ -52,11 +52,17 @@ for await (const line of (await import('node:readline')).createInterface({input:
   if (method==='session/new') {
     if (await rpc('tools/list',{},{})) throw Error();
     const {tools}=await rpc('tools/list',{});
-    if (tools.map(t=>t.name).join()!==(mode==='group'?'world_state,world_preview':'world_state,world_action')) throw Error();
+    if (tools.map(t=>t.name).join()!==(mode==='copy'?'world_preview':mode==='group'?'world_state,world_preview':'world_state,world_action')) throw Error();
     const value=mode==='fallback'?'other/model':config.model;
     result={sessionId,configOptions:[{id:'model',currentValue:value,options:[{value}]}]};
   }
-  if (method==='session/prompt' && id===5) {
+  if (method==='session/prompt' && mode==='copy') {
+    const input={anchor:{x:8,y:0.5,z:5},rotation:90};
+    if (id!==3 || await call('world_state') || await call('world_preview',sessionId,{...input,blueprintId:'foreign'}) ||
+        await call('world_preview',sessionId,{...input,rotation:45}) || !await call('world_preview',sessionId,input) ||
+        await call('world_preview',sessionId,input)) throw Error();
+    result={stopReason:'end_turn'};
+  } else if (method==='session/prompt' && id===5) {
     if (await call('world_state') || await call('world_preview',sessionId,{durationSeconds:0}) ||
         await call('world_preview',sessionId,{durationSeconds:1,buttonId:'wrong'})) throw Error();
     const reply=await call('world_preview',sessionId,{durationSeconds:1});
@@ -188,7 +194,7 @@ async function workshopGame(game,lab,lose=false) {
   for(const [from,to] of [['opencode:lab','settings:load'],['world:request','codex:disconnect']])
     runInNewContext(source.slice(source.indexOf("handle('"+from+"'"),source.indexOf("handle('"+to+"'")),ipc);
   async function request(path,method='GET',body) {
-    if(path.endsWith('/apply')) posts.push(structuredClone(body));
+    if(path.startsWith('/projects/') && path.endsWith('/apply')) posts.push(structuredClone(body));
     const result=await handlers['world:request']({serverUrl:game.connection.url,token:localToken,path,method,body});
     if(lose && posts.length===1 && path.endsWith('/apply')) throw Error('lost after commit');
     return result;
@@ -364,9 +370,19 @@ async function twoReceipts(game,lab,checkModel,timer,newChat=false) {
   assert.equal(posts.length,2);
   const configured=timer && await exerciseTimer(timer.t,game,h,el,request,project,timer.mode,timer.check);
   if (!timer) assert.equal(el('oc-timer').hidden,true);
+  if(newChat || timer?.mode!=='success')assert.equal(el('oc-copy').hidden,true);
+  const copy=timer?.copy && await exerciseCopy(game,h,el,request,timer.copy,timer.checkCopy);
+
   await game.restart();
   const restored=await open();
   assert.equal(restored.run('readPendingPersonalProjectApply()'),null);
+  if(copy?.lost){
+    await restored.run('syncPersonalBlueprintContext(worldState)');
+    const pending=restored.run('readPendingPersonalBlueprint()');
+    assert.deepEqual(structuredClone(pending.body),copy.body);
+    assert.ok(await restored.run('resumePendingPersonalBlueprint()'));
+    assert.equal(restored.run('readPendingPersonalBlueprint()'),null);
+  }
   assert.equal(restored.element('personal-project-select').value,project.id);
   const saved=(await request('/projects')).projects.find(p=>p.id===project.id);
   assert.equal(saved.operations.length,2);
@@ -377,12 +393,29 @@ async function twoReceipts(game,lab,checkModel,timer,newChat=false) {
   assert.equal(second.criterionIndex,1);
   assert.equal(second.id,posts[1].operationId);
   const state=await game.state();
-  assert.deepEqual(state.objects.map(o=>o.id),[...first.objectIds,...second.objectIds]);
-  assert.deepEqual(state.objects.map(({ownerId,type,position,size,color})=>{
+  if(copy){
+    const {versions}=await request('/blueprints/'+copy.id+'/versions');
+    const [evidence]=versions[0].verificationEvidence;
+    assert.equal(versions[0].verificationEvidence.length,1);
+    assert.equal(evidence.operationId,copy.body.operationId);
+    const [button,lamp]=state.objects.slice(4);
+    assert.deepEqual(evidence.objectIds,[button.id,lamp.id]);
+    assert.deepEqual(button.position,{x:8,y:0.5,z:5});
+    assert.deepEqual(lamp.position,{x:8,y:1,z:6});
+    assert.deepEqual(button.rule,{lampId:lamp.id,durationSeconds:1,enabled:true});
+    assert.ok(evidence.objectIds.every(id=>!second.objectIds.includes(id)));
+  }
+  assert.equal(state.objects.length,copy?6:4);
+  const originals=state.objects.slice(0,4);
+  assert.deepEqual(originals.map(o=>o.id),[...first.objectIds,...second.objectIds]);
+  assert.deepEqual(originals.map(({ownerId,type,position,size,color})=>{
     assert.equal(ownerId,'local-player');return {objectType:type,position,size,color};
   }),[...objects,...pair]);
   assert.equal(state.objects[2].targetId,null);
-  if(configured)await useTwice(game,request,state,saved);
+  if(configured){
+    await useTwice(game,request,state,saved);
+    if(copy)assert.deepEqual((await game.state()).objects.slice(4),state.objects.slice(4));
+  }
   else assert.equal(state.objects[2].rule,undefined);
   assert.equal(posts.length,2);
 }
@@ -645,8 +678,89 @@ for(const fault of ['cleanup','stop','same session','changed world']) test('new 
   assert.equal(launches,['stop','cleanup'].includes(fault)?1:2);
 });
 
+async function exerciseCopy(game,h,el,request,mode,check) {
+  await delay(1050);
+  await h.run('syncPersonalBlueprintContext(worldState)');
+  const before=await game.state();
+  const [, ,button,lamp]=before.objects;
+  const capture={worldId:before.worldId,catalogVersion:before.catalogVersion,
+    expectedRevision:before.revision,objectIds:[button.id,lamp.id]};
+  const other=await request('/blueprints','POST',capture);
+  const calls=[],rpc=h.context.bridge.openCode;
+  h.context.bridge.openCode=(action,value)=>{
+    if(action==='pair-preview' && mode==='substitution')value.blueprintId=other.id;
+    return rpc(action,value);
+  };
+  h.context.request=async(path,method,body)=>{
+    const result=await request(path,method,body);
+    if(path.endsWith('/apply')){
+      calls.push(structuredClone(body));
+      if(mode==='lost')throw Error('lost after placement');
+    }
+    return result;
+  };
+  h.context.objectMesh=o=>({o,traverse(){}});
+  h.context.scene.add=()=>{};
+  const save=el('oc-copy-save'),consent=el('oc-copy-consent'),ask=el('oc-copy-request');
+  assert.equal(el('oc-copy').hidden,false,el('oc-status').textContent);
+  const saving=save.onclick();await save.onclick();await saving;
+  assert.equal(consent.disabled,false,el('oc-status').textContent);
+  const list=(await request('/blueprints')).blueprints;
+  assert.equal(list.length,2);
+  const saved=list.find(b=>b.id!==other.id);
+  assert.equal(h.run('selectedPersonalBlueprintId'),saved.id);
+  assert.deepEqual(saved.members[0].link,{kind:'button_lamp_rule',targetLocalId:'m1',durationSeconds:1,enabled:true});
+  await ask.onclick();
+  assert.equal(h.run('personalBlueprintPreview'),null);
+  consent.checked=true;consent.onchange();
+  const pending=ask.onclick();
+  await ask.onclick();
+  await pending;
+  assert.equal(calls.length,0);
+  assert.equal((await game.state()).revision,before.revision);
+  const preview=h.run('personalBlueprintPreview');
+  if(mode==='substitution'){
+    assert.equal(preview,null);
+    assert.equal(el('oc-copy').hidden,true);
+    return;
+  }
+  assert.ok(preview,el('oc-status').textContent);
+  assert.equal(preview.blueprintId,saved.id);
+  assert.equal(preview.meshes.length,2);
+  assert.equal(preview.apply.rotation,90);
+  check?.([saved.id,other.id,preview.apply.operationId]);
+  if(mode==='cancel')await h.run('cancelPersonalBlueprintPlacement()');
+  if(mode==='stop')el('oc-stop').onclick();
+  if(mode==='selection'){
+    el('personal-blueprint-select').value=other.id;
+    await el('personal-blueprint-select').listeners.change();
+  }
+  if(mode==='version')await request('/blueprints/'+saved.id+'/versions','POST',{...capture,expectedBlueprintVersion:1});
+  if(mode==='stale')await request('/command','POST',{type:'move',position:{x:0,y:0,z:0}});
+  const apply=h.run('applyPersonalBlueprintPlacement()');
+  await h.run('applyPersonalBlueprintPlacement()');
+  await apply;
+  assert.equal(h.run('personalBlueprintPreview'),null);
+  if(!['success','lost'].includes(mode)){
+    assert.equal(calls.length,0);
+    return;
+  }
+  assert.deepEqual(calls,[structuredClone(preview.apply)]);
+  return {id:saved.id,body:calls[0],lost:mode==='lost'};
+}
+
+for(const copy of ['substitution','cancel','stop','selection','version','stale','lost']) test('saved pair placement: '+copy,async t=>{
+  const game=await world(t);
+  let launches=0;
+  const lab=createLab(game.connection,config=>fixture(++launches===1?'group':'copy')(config));
+  try {
+    await twoReceipts(game,lab,()=>assert.equal(launches,1),{t,mode:'success',copy});
+    assert.equal(launches,copy==='substitution'?1:2);
+  } finally {await lab.stop();}
+});
+
 let pinnedZip;
-for(const newChat of [false,true]) test('Windows Actions: pinned ACP with a loopback-only provider, no title or fallback, new chat='+newChat, {
+for(const route of ['same','pair','copy']) test('Windows Actions: pinned ACP with a loopback-only provider, no title or fallback, second chat='+route, {
   skip:process.platform!=='win32' || process.env.GITHUB_ACTIONS!=='true',timeout:180000
 },async t=>{
   const root='C:\\TUS-Lab-'+randomBytes(6).toString('hex');
@@ -662,7 +776,8 @@ for(const newChat of [false,true]) test('Windows Actions: pinned ACP with a loop
     pinnedZip=new Uint8Array(await zip.arrayBuffer());
   }
   await writeFile(path.join(root,'opencode-windows-x64.zip'),pinnedZip);
-  if(newChat)pinnedZip=undefined;
+  const newChat=route==='pair';
+  if(route==='copy')pinnedZip=undefined;
   const requests=[],payloads=[];
   let group=false,privateLeak=false,briefSeen=false;
   const provider=createServer(async(req,res)=>{
@@ -675,14 +790,14 @@ for(const newChat of [false,true]) test('Windows Actions: pinned ACP with a loop
     privateLeak ||= /PRIVATE_|local-player/.test(raw);
     briefSeen ||= raw.includes(brief.toLowerCase());
     const index=requests.length;
-    const name=index===7?'tus_world_preview':['tus_world_state',group?'tus_world_preview':'tus_world_action'][index<=3?index-1:index-4];
+    const name=index===7||index===9?'tus_world_preview':['tus_world_state',group?'tus_world_preview':'tus_world_action'][index<=3?index-1:index-4];
     const send=(delta,finish_reason=null)=>res.write('data: '+JSON.stringify({
       id:'chatcmpl-'+index,object:'chat.completion.chunk',created:1720000000,model:'fixture',
       choices:[{index:0,delta,finish_reason}]
     })+'\n\n');
     res.writeHead(200,{'content-type':'text/event-stream'});
     send({role:'assistant'});
-    if (name) send({tool_calls:[{index:0,id:'call_'+index,type:'function',function:{name,arguments:index===7?JSON.stringify({durationSeconds:1}):name==='tus_world_preview'?JSON.stringify({objects:index===5?pair:objects}):'{}'}}]});
+    if (name) send({tool_calls:[{index:0,id:'call_'+index,type:'function',function:{name,arguments:index===9?JSON.stringify({anchor:{x:8,y:0.5,z:5},rotation:90}):index===7?JSON.stringify({durationSeconds:1}):name==='tus_world_preview'?JSON.stringify({objects:index===5?pair:objects}):'{}'}}]});
     else send({content:'Preview ready.'});
     send({},name?'tool_calls':'stop');
     res.end('data: [DONE]\n\n');
@@ -698,7 +813,7 @@ for(const newChat of [false,true]) test('Windows Actions: pinned ACP with a loop
     for (const rule of config.policies) if (rule.resource==='opencode') rule.resource='lab';
     return launchWindows(directory,config,signal);
   };
-  if(!newChat){
+  if(route==='same'){
     const lab=createLab(connection,launch,'lab/fixture');
     const ancestor=path.join(root,'AGENTS.md');
     await writeFile(ancestor,'Synthetic refusal fixture');
@@ -756,6 +871,7 @@ for(const newChat of [false,true]) test('Windows Actions: pinned ACP with a loop
       assert.equal(launches,newChat?2:1);
       assert.equal(privateLeak,false);
       assert.equal(payloads.some(payload=>[...protectedValues,...ids].some(value=>payload.includes(value))),false);
+      protectedValues.push(...ids);
       assert.equal(requests.length,8);
       if(newChat)for(const raw of payloads.slice(3)){
         assert.ok(!raw.includes(brief.toLowerCase()) && !raw.includes('Synthetic design brief:'));
@@ -764,6 +880,16 @@ for(const newChat of [false,true]) test('Windows Actions: pinned ACP with a loop
       assert.equal(payloads[6].includes(brief.toLowerCase()),!newChat);
       assert.ok(payloads[6].includes('Continue this workshop') &&
         payloads[6].includes('Propose a short timer'));
+    },copy:route==='copy'?'success':null,checkCopy:ids=>{
+      assert.equal(launches,2);
+      assert.equal(privateLeak,false);
+      assert.equal(requests.length,10);
+      for(const event of requests.slice(8))assert.deepEqual(event,{path:'/v1/chat/completions',model:'fixture',names:['tus_world_preview']});
+      assert.ok(payloads[8].includes('Relative shapes'));
+      for(const raw of payloads.slice(8)){
+        for(const value of [...protectedValues,...ids,brief.toLowerCase(),'Synthetic design brief','Continue this workshop',
+          'Propose a short timer',firstRun.key,path.basename(path.dirname(firstRun.cwd))])assert.ok(!raw.includes(value));
+      }
     }},newChat);
   } finally {await persistent.stop();}
 });

@@ -1260,6 +1260,7 @@ function applySelection(ids, primary = null, fromPoll = false) {
   selectedIds.clear(); for (const id of next) selectedIds.add(id);
   const previousPrimary = selectedId;
   selectedId = next.has(primary) ? primary : next.has(previousPrimary) ? previousPrimary : [...next].at(-1) ?? null;
+  if(changed&&typeof discardOpenCodeCopy==='function')discardOpenCodeCopy();
   if(changed&&typeof clearPersonalBlueprintPreview==='function')clearPersonalBlueprintPreview('Preview cleared because the selection changed. No world change was sent.');
   if (buttonRulePreview && (next.size!==1||selectedId!==buttonRulePreview.buttonId)) clearButtonLampRulePreview('Local timer preview discarded because the selection changed.');
   refreshSelectionVisuals();
@@ -2098,6 +2099,7 @@ function personalBlueprintContextIsCurrent(ownerId,worldId,generation){
 function clearPersonalBlueprintPreview(message=''){
   const preview=personalBlueprintPreview;personalBlueprintPreview=null;
   if(preview){
+    preview.discardCopy?.();
     for(const mesh of preview.meshes){scene?.remove?.(mesh);disposeGroup(mesh);}
     if(preview.lampIds.length&&typeof clearPreviewLampLights==='function')clearPreviewLampLights(preview.lampIds);
   }
@@ -2400,6 +2402,20 @@ async function applyPersonalBlueprintPlacement(){
     clearPersonalBlueprintPreview('The world or catalog changed. Preview the placement again.');return false;
   }
   let body=preview.apply;
+  if(preview.claimCopy){
+    preview.claiming=true;renderPersonalBlueprints();
+    try{
+      if(!await preview.claimCopy()||personalBlueprintPreview!==preview||readPendingPersonalBlueprint()||
+         personalBlueprintBusy||!['builder','admin'].includes(personalBlueprintRole)||
+         !personalBlueprintContextIsCurrent(preview.ownerId,preview.worldId,preview.generation)){
+        if(personalBlueprintPreview===preview)clearPersonalBlueprintPreview('Placement expired. No Apply sent.');
+        return false;
+      }
+    }catch{
+      if(personalBlueprintPreview===preview)clearPersonalBlueprintPreview('Placement could not be confirmed. No Apply sent.');
+      return false;
+    }
+  }
   if(preview.agentPreviewId){
     if(!connected||settings.threadId!==preview.threadId){clearPersonalBlueprintPreview('The conversation changed. Request a fresh blueprint preview.');return false;}
     preview.claiming=true;renderPersonalBlueprints();
@@ -2424,9 +2440,13 @@ async function applyPersonalBlueprintPlacement(){
   const record={blueprintId:preview.blueprintId,memberCount:preview.memberCount,body};
   try{localStorage.setItem(personalBlueprintPendingKey(preview.ownerId,preview.worldId),JSON.stringify(record));}
   catch{
-    if(preview.agentPreviewId)clearPersonalBlueprintPreview('Recovery information could not be saved. No placement was sent; request a fresh preview.');
+    if(preview.agentPreviewId||preview.claimCopy)clearPersonalBlueprintPreview('Recovery information could not be saved. No placement was sent; request a fresh preview.');
     else{personalBlueprintMessage='Recovery data could not be saved. No placement was sent.';renderPersonalBlueprints();}
     return false;
+  }
+  if(preview.claimCopy){
+    preview.discardCopy=null;
+    preview.submittedCopy();
   }
   clearPersonalBlueprintPreview();return submitPendingPersonalBlueprint(record);
 }
@@ -2442,6 +2462,7 @@ async function cancelPersonalBlueprintPlacement(){
 }
 $('personal-blueprint-save').addEventListener('click',saveSelectedPersonalBlueprint);
 $('personal-blueprint-select').addEventListener('change',async()=>{
+  if(typeof discardOpenCodeCopy==='function')discardOpenCodeCopy();
   selectedPersonalBlueprintId=personalBlueprints.some(item=>item.id===$('personal-blueprint-select').value)?$('personal-blueprint-select').value:null;
   personalBlueprintVersionReadSequence++;personalBlueprintVersionLoading=false;
   selectedPersonalBlueprintVersion=1;personalBlueprintVersions=[];personalBlueprintVersionsBlueprintId=null;personalBlueprintVersionsCurrent=0;
@@ -2449,6 +2470,7 @@ $('personal-blueprint-select').addEventListener('change',async()=>{
   if(selectedPersonalBlueprintId)await refreshPersonalBlueprintVersions(selectedPersonalBlueprintId);
 });
 $('personal-blueprint-version-select').addEventListener('change',()=>{
+  if(typeof discardOpenCodeCopy==='function')discardOpenCodeCopy();
   const version=Number($('personal-blueprint-version-select').value);
   if(!personalBlueprintVersions.some(item=>item.version===version))return;
   selectedPersonalBlueprintVersion=version;clearPersonalBlueprintPreview('Preview cleared because the blueprint version changed.');renderPersonalBlueprints();
@@ -3399,7 +3421,8 @@ function setupOpenCode() {
   const more=$('oc-more'),again=$('oc-again'),newChat=$('oc-new-chat'),lampIds=[];
   let follow,submitting,retained=false;
   const keepTimer=$('oc-keep-timer'),timerConsent=$('oc-timer-consent'),timerRequest=$('oc-timer-request');
-  let timer;
+  let timer,copy;
+  const saveCopy=$('oc-copy-save'),copyConsent=$('oc-copy-consent'),requestCopy=$('oc-copy-request');
   const meshes=[];
   $('oc-lab').hidden=false;
 
@@ -3429,6 +3452,11 @@ function setupOpenCode() {
     for (const mesh of meshes.splice(0)) { scene.remove(mesh); disposeGroup(mesh); }
     if (lampIds.length) clearPreviewLampLights(lampIds.splice(0));
     submitting=follow=null;retained=false;
+    copy=null;
+    $('oc-copy').hidden=$('oc-copy-offer').hidden=true;
+    saveCopy.disabled=copyConsent.disabled=requestCopy.disabled=true;
+    copyConsent.checked=false;
+    if(typeof personalBlueprintPreview!=='undefined' && personalBlueprintPreview?.claimCopy)clearPersonalBlueprintPreview();
     timer=null;
     $('oc-timer-offer').hidden=$('oc-timer').hidden=true;
     keepTimer.checked=timerConsent.checked=false;
@@ -3525,16 +3553,101 @@ function setupOpenCode() {
   async function saveTimer() {
     if (!timer.preview) return;
     if (!timerCurrent()) return abort();
-    const id=timer.preview;
+    const first=timer,id=timer.preview;
     reset('Applying the local lamp timer once…');
+    const request=generation;
+    submitting=first;
+    stop.hidden=false;
+    let result;
     try {
-      const result=await bridge.openCode('timer-apply',{id,url:settings.serverUrl,token:settings.token});
-      if (result?.confirmed) status.textContent='Local lamp timer saved. Use the button to start it. Both project receipts are unchanged.';
-      else throw Error();
+      result=await bridge.openCode('timer-apply',{id,url:settings.serverUrl,token:settings.token});
+      if(!result?.confirmed)throw Error();
     } catch {
-      status.textContent='Timer Apply unconfirmed. Inspect the local button and lamp. No retry.';
+      if(request===generation)reset('Timer Apply unconfirmed. Inspect the local button and lamp. No retry.');
+      await poll();
+      return;
     }
     await poll();
+    if(request!==generation)return;
+    submitting=null;
+    status.textContent='Local lamp timer saved. Use the button to start it. Both project receipts are unchanged.';
+    stop.hidden=true;
+    if(!result.key)return;
+    copy={...first,key:result.key,revision:result.revision};
+    if(!copyCurrent(copy))return discardOpenCodeCopy();
+    $('oc-copy').hidden=saveCopy.disabled=stop.hidden=false;
+    status.textContent+=' To ask a second chat for a copy, save the pair here before moving or using it.';
+  }
+  function copyCurrent(c) {
+    const project=personalProjects.find(p=>p.id===c.projectId);
+    return copy===c && stillHere(c) && worldState.revision===c.revision && lampReady() &&
+      project?.status==='active' && project.revision===c.projectRevision+1 &&
+      project.operations.length===2 && project.operations[1].id===c.operationId &&
+      !personalProjectMutation && !readPendingPersonalProjectApply() && !readPendingPersonalBlueprint() &&
+      (!c.saved || (selectedPersonalBlueprintId===c.saved.id && selectedPersonalBlueprintVersion===1));
+  }
+  discardOpenCodeCopy=()=>{
+    if(copy)endConversation('Placement discarded. Check Personal Blueprints for any submitted save or placement.');
+  };
+  const copyAction=(action,c,extra={})=>bridge.openCode(action,{id:c.key,blueprintId:c.saved?.id,
+    url:settings.serverUrl,token:settings.token,...extra});
+  saveCopy.onclick=async()=>{
+    const c=copy;
+    if(!c || saveCopy.disabled || personalBlueprintBusy || personalBlueprintLoading ||
+       personalBlueprintVersionLoading || personalBlueprintPreview)return;
+    if(!copyCurrent(c))return discardOpenCodeCopy();
+    saveCopy.disabled=true;
+    personalBlueprintBusy=true;
+    renderPersonalBlueprints();
+    status.textContent='Saving the two confirmed objects locally…';
+    try {
+      const {key,saved}=await copyAction('pair-save',c);
+      if(!copyCurrent(c) || !key || !validPersonalBlueprint(saved,c.ownerId,c.worldId) ||
+        saved.sourceRevision!==c.revision)throw Error();
+      c.saved=saved;c.key=key;
+      personalBlueprints=[saved,...personalBlueprints.filter(item=>item.id!==saved.id)];
+      selectedPersonalBlueprintId=saved.id;
+      selectedPersonalBlueprintVersion=1;
+      if(!await refreshPersonalBlueprintVersions(saved.id,1) || !copyCurrent(c))throw Error();
+      $('oc-copy-offer').hidden=copyConsent.disabled=false;
+      status.textContent='Pair saved as v1. A new chat can propose a copy. No request sent yet.';
+    } catch {
+      if(copy===c)endConversation('Check Personal Blueprints before saving again. No placement requested.');
+    } finally {
+      if(personalBlueprintContextIsCurrent(c.ownerId,c.worldId,c.generation)){
+        personalBlueprintBusy=false;renderPersonalBlueprints();
+      }
+    }
+  };
+  copyConsent.onchange=()=>{requestCopy.disabled=copyConsent.disabled||!copyConsent.checked;};
+  requestCopy.onclick=async()=>{
+    const c=copy;
+    if(!c?.saved || requestCopy.disabled || !copyConsent.checked || copyConsent.disabled)return;
+    if(!copyCurrent(c) || personalBlueprintBusy || personalBlueprintLoading || personalBlueprintVersionLoading ||
+       personalBlueprintPreview)return discardOpenCodeCopy();
+    requestCopy.disabled=copyConsent.disabled=true;copyConsent.checked=false;
+    status.textContent='Requesting one placement in a new Alice chat…';
+    try {
+      const {key,input,result}=await copyAction('pair-preview',c,{consent:true});
+      if(!copyCurrent(c) || personalBlueprintBusy || personalBlueprintPreview || !key ||
+         input.worldId!==c.worldId || input.catalogVersion!==c.catalogVersion ||
+         !validPersonalBlueprintPreview(result,c.saved,input))throw Error();
+      for(const axis of ['x','y','z'])$('personal-blueprint-anchor-'+axis).value=String(input.anchor[axis]);
+      $('personal-blueprint-rotation').value=String(input.rotation);
+      if(!showPersonalBlueprintPreview(result,c.saved,c.ownerId,c.worldId,c.generation))throw Error();
+      c.key=key;
+      const shown=personalBlueprintPreview;
+      shown.discardCopy=discardOpenCodeCopy;
+      shown.submittedCopy=()=>reset('Check Personal Blueprints for the placement result.');
+      shown.claimCopy=async()=>{
+        if(!copyCurrent(c))return false;
+        const confirmed=await copyAction('pair-claim',c,{body:shown.apply});
+        return confirmed===true && copyCurrent(c);
+      };
+      $('personal-blueprints').open=true;
+      status.textContent=personalBlueprintMessage='Chat closed. Review the amber v1 pair in Personal Blueprints. Apply or cancel there.';
+      renderPersonalBlueprints();
+    } catch { if(copy===c)endConversation('Placement unavailable. No Apply sent.'); }
   }
   function show(result) {
     const designs=target?result.preview:[result.preview];
@@ -3568,6 +3681,7 @@ function setupOpenCode() {
     void bridge.openCode('stop');
   }
   syncOpenCodeProject=()=>{
+    if(copy){if(!copyCurrent(copy))discardOpenCodeCopy();return;}
     if (timer) {
       if (!timerCurrent()) endConversation('Context changed. Timer preview discarded.');
       return;
@@ -3693,6 +3807,7 @@ function setupOpenCode() {
   return ()=>{ if (!stop.hidden || preview) abort(); };
 }
 var syncOpenCodeProject;
+var discardOpenCodeCopy;
 let resetOpenCode;
 try { initScene(); } catch (error) { $('scene-error').hidden = false; $('scene-error').textContent = `3D rendering unavailable: ${error.message}. Check hardware acceleration and restart.`; }
 if (!bridge) { feedback('Open this app through its desktop launcher.', true); $('settings-open').disabled = true; }

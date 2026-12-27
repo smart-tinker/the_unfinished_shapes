@@ -158,6 +158,7 @@ app.whenReady().then(async()=>{
     if (action==='confirm') return lab.confirm(value.id,value.receipt,value.keepTimer);
     if (action==='timer-preview') return lab.timerPreview(value.id,value.consent);
     if (action==='timer-apply') return lab.applyTimer(value.id);
+    if (['pair-save','pair-preview','pair-claim'].includes(action)) return lab.placement(action,value);
     if (action==='more') return lab.more(value.id,value.target,value.consent,value.newChat);
     return lab.decide(value.id,action,value.target);
   });
