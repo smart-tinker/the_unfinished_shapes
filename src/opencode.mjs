@@ -13,6 +13,11 @@ const tools = [
 
 const vector={type:'object',additionalProperties:false,required:['x','y','z'],
   properties:{x:{type:'number'},y:{type:'number'},z:{type:'number'}}};
+const placementTools=[{
+  name:'world_preview',description:'Suggest one placement for the saved pair. No writes.',
+  inputSchema:{type:'object',additionalProperties:false,required:['anchor','rotation'],
+    properties:{anchor:vector,rotation:{type:'integer',enum:[0,90,180,270]}}}
+}];
 const workshopTools=[tools[0],{
   name:'world_preview',description:'Preview a requested group with objects, or only durationSeconds for the explicit timer request. No writes.',
   inputSchema:{type:'object',additionalProperties:false,properties:{
@@ -288,7 +293,7 @@ export function createLab(connection, launch, expected=model) {
         await turn.release();
         controller.signal.throwIfAborted();
         // Carry only local evidence and the original deadline across the process boundary.
-        turn=current={controller,deadline,state,records,target:structuredClone(target),pair:true};
+        turn=current={controller,deadline,state,records,target:structuredClone(target),pair:true,switched:true};
         await connect(turn);
         requireLab(turn.sessionId!==sessionId);
         watch(turn);
@@ -382,8 +387,104 @@ export function createLab(connection, launch, expected=model) {
         state.worldId===turn.target.worldId && state.catalogVersion===turn.target.catalogVersion &&
         state.revision===result.revision && isDeepStrictEqual(state.objects,after) &&
         isDeepStrictEqual(await checkProject(turn),turn.controls.project));
-      return {confirmed:true};
+      if (turn.switched) return {confirmed:true};
+      // Close and clean the first chat before offering any local capture.
+      await turn.release();
+      turn.controller.signal.throwIfAborted();
+      const key=randomUUID();
+      current={controller:new AbortController(),stage:'pair-save',key,pair:true,
+        target:turn.target,state:turn.state,revision:state.revision,operations:turn.controls.project.operations,
+        button:expected,lamp:turn.controls.lamp};
+      submitted=true;
+      return {confirmed:true,key,revision:state.revision};
     } finally { await finish(turn); }
+  }
+  async function blueprint(path,body) {
+    const response=await fetch(connection.url+'/blueprints'+path,{redirect:'error',signal:AbortSignal.timeout(5000),
+      headers:{Authorization:'Bearer '+connection.token,'Content-Type':'application/json'},
+      ...(body?{method:'POST',body:JSON.stringify(body)}:{})});
+    requireLab(response.ok);
+    return response.json();
+  }
+  async function checkPair(p) {
+    const {worldId,ownerId,catalogVersion}=p.target;
+    requireLab(isDeepStrictEqual((await checkProject(p)).operations,p.operations));
+    if (p.saved) {
+      const {id,version,members,sourceRevision,requiredCapabilities}=p.saved;
+      const versions=await blueprint('/'+id+'/versions');
+      requireLab(isDeepStrictEqual(versions,{blueprintId:id,currentVersion:1,
+        versions:[{version,members,sourceRevision,requiredCapabilities,verificationEvidence:[]}]}));
+    }
+    const state=await read('world_state');
+    requireLab(state.worldId===worldId && state.me.id===ownerId && state.me.role===p.state.role &&
+      state.onlinePlayerIds.every(id=>id===ownerId) && state.catalogVersion===catalogVersion &&
+      state.revision===p.revision && state.activations.some(a=>a.capabilityId==='lamp' && a.action==='build' &&
+        a.actionVersion===1 && a.catalogVersion===catalogVersion) &&
+      [p.button,p.lamp].every(o=>isDeepStrictEqual(state.objects.find(item=>item.id===o.id),o)));
+    requireLab(current===p && !p.controller.signal.aborted);
+  }
+  async function capturePair(p) {
+    const {button,lamp,revision,target:{worldId,ownerId,catalogVersion}}=p;
+    const before=await blueprint('');
+    await checkPair(p);
+    const saved=await blueprint('',{worldId,catalogVersion,expectedRevision:revision,objectIds:[button.id,lamp.id]});
+    const members=[button,lamp].map(({type,position,size,color},i)=>({
+      localId:'m'+i,objectType:type,size,color,
+      position:{x:position.x-button.position.x,y:position.y-button.position.y,z:position.z-button.position.z}
+    }));
+    members[0].link={kind:'button_lamp_rule',targetLocalId:'m1',durationSeconds:button.rule.durationSeconds,enabled:true};
+    requireLab(/^[a-f0-9-]{36}$/.test(saved.id) && !before.blueprints.some(item=>item.id===saved.id) &&
+      isDeepStrictEqual(saved,{id:saved.id,version:1,sourceWorldId:worldId,ownerId,sourceRevision:revision,members,
+        requiredCapabilities:[{id:'button',actions:['build','configure_lamp_rule']},{id:'lamp',actions:['build']}],placements:[]}));
+    p.saved=saved;
+    await checkPair(p);
+    return saved;
+  }
+  async function suggestPlacement(p) {
+    const turn={controller:p.controller,placing:true};
+    const timeout=setTimeout(()=>turn.controller.abort(),90000);
+    try {
+      await checkPair(p);
+      await connect(turn);
+      await checkPair(p);
+      const shapes=p.saved.members.map(({objectType,position,size})=>({objectType,position,size}));
+      await turn.ask(3,'Suggest one nearby copy of this saved pair. Call tus_world_preview once with anchor {x,y,z} at the button center and rotation 0, 90, 180 or 270. Keep both above ground. Finish immediately. Relative shapes: '+JSON.stringify(shapes));
+      requireLab(turn.child.exitCode===null && !turn.child.signalCode);
+      return turn.proposal;
+    } finally {
+      try { await turn.release?.(); } finally { clearTimeout(timeout); }
+    }
+  }
+  async function placement(action,{id,consent,blueprintId,body}) {
+    const p=current;
+    requireLab(p?.stage===action && p.key===id);
+    p.stage=null;
+    try {
+      if (action==='pair-save') {
+        const saved=await capturePair(p);
+        p.stage='pair-preview';
+        return {key:p.key=randomUUID(),saved};
+      }
+      requireLab(blueprintId===p.saved.id);
+      if (action==='pair-preview') {
+        requireLab(consent===true);
+        const proposal=await suggestPlacement(p);
+        await checkPair(p);
+        const {worldId,catalogVersion}=p.target;
+        const input={worldId,catalogVersion,blueprintVersion:1,...proposal};
+        const result=await blueprint('/'+blueprintId+'/preview',input);
+        requireLab(isDeepStrictEqual(result.apply,{...input,operationId:result.apply.operationId}) &&
+          result.preview.blueprintId===blueprintId && result.preview.objects.length===2 &&
+          isDeepStrictEqual(result.preview.objects[0].link,p.saved.members[0].link) && !result.preview.objects[1].link);
+        await checkPair(p);
+        p.body=structuredClone(result.apply);
+        p.stage='pair-claim';
+        return {key:p.key=randomUUID(),input,result};
+      }
+      requireLab(action==='pair-claim' && isDeepStrictEqual(body,p.body));
+      await checkPair(p);
+      return true;
+    } finally { if (!p.stage) await finish(p); }
   }
   async function postAction(body) {
     const response=await fetch(connection.url+'/action',{method:'POST',redirect:'error',
@@ -409,10 +510,20 @@ export function createLab(connection, launch, expected=model) {
     if (turn.target) turn.session=createGameToolSession(connection);
     let mcp,process,cleanup;
     try {
-      mcp=await listenMcp(turn.target?workshopTools:tools,async ({name,arguments:args,_meta})=>{
+      mcp=await listenMcp(turn.placing?placementTools:turn.target?workshopTools:tools,async ({name,arguments:args,_meta})=>{
         signal.throwIfAborted();
         requireLab(turn.asking && turn.answer===undefined && turn.sessionId && turn.sessionId===_meta?.['ai.opencode/sessionID'] &&
           !turn.requested);
+        if (turn.placing) {
+          const {anchor,rotation}=args;
+          requireLab(name==='world_preview' && isDeepStrictEqual(args,{anchor,rotation}) &&
+            isDeepStrictEqual(anchor,{x:anchor.x,y:anchor.y,z:anchor.z}) &&
+            Object.values(anchor).every(n=>Number.isFinite(n) && Math.abs(n)<=1000) &&
+            [0,90,180,270].includes(rotation));
+          turn.requested=true;
+          turn.proposal={anchor,rotation};
+          return {proposed:true};
+        }
         if (turn.timing) {
           const seconds=args?.durationSeconds;
           requireLab(name==='world_preview' && isDeepStrictEqual(args,{durationSeconds:seconds}) &&
@@ -510,7 +621,7 @@ export function createLab(connection, launch, expected=model) {
     return {id:turn.ready,preview:turn.proposal.preview,continuable:!!turn.records};
   }
   function stop() {
-    if (current?.deadline) return finish(current);
+    if (current?.deadline || current?.key) return finish(current);
     current?.controller.abort();
     if (current?.ready) current=null;
   }
@@ -541,5 +652,5 @@ export function createLab(connection, launch, expected=model) {
       return result.object.id;
     } finally { if (!turn.waiting) await finish(turn); }
   }
-  return {start,stop,decide,confirm,more,askRain,timerPreview,applyTimer};
+  return {start,stop,decide,confirm,more,askRain,timerPreview,applyTimer,placement};
 }

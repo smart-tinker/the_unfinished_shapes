@@ -84,7 +84,7 @@ It neither requests a timer nor carries consent forward.
 
 Before applying the pair, choose to keep the same conversation open. The original time
 limit still applies. Once both receipts are confirmed, consent separately and request
-the timer preview. This is the last explicit prompt (third, or fourth with the rain question). Provider calls and retries
+the timer preview. This is the third explicit prompt, or fourth with the rain question. Provider calls and retries
 are not capped by the prompt count. The model proposes only an integer duration in seconds. TUS resolves
 the objects locally from the second receipt and previews button/configure_lamp_rule
 on the local server. Stop or Cancel leaves the pair unlinked.
@@ -94,6 +94,34 @@ Inspect the saved rule before taking any further action. The rule changes the bu
 without creating another project receipt. Reopen the same profile and Use the button.
 The lamp starts on. Wait for the first countdown to turn it off, then Use the button
 again to see the lamp switch on and off.
+
+## Ask a second chat to place a saved pair
+
+For this route **leave Start a new Alice chat unchecked at criterion 2**. Keep the
+first chat for both groups, the optional rain question and the timer. Ask about rain
+before requesting the timer. Review and apply the timer before the original deadline.
+The first chat closes and its workspace is removed. If you already switched chats,
+there is no third chat. There is no continuation after a restart.
+
+Before moving, using the button or changing the selection, click **Save the confirmed
+button and lamp as a private v1 blueprint**. This saves exactly the two objects from
+the second receipt, including their timer link. It does not contact a model.
+You can stop here and use Personal Blueprints manually.
+
+For a placement suggestion, review the separate warning and consent, then click
+**Preview one copy of saved v1**. This uses one explicit prompt in a fresh second
+chat with a 90-second limit. With the rain question this is the fifth explicit
+prompt across both chats. Only the fixed request and relative shape types, sizes
+and positions are supplied by the game. No history, object IDs, project text, timer
+settings or blueprint identifiers are included. OpenCode supplies its own environment
+metadata. Model requests including retries can exceed the number of prompts.
+
+The second chat closes before the amber preview appears in Personal Blueprints.
+Check the position and rotation. Apply there once or cancel. Stop or a changed
+selection discards the suggestion. If the save is uncertain, refresh the list first.
+For an unknown placement outcome, inspect the world and use Resume only for the
+same operation. A confirmed copy has its own button and lamp. It does not add a
+project receipt or change the original rule.
 
 Actions uses a local controlled provider with the pinned Windows CLI. This checks the adapter,
 not availability, privacy practices or tool quality of the live external model.
