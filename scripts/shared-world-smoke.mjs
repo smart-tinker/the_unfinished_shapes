@@ -443,12 +443,16 @@ async function connect(client, returningProfile = false) {
   await page.evaluate(() => document.activeElement?.blur());
   assert.equal(await page.locator('#role').textContent(), 'Role: builder');
 }
-async function launch(id, returningProfile = false, profile = id) {
+async function launchProfile(id, profile) {
   const executable = process.env.TUS_SMOKE_EXECUTABLE;
   const app = await electron.launch({ ...(executable ? { executablePath: path.resolve(executable) } : {}), args: [...(executable ? [] : ['.']), '--no-sandbox', '--use-gl=angle', '--use-angle=swiftshader', '--tus-smoke-confirm-quit'], env: { ...process.env, TUS_DATA_DIR: path.join(dir, profile) }, timeout: 30000 });
   const client = { id, app }; clients.push(client);
   client.page = await app.firstWindow();
   client.graphics = await observeGraphics(client.page, { label: id });
+  return client;
+}
+async function launch(id, returningProfile = false, profile = id) {
+  const client = await launchProfile(id, profile);
   await connect(client, returningProfile);
   return client;
 }
@@ -717,7 +721,80 @@ async function demonstrateLampStep() {
   console.log('Lamp step passed: B kept A waiting, A ready, Cancel, Apply, Bob read-only, reconnect, replay and cold restart preserved one lamp and receipt.');
 }
 
+async function demonstrateLocalTimerRestart() {
+  const profile = 'local-timer';
+  async function openLocal() {
+    const client = await launchProfile(profile, profile);
+    await client.page.waitForFunction(() => document.querySelector('#connection').textContent.includes('World connected'));
+    const origin = await client.page.evaluate(async () => (await window.tus.loadSettings()).serverUrl);
+    assert.match(origin, /^http:\/\/127\.0\.0\.1:\d+$/);
+    return client;
+  }
+  async function readLocal(client) {
+    const snapshot = await client.page.evaluate(async () => window.tus.request({ ...await window.tus.loadSettings(), path: '/state' }));
+    assert.deepEqual(snapshot.me, { id: 'local-player', role: 'admin' });
+    return snapshot;
+  }
+  const first = await openLocal();
+  await first.page.waitForFunction(async () => {
+    const state = await window.tus.request({ ...await window.tus.loadSettings(), path: '/state' });
+    return state.players.some(player => player.id === state.me.id);
+  }, null, { polling: 250 });
+  const initial = await readLocal(first);
+  assert.equal(initial.objects.length, 0);
+  const used = await first.page.evaluate(async ({ worldId, catalogVersion }) => {
+    const settings = await window.tus.loadSettings();
+    const post = (path, body) => window.tus.request({ ...settings, path, method: 'POST', body });
+    await post('/capabilities/activate', { operationId: crypto.randomUUID(), worldId, catalogVersion,
+      capabilityId: 'lamp', action: 'build', actionVersion: 1 });
+    const build = (objectType, x) => post('/command', { type: 'build', objectType,
+      position: { x, y: 0, z: 0 }, size: { x: .5, y: .5, z: .5 } });
+    const { object: lamp } = await build('lamp', 2);
+    const { object: button } = await build('button', 1);
+    const preview = await post('/preview', { worldId, catalogVersion, capabilityId: 'button', action: 'configure_lamp_rule',
+      input: { buttonId: button.id, rule: { lampId: lamp.id, durationSeconds: 10, enabled: true },
+        expectedVersion: button.version, expectedTargetVersion: lamp.version, expected: { rule: null } } });
+    const configured = await post('/action', preview.apply);
+    return post('/command', { type: 'use', id: button.id, expectedVersion: configured.object.version, expectedTargetVersion: lamp.version });
+  }, initial);
+  assert.equal(used.run.status, 'running');
+  assert.equal(used.object.on, true);
+  assert.equal(used.button.rule.enabled, true);
+  await close(first);
+  const disk = () => readFile(path.join(dir, profile, 'world.json'), 'utf8').then(JSON.parse);
+  const saved = await disk();
+  assert.equal(saved.worldId, initial.worldId);
+  assert.equal(saved.revision, used.revision);
+  assert.deepEqual(saved.objects.find(o => o.id === used.button.id).lastRun, used.run);
+  assert.equal(saved.objects.find(o => o.id === used.object.id).on, true);
+  assert.ok(Date.now() < used.run.dueAt, 'closed with a running timer before its deadline');
+  await new Promise(resolve => setTimeout(resolve, used.run.dueAt - Date.now() + 1));
+  assert.ok(Date.now() > used.run.dueAt);
+
+  for (const restart of [1, 2]) {
+    const client = await openLocal();
+    const state = await readLocal(client);
+    assert.equal(state.worldId, saved.worldId);
+    const button = state.objects.find(o => o.id === used.button.id);
+    const lamp = state.objects.find(o => o.id === used.object.id);
+    assert.deepEqual(button.lastRun, { ...used.run, status: 'completed', reason: 'duration_elapsed' },
+      'local restart ' + restart + ' must complete the overdue run on first read without Use or Stop');
+    assert.equal(button.version, used.button.version);
+    assert.deepEqual(button.rule, used.button.rule);
+    assert.equal(lamp.on, false);
+    assert.equal(lamp.version, used.object.version + 1);
+    assert.equal(state.revision, saved.revision + 1);
+    await close(client);
+    const persisted = await disk();
+    assert.equal(persisted.revision, state.revision);
+    assert.deepEqual(persisted.objects, state.objects);
+  }
+  clients.length = 0;
+  console.log('Local timer passed: closed running before dueAt, completed exactly once across two cold restarts.');
+}
+
 await withSmokeCleanup(async () => {
+  await demonstrateLocalTimerRestart();
   await startServer();
   await activateLamp(url);
   const alice = await launch('alice'), bob = await launch('bob');
